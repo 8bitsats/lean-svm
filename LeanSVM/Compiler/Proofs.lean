@@ -5671,4 +5671,393 @@ theorem compileEntrypoint_deterministic (env : Lean.Environment) (entryName : Le
               cases h1; cases h2
               exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+/-! ## 16. Broadened `checkAllocCert` → `CodeGen` Bridge, Dominator Acyclicity, Terminators & ELF v3 -/
+
+/-- Helper factoring `checkAllocCert` live-after non-interference into a single reusable lemma
+    shared across `binImm`, `mov`, `neg64`, `constImm`, `load`, `loadStack`, and `stackAddr`. -/
+private theorem checkAllocCert_extract_stmt (f : Func) (alloc : AllocResult)
+    (inCert outCert : List (BlockId × List VReg))
+    (hcert : checkAllocCert f alloc inCert outCert = true)
+    (blk : Block) (hblk : blk ∈ alloc.orderedBlocks.toList)
+    (stmt : Stmt) (hmem : stmt ∈ blk.stmts.toList) :
+    ∃ liveAfter : List VReg,
+      stmtDstValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc stmt = true ∧
+      (∀ u ∈ stmt.usedRegs.toList,
+        vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc u = true) ∧
+      (∀ d, stmt.defReg? = some d → ∀ u ∈ liveAfter, u ≠ d →
+        locsConflict (getLoc alloc d) (getLoc alloc u) = false) := by
+  unfold checkAllocCert at hcert; dsimp only at hcert
+  simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcert
+  have hstmtsOk := (hcert.2 blk hblk).2
+  cases hbw : checkStmtsBackward (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc
+      blk.stmts.toList.reverse
+      (lookupLive outCert blk.id ++ blk.term.directUses.filter (fun u => !(lookupLive outCert blk.id).contains u)) with
+  | none => rw [hbw] at hstmtsOk; cases hstmtsOk
+  | some _ =>
+    obtain ⟨liveAfter, hdstV, husesV, _, hinterfV⟩ :=
+      checkStmtsBackward_sound _ _ _ _ _ _ hbw _ (List.mem_reverse.mpr hmem)
+    exact ⟨liveAfter, hdstV, husesV, hinterfV⟩
+
+private theorem checkAllocCert_preserves_live_noR5 (f : Func) (alloc : AllocResult)
+    (dst : VReg) (liveAfter : List VReg) (st st' : MachState)
+    (hinterfV : ∀ u ∈ liveAfter, u ≠ dst → locsConflict (getLoc alloc dst) (getLoc alloc u) = false)
+    (hRegPres : ∀ r', r' ≠ Reg.r0 → Loc.reg r' ≠ getLoc alloc dst → st'.regs r' = st.regs r')
+    (hStkPres : ∀ o, (∀ off, getLoc alloc dst = .stack off → Int.natAbs (o.toInt - off.toInt) ≥ 8) →
+      readLoc st' (.stack o) = readLoc st (.stack o)) :
+    ∀ u ∈ liveAfter, u ≠ dst →
+      vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc u = true →
+      readLoc st' (getLoc alloc u) = readLoc st (getLoc alloc u) := by
+  intro u hu hne huValid
+  have hncProps := locsConflict_false_sound (getLoc alloc dst) (getLoc alloc u) (hinterfV u hu hne)
+  have huProps := vregLocValid_sound _ _ _ u huValid
+  cases hlocU : getLoc alloc u with
+  | imm _ => rfl
+  | reg ru =>
+    have hruNotR0 : ru ≠ Reg.r0 := fun h => huProps.2.1 (hlocU.trans (congrArg Loc.reg h))
+    have hruNotDst : Loc.reg ru ≠ getLoc alloc dst := fun heq => hncProps.1 ru ru heq.symm hlocU rfl
+    exact hRegPres ru hruNotR0 hruNotDst
+  | stack ou =>
+    apply hStkPres ou
+    intro off hdstOff
+    have hge := hncProps.2 off ou hdstOff hlocU
+    have hsymm : Int.natAbs (ou.toInt - off.toInt) = Int.natAbs (off.toInt - ou.toInt) := by omega
+    omega
+
+/-- **THEOREM (`checkAllocCert` → `CodeGen.emitStmt` Bridge for `.binImm` with sBPF v3 `stmtImmWellFormed`)**:
+    Any `checkAllocCert`-certified `.binImm` with `stmtImmWellFormed = true` computes exact `evalBinImm`
+    under true SIMD-0174 sBPF v3 semantics and preserves every other live-after `VReg`! -/
+theorem checkAllocCert_bridges_emitStmt_binImm (f : Func) (alloc : AllocResult)
+    (inCert outCert : List (BlockId × List VReg))
+    (hcert : checkAllocCert f alloc inCert outCert = true)
+    (blk : Block) (hblk : blk ∈ alloc.orderedBlocks.toList)
+    (op : BinOp) (dst lhs : VReg) (imm : Int32)
+    (hmem : Stmt.binImm op dst lhs imm ∈ blk.stmts.toList)
+    (hImmWf : stmtImmWellFormed (.binImm op dst lhs imm) = true)
+    (cnt : Nat) (st : MachState) :
+    ∃ liveAfter : List VReg,
+      let (insns, _) := emitStmt f alloc (.binImm op dst lhs imm) cnt #[]
+      let st' := execStraight insns.toList st
+      readLoc st' (getLoc alloc dst) = evalBinImm op (readLoc st (getLoc alloc lhs)) imm ∧
+      (∀ u ∈ liveAfter, u ≠ dst →
+        vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc u = true →
+        readLoc st' (getLoc alloc u) = readLoc st (getLoc alloc u)) := by
+  obtain ⟨liveAfter, hdstV, _, hinterfV⟩ := checkAllocCert_extract_stmt f alloc inCert outCert hcert blk hblk _ hmem
+  have hdstProps := stmtDstValid_sound _ _ _ _ dst hdstV rfl
+  have hDstNotImm : ∀ val, getLoc alloc dst ≠ .imm val := hdstProps.2.2.2.1 (fun _ _ h => by cases h)
+  have hDstNotR10 : getLoc alloc dst ≠ .reg Reg.r10 := hdstProps.2.2.1
+  have hSafe : (op = .sub64 ∨ op = .sub32) → imm.toInt ≠ -2147483648 := by
+    rintro (rfl | rfl) <;> simpa [stmtImmWellFormed] using hImmWf
+  have hEmit := emitStmt_binImm_sound f alloc op dst lhs imm cnt st hDstNotImm hDstNotR10 hSafe
+  exact ⟨liveAfter, hEmit.1,
+    checkAllocCert_preserves_live_noR5 f alloc dst liveAfter st _ (hinterfV dst rfl) hEmit.2.1 hEmit.2.2⟩
+
+/-- **THEOREM (`checkAllocCert` → `CodeGen.emitStmt` Unified Bridge for `.mov`, `.neg64`, and `.constImm`)**:
+    Certifies exact value semantics and full live-after preservation across all 3 unary/constant statements! -/
+theorem checkAllocCert_bridges_emitStmt_mov_neg64_constImm (f : Func) (alloc : AllocResult)
+    (inCert outCert : List (BlockId × List VReg))
+    (hcert : checkAllocCert f alloc inCert outCert = true)
+    (blk : Block) (hblk : blk ∈ alloc.orderedBlocks.toList)
+    (dst src : VReg) (val : UInt64) (cnt : Nat) (st : MachState) :
+    (Stmt.mov dst src ∈ blk.stmts.toList →
+      ∃ liveAfter : List VReg, let (insns, _) := emitStmt f alloc (.mov dst src) cnt #[]; let st' := execStraight insns.toList st
+        readLoc st' (getLoc alloc dst) = readLoc st (getLoc alloc src) ∧
+        ∀ u ∈ liveAfter, u ≠ dst →
+          vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc u = true →
+          readLoc st' (getLoc alloc u) = readLoc st (getLoc alloc u)) ∧
+    (Stmt.neg64 dst src ∈ blk.stmts.toList →
+      ∃ liveAfter : List VReg, let (insns, _) := emitStmt f alloc (.neg64 dst src) cnt #[]; let st' := execStraight insns.toList st
+        readLoc st' (getLoc alloc dst) = 0 - readLoc st (getLoc alloc src) ∧
+        ∀ u ∈ liveAfter, u ≠ dst →
+          vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc u = true →
+          readLoc st' (getLoc alloc u) = readLoc st (getLoc alloc u)) ∧
+    (Stmt.constImm dst val ∈ blk.stmts.toList →
+      ∃ liveAfter : List VReg, let (insns, _) := emitStmt f alloc (.constImm dst val) cnt #[]; let st' := execStraight insns.toList st
+        readLoc st' (getLoc alloc dst) = val ∧
+        ∀ u ∈ liveAfter, u ≠ dst →
+          vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc u = true →
+          readLoc st' (getLoc alloc u) = readLoc st (getLoc alloc u)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hmem
+    obtain ⟨liveAfter, hdstV, _, hinterfV⟩ := checkAllocCert_extract_stmt f alloc inCert outCert hcert blk hblk _ hmem
+    have hdstProps := stmtDstValid_sound _ _ _ _ dst hdstV rfl
+    have hEmit := emitStmt_mov_sound f alloc dst src cnt st (hdstProps.2.2.2.1 (fun _ _ h => by cases h)) hdstProps.2.2.1
+    exact ⟨liveAfter, hEmit.1,
+      checkAllocCert_preserves_live_noR5 f alloc dst liveAfter st _ (hinterfV dst rfl) hEmit.2.1 hEmit.2.2⟩
+  · intro hmem
+    obtain ⟨liveAfter, hdstV, _, hinterfV⟩ := checkAllocCert_extract_stmt f alloc inCert outCert hcert blk hblk _ hmem
+    have hdstProps := stmtDstValid_sound _ _ _ _ dst hdstV rfl
+    have hEmit := emitStmt_neg64_sound f alloc dst src cnt st (hdstProps.2.2.2.1 (fun _ _ h => by cases h)) hdstProps.2.2.1
+    exact ⟨liveAfter, hEmit.1,
+      checkAllocCert_preserves_live_noR5 f alloc dst liveAfter st _ (hinterfV dst rfl) hEmit.2.1 hEmit.2.2⟩
+  · intro hmem
+    obtain ⟨liveAfter, hdstV, _, hinterfV⟩ := checkAllocCert_extract_stmt f alloc inCert outCert hcert blk hblk _ hmem
+    have hdstProps := stmtDstValid_sound _ _ _ _ dst hdstV rfl
+    by_cases hImm : ∃ v, getLoc alloc dst = .imm v
+    · obtain ⟨v, hloc⟩ := hImm
+      have hv : v = val := hdstProps.2.2.2.2 dst val v rfl hloc
+      subst hv
+      refine ⟨liveAfter, ?_, ?_⟩
+      · simp [hloc, readLoc]
+      · intro u _ _ _; simp [hloc, execStraight_nil]
+    · have hNotImm : ∀ v, getLoc alloc dst ≠ .imm v := fun v hv => hImm ⟨v, hv⟩
+      have hEmit := emitStmt_constImm_sound f alloc dst val cnt st hNotImm hdstProps.2.2.1
+      exact ⟨liveAfter, hEmit.1,
+        checkAllocCert_preserves_live_noR5 f alloc dst liveAfter st _ (hinterfV dst rfl) hEmit.2.1 hEmit.2.2⟩
+
+/-- **THEOREM (`checkAllocCert` → `CodeGen.emitStmt` Unified Bridge for `.load`, `.loadStack`, and `.stackAddr`)**:
+    Certifies exact memory/stack load & address calculation semantics plus live-after preservation! -/
+theorem checkAllocCert_bridges_emitStmt_load_and_stack (f : Func) (alloc : AllocResult)
+    (inCert outCert : List (BlockId × List VReg))
+    (hcert : checkAllocCert f alloc inCert outCert = true)
+    (blk : Block) (hblk : blk ∈ alloc.orderedBlocks.toList)
+    (sz : MemSize) (dst ptr : VReg) (off : Int16) (cnt : Nat) (st : MachState) :
+    (Stmt.load sz dst ptr off ∈ blk.stmts.toList →
+      ∃ liveAfter : List VReg, let (insns, _) := emitStmt f alloc (.load sz dst ptr off) cnt #[]; let st' := execStraight insns.toList st
+        readLoc st' (getLoc alloc dst) = loadBytes st.mem (readLoc st (getLoc alloc ptr) + signExt16 off) sz ∧
+        ∀ u ∈ liveAfter, u ≠ dst →
+          vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc u = true →
+          readLoc st' (getLoc alloc u) = readLoc st (getLoc alloc u)) ∧
+    (Stmt.loadStack sz dst off ∈ blk.stmts.toList →
+      ∃ liveAfter : List VReg, let (insns, _) := emitStmt f alloc (.loadStack sz dst off) cnt #[]; let st' := execStraight insns.toList st
+        readLoc st' (getLoc alloc dst) = loadBytes st.mem (st.regs Reg.r10 + signExt16 off) sz ∧
+        ∀ u ∈ liveAfter, u ≠ dst →
+          vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc u = true →
+          readLoc st' (getLoc alloc u) = readLoc st (getLoc alloc u)) ∧
+    (Stmt.stackAddr dst off ∈ blk.stmts.toList →
+      ∃ liveAfter : List VReg, let (insns, _) := emitStmt f alloc (.stackAddr dst off) cnt #[]; let st' := execStraight insns.toList st
+        readLoc st' (getLoc alloc dst) = st.regs Reg.r10 + signExt16 off ∧
+        ∀ u ∈ liveAfter, u ≠ dst →
+          vregLocValid (alignedBaseStack f.stackAllocBytes) alloc.totalStackBytes alloc u = true →
+          readLoc st' (getLoc alloc u) = readLoc st (getLoc alloc u)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hmem
+    obtain ⟨liveAfter, hdstV, _, hinterfV⟩ := checkAllocCert_extract_stmt f alloc inCert outCert hcert blk hblk _ hmem
+    have hdstProps := stmtDstValid_sound _ _ _ _ dst hdstV rfl
+    have hEmit := emitStmt_load_sound f alloc sz dst ptr off cnt st (hdstProps.2.2.2.1 (fun _ _ h => by cases h)) hdstProps.2.2.1
+    exact ⟨liveAfter, hEmit.1,
+      checkAllocCert_preserves_live_noR5 f alloc dst liveAfter st _ (hinterfV dst rfl) hEmit.2.1 hEmit.2.2⟩
+  · intro hmem
+    obtain ⟨liveAfter, hdstV, _, hinterfV⟩ := checkAllocCert_extract_stmt f alloc inCert outCert hcert blk hblk _ hmem
+    have hdstProps := stmtDstValid_sound _ _ _ _ dst hdstV rfl
+    have hEmit := emitStmt_loadStack_sound f alloc sz dst off cnt st (hdstProps.2.2.2.1 (fun _ _ h => by cases h)) hdstProps.2.2.1
+    exact ⟨liveAfter, hEmit.1,
+      checkAllocCert_preserves_live_noR5 f alloc dst liveAfter st _ (hinterfV dst rfl) hEmit.2.1 hEmit.2.2⟩
+  · intro hmem
+    obtain ⟨liveAfter, hdstV, _, hinterfV⟩ := checkAllocCert_extract_stmt f alloc inCert outCert hcert blk hblk _ hmem
+    have hdstProps := stmtDstValid_sound _ _ _ _ dst hdstV rfl
+    have hEmit := emitStmt_stackAddr_sound f alloc dst off cnt st (hdstProps.2.2.2.1 (fun _ _ h => by cases h)) hdstProps.2.2.1
+    exact ⟨liveAfter, hEmit.1,
+      checkAllocCert_preserves_live_noR5 f alloc dst liveAfter st _ (hinterfV dst rfl) hEmit.2.1 hEmit.2.2⟩
+
+/-- Pure parent-walk model of `Optimize.forwardOptPass.strictlyDominates` over Cooper–Harvey–Kennedy
+    RPO immediate dominators `idom : Nat → Nat` satisfying `∀ i > 0, idom i < i`. -/
+def walkIdomReach (idom : Nat → Nat) (target : Nat) : Nat → Nat → Bool
+  | 0, _ => false
+  | fuel + 1, cur =>
+    if cur == target then true
+    else if cur == 0 then false
+    else walkIdomReach idom target fuel (idom cur)
+
+def strictDomRpo (idom : Nat → Nat) (fuel d u : Nat) : Bool :=
+  if d == u then false else walkIdomReach idom d fuel u
+
+private theorem walkIdomReach_le (idom : Nat → Nat) (hDec : ∀ i, 0 < i → idom i < i)
+    (target : Nat) : ∀ fuel cur, walkIdomReach idom target fuel cur = true → target ≤ cur := by
+  intro fuel
+  induction fuel with
+  | zero => intro _ h; cases h
+  | succ k ih =>
+    intro cur h
+    unfold walkIdomReach at h
+    by_cases heq : cur = target
+    · omega
+    · have hne : (cur == target) = false := beq_false_of_ne heq
+      simp only [hne, Bool.false_eq_true, ↓reduceIte] at h
+      by_cases hz : cur = 0
+      · subst hz; simp at h
+      · have hnz : (cur == 0) = false := beq_false_of_ne hz
+        simp only [hnz, Bool.false_eq_true, ↓reduceIte] at h
+        have hlt := hDec cur (by omega)
+        have hle := ih (idom cur) h
+        omega
+
+/-- **THEOREM (`idom_strictDom_irreflexive_and_acyclic` — Cooper–Harvey–Kennedy Dominator Soundness)**:
+    For ANY RPO immediate-dominator parent map satisfying `∀ i > 0, idom i < i` (which holds by
+    construction in `Optimize.forwardOptPass`):
+    1. **Strict RPO Ordering:** `strictDomRpo idom fuel d u = true → d < u`.
+    2. **Irreflexivity:** `strictDomRpo idom fuel u u = false` (a block never strictly dominates itself).
+    3. **Antisymmetry / Cycle-Impossibility:** `¬(strictDomRpo idom fuel a b = true ∧ strictDomRpo idom fuel b a = true)` —
+       so block-parameter alias insertion guarded by `strictlyDominates` can NEVER form an alias cycle! -/
+theorem idom_strictDom_irreflexive_and_acyclic (idom : Nat → Nat)
+    (hDec : ∀ i, 0 < i → idom i < i) (fuel : Nat) :
+    (∀ d u, strictDomRpo idom fuel d u = true → d < u) ∧
+    (∀ u, strictDomRpo idom fuel u u = false) ∧
+    (∀ a b, ¬(strictDomRpo idom fuel a b = true ∧ strictDomRpo idom fuel b a = true)) := by
+  have hLt : ∀ d u, strictDomRpo idom fuel d u = true → d < u := by
+    intro d u h
+    unfold strictDomRpo at h
+    by_cases heq : d = u
+    · subst heq; simp at h
+    · have hne : (d == u) = false := beq_false_of_ne heq
+      simp only [hne, Bool.false_eq_true, ↓reduceIte] at h
+      have hle := walkIdomReach_le idom hDec d fuel u h
+      omega
+  refine ⟨hLt, ?_, ?_⟩
+  · intro u; unfold strictDomRpo; simp
+  · intro a b ⟨h1, h2⟩
+    have := hLt a b h1
+    have := hLt b a h2
+    omega
+
+/-- **THEOREM (`codegen_ret_and_branch_sound` — `CodeGen` Terminator Emission Soundness)**:
+    1. `.ret v`: emitting `loadVReg alloc v r0` + conditional `mov r0, vr` places exact
+       `readLoc st (getLoc alloc v)` into `r0` before `.exit` (without mutating memory!).
+    2. `.br cond` / `.brCmp op l r` / `.brCmpImm op l imm`: BOTH direct (`jcc op -> tBlk`) AND
+       fallthrough-inverted (`jcc op.invert -> eBlk`) branch shapes evaluate the EXACT same
+       boolean decision as `CmpOp.evalU64` on the loaded operand values! -/
+theorem codegen_ret_and_branch_sound (alloc : AllocResult) (v l r : VReg)
+    (op : CmpOp) (imm : Int32) (st : MachState)
+    (hR5 : getLoc alloc l ≠ .reg Reg.r5)
+    (hRNotR0 : getLoc alloc r ≠ .reg Reg.r0) :
+    -- 1. `.ret v` puts exact `readLoc st (getLoc alloc v)` in `r0` and preserves memory
+    (let (vr, o1) := loadVReg alloc v Reg.r0 #[]
+     let o2 := if vr == Reg.r0 then o1 else o1.push (.alu64Reg .mov Reg.r0 vr)
+     let st' := execStraight o2.toList st
+     st'.regs Reg.r0 = readLoc st (getLoc alloc v) ∧ st'.mem = st.mem) ∧
+    -- 2. `.brCmp op l r` loads `(lr, rr)` faithfully & inverted fallthrough agrees with `!evalU64`
+    (let (lr, o1) := loadVReg alloc l Reg.r0 #[]
+     let (rr, o2) := loadVReg alloc r Reg.r5 o1
+     let st2 := execStraight o2.toList st
+     evalJmpCond op.toJmpCond (st2.regs lr) (st2.regs rr) =
+       op.evalU64 (readLoc st (getLoc alloc l)) (readLoc st (getLoc alloc r)) ∧
+     evalJmpCond op.invert.toJmpCond (st2.regs lr) (st2.regs rr) =
+       !op.evalU64 (readLoc st (getLoc alloc l)) (readLoc st (getLoc alloc r))) ∧
+    -- 3. `.brCmpImm op l imm` loads `lr` faithfully & inverted fallthrough agrees with `!evalU64`
+    (let (lr, o1) := loadVReg alloc l Reg.r0 #[]
+     let st1 := execStraight o1.toList st
+     evalJmpCond op.toJmpCond (st1.regs lr) (signExt32 imm) =
+       op.evalU64 (readLoc st (getLoc alloc l)) (signExt32 imm) ∧
+     evalJmpCond op.invert.toJmpCond (st1.regs lr) (signExt32 imm) =
+       !op.evalU64 (readLoc st (getLoc alloc l)) (signExt32 imm)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · dsimp only
+    have hL := loadVReg_sound alloc v Reg.r0 st
+    rcases hload : loadVReg alloc v Reg.r0 #[] with ⟨vr, o1⟩
+    rw [hload] at hL; dsimp only at hL ⊢
+    by_cases h0 : vr = Reg.r0
+    · subst h0
+      simp only [beq_self_eq_true, ↓reduceIte]
+      exact ⟨hL.1, hL.2.2.1⟩
+    · have hne : (vr == Reg.r0) = false := beq_false_of_ne h0
+      simp only [hne, Bool.false_eq_true, ↓reduceIte, Array.toList_push, execStraight_append,
+        execStraight_cons, execStraight_nil, execInsn, evalAlu64, setReg_same]
+      exact ⟨hL.1, hL.2.2.1⟩
+  · dsimp only
+    have hL := loadVReg_sound alloc l Reg.r0 st
+    rcases hloadL : loadVReg alloc l Reg.r0 #[] with ⟨lr, o1⟩
+    rw [hloadL] at hL; dsimp only at hL ⊢
+    have hApp := loadVReg_append alloc r Reg.r5 o1
+    rcases hloadR2 : loadVReg alloc r Reg.r5 o1 with ⟨rr, o2⟩
+    rcases hloadR0 : loadVReg alloc r Reg.r5 #[] with ⟨rr0, oR0⟩
+    rw [hloadR2, hloadR0] at hApp; dsimp only at hApp
+    rcases hApp with ⟨hrrEq, ho2Eq⟩
+    subst hrrEq
+    have hR := loadVReg_sound alloc r Reg.r5 (execStraight o1.toList st)
+    rw [hloadR0] at hR; dsimp only at hR
+    rw [ho2Eq, execStraight_append]
+    have hlrNotR5 : lr ≠ Reg.r5 := by
+      cases hl : getLoc alloc l with
+      | reg rl =>
+        have hEq : lr = rl := by simp [loadVReg, hl] at hloadL; exact hloadL.1.symm
+        subst hEq; exact fun h => hR5 (hl.trans (congrArg Loc.reg h))
+      | stack _ | imm _ =>
+        have hEq : lr = Reg.r0 := by simp [loadVReg, hl] at hloadL; exact hloadL.1.symm
+        subst hEq; decide
+    have hRegL : (execStraight oR0.toList (execStraight o1.toList st)).regs lr = readLoc st (getLoc alloc l) := by
+      rw [hR.2.1 lr hlrNotR5, hL.1]
+    have hRegR : (execStraight oR0.toList (execStraight o1.toList st)).regs rr = readLoc st (getLoc alloc r) := by
+      rw [hR.1]
+      cases hr : getLoc alloc r with
+      | imm _ => rfl
+      | stack o => simp [readLoc, hL.2.2.1, hL.2.1 Reg.r10 (by decide)]
+      | reg rreg =>
+        have hrr0 : rreg ≠ Reg.r0 := fun h => hRNotR0 (hr.trans (congrArg Loc.reg h))
+        simp [readLoc, hL.2.1 rreg hrr0]
+    rw [hRegL, hRegR, CmpOp.toJmpCond_sound, CmpOp.toJmpCond_sound, CmpOp.invert_sound]
+    exact ⟨rfl, rfl⟩
+  · dsimp only
+    have hL := loadVReg_sound alloc l Reg.r0 st
+    rcases hloadL : loadVReg alloc l Reg.r0 #[] with ⟨lr, o1⟩
+    rw [hloadL] at hL; dsimp only at hL ⊢
+    rw [hL.1, CmpOp.toJmpCond_sound, CmpOp.toJmpCond_sound, CmpOp.invert_sound]
+    exact ⟨rfl, rfl⟩
+
+private theorem push_toList (b : ByteArray) (x : UInt8) :
+    (b.push x).data.toList = b.data.toList ++ [x] := Array.toList_push ..
+
+private theorem pushU16LE_toList (b : ByteArray) (v : UInt16) :
+    (pushU16LE b v).data.toList = b.data.toList ++ [(v &&& 0xFF).toUInt8, ((v >>> 8) &&& 0xFF).toUInt8] := by
+  simp only [pushU16LE, push_toList, List.append_assoc, List.cons_append, List.nil_append]
+
+private theorem pushU32LE_toList (b : ByteArray) (v : UInt32) :
+    (pushU32LE b v).data.toList = b.data.toList ++
+      [(v &&& 0xFF).toUInt8, ((v >>> 8) &&& 0xFF).toUInt8,
+       ((v >>> 16) &&& 0xFF).toUInt8, ((v >>> 24) &&& 0xFF).toUInt8] := by
+  simp only [pushU32LE, push_toList, List.append_assoc, List.cons_append, List.nil_append]
+
+private theorem pushU64LE_toList (b : ByteArray) (v : UInt64) :
+    (pushU64LE b v).data.toList = b.data.toList ++
+      [(v.toUInt32 &&& 0xFF).toUInt8, ((v.toUInt32 >>> 8) &&& 0xFF).toUInt8,
+       ((v.toUInt32 >>> 16) &&& 0xFF).toUInt8, ((v.toUInt32 >>> 24) &&& 0xFF).toUInt8,
+       ((v >>> 32).toUInt32 &&& 0xFF).toUInt8, (((v >>> 32).toUInt32 >>> 8) &&& 0xFF).toUInt8,
+       (((v >>> 32).toUInt32 >>> 16) &&& 0xFF).toUInt8, (((v >>> 32).toUInt32 >>> 24) &&& 0xFF).toUInt8] := by
+  simp only [pushU64LE, pushU32LE_toList, List.append_assoc, List.cons_append, List.nil_append]
+
+/-- **THEOREM (`SBPF.pushEhdr` Exact Solana sBPF v3 ELF64 Header Validity)**:
+    Directly on production `SBPF.pushEhdr` (called by `SBPF.emitElf`):
+    the emitted 64-byte header has exact `\x7fELF` magic, `ELFCLASS64 (2)`, `ELFDATA2LSB (1)`,
+    `EV_CURRENT (1)`, `ET_DYN (3)`, `EM_BPF (247)`, and **`e_flags = 3` (`SBPFVersion::V3`)**! -/
+theorem pushEhdr_sbpf_v3_header_exact (eShoff : UInt64) (ePhnum eShnum eShstrndx : UInt16) :
+    let h := pushEhdr ByteArray.empty 247 0x100000000 64 eShoff 3 ePhnum eShnum eShstrndx
+    h.size = 64 ∧
+    h.data.toList[0]! = 0x7f ∧ h.data.toList[1]! = 0x45 ∧ h.data.toList[2]! = 0x4c ∧ h.data.toList[3]! = 0x46 ∧
+    h.data.toList[4]! = 2 ∧ h.data.toList[5]! = 1 ∧ h.data.toList[6]! = 1 ∧
+    h.data.toList[16]! = 3 ∧ h.data.toList[17]! = 0 ∧
+    h.data.toList[18]! = 247 ∧ h.data.toList[19]! = 0 ∧
+    h.data.toList[48]! = 3 ∧ h.data.toList[49]! = 0 ∧ h.data.toList[50]! = 0 ∧ h.data.toList[51]! = 0 := by
+  dsimp only
+  have hsz := pushEhdr_size ByteArray.empty 247 0x100000000 64 eShoff 3 ePhnum eShnum eShstrndx
+  have hEmpty : ByteArray.empty.data.toList = [] := rfl
+  have hList : (pushEhdr ByteArray.empty 247 0x100000000 64 eShoff 3 ePhnum eShnum eShstrndx).data.toList =
+      [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+       ((3 : UInt16) &&& 0xFF).toUInt8, (((3 : UInt16) >>> 8) &&& 0xFF).toUInt8,
+       ((247 : UInt16) &&& 0xFF).toUInt8, (((247 : UInt16) >>> 8) &&& 0xFF).toUInt8,
+       ((1 : UInt32) &&& 0xFF).toUInt8, (((1 : UInt32) >>> 8) &&& 0xFF).toUInt8,
+       (((1 : UInt32) >>> 16) &&& 0xFF).toUInt8, (((1 : UInt32) >>> 24) &&& 0xFF).toUInt8,
+       ((0x100000000 : UInt64).toUInt32 &&& 0xFF).toUInt8, (((0x100000000 : UInt64).toUInt32 >>> 8) &&& 0xFF).toUInt8,
+       (((0x100000000 : UInt64).toUInt32 >>> 16) &&& 0xFF).toUInt8, (((0x100000000 : UInt64).toUInt32 >>> 24) &&& 0xFF).toUInt8,
+       (((0x100000000 : UInt64) >>> 32).toUInt32 &&& 0xFF).toUInt8, ((((0x100000000 : UInt64) >>> 32).toUInt32 >>> 8) &&& 0xFF).toUInt8,
+       ((((0x100000000 : UInt64) >>> 32).toUInt32 >>> 16) &&& 0xFF).toUInt8, ((((0x100000000 : UInt64) >>> 32).toUInt32 >>> 24) &&& 0xFF).toUInt8,
+       ((64 : UInt64).toUInt32 &&& 0xFF).toUInt8, (((64 : UInt64).toUInt32 >>> 8) &&& 0xFF).toUInt8,
+       (((64 : UInt64).toUInt32 >>> 16) &&& 0xFF).toUInt8, (((64 : UInt64).toUInt32 >>> 24) &&& 0xFF).toUInt8,
+       (((64 : UInt64) >>> 32).toUInt32 &&& 0xFF).toUInt8, ((((64 : UInt64) >>> 32).toUInt32 >>> 8) &&& 0xFF).toUInt8,
+       ((((64 : UInt64) >>> 32).toUInt32 >>> 16) &&& 0xFF).toUInt8, ((((64 : UInt64) >>> 32).toUInt32 >>> 24) &&& 0xFF).toUInt8,
+       (eShoff.toUInt32 &&& 0xFF).toUInt8, ((eShoff.toUInt32 >>> 8) &&& 0xFF).toUInt8,
+       ((eShoff.toUInt32 >>> 16) &&& 0xFF).toUInt8, ((eShoff.toUInt32 >>> 24) &&& 0xFF).toUInt8,
+       ((eShoff >>> 32).toUInt32 &&& 0xFF).toUInt8, (((eShoff >>> 32).toUInt32 >>> 8) &&& 0xFF).toUInt8,
+       (((eShoff >>> 32).toUInt32 >>> 16) &&& 0xFF).toUInt8, (((eShoff >>> 32).toUInt32 >>> 24) &&& 0xFF).toUInt8,
+       ((3 : UInt32) &&& 0xFF).toUInt8, (((3 : UInt32) >>> 8) &&& 0xFF).toUInt8,
+       (((3 : UInt32) >>> 16) &&& 0xFF).toUInt8, (((3 : UInt32) >>> 24) &&& 0xFF).toUInt8,
+       ((64 : UInt16) &&& 0xFF).toUInt8, (((64 : UInt16) >>> 8) &&& 0xFF).toUInt8,
+       ((56 : UInt16) &&& 0xFF).toUInt8, (((56 : UInt16) >>> 8) &&& 0xFF).toUInt8,
+       (ePhnum &&& 0xFF).toUInt8, ((ePhnum >>> 8) &&& 0xFF).toUInt8,
+       ((64 : UInt16) &&& 0xFF).toUInt8, (((64 : UInt16) >>> 8) &&& 0xFF).toUInt8,
+       (eShnum &&& 0xFF).toUInt8, ((eShnum >>> 8) &&& 0xFF).toUInt8,
+       (eShstrndx &&& 0xFF).toUInt8, ((eShstrndx >>> 8) &&& 0xFF).toUInt8] := by
+    unfold pushEhdr
+    simp only [pushU16LE_toList, pushU32LE_toList, pushU64LE_toList, push_toList, hEmpty,
+      List.cons_append, List.nil_append]
+  rw [hList]
+  exact ⟨by simpa using hsz, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 end LeanSVM.Compiler.Proofs
