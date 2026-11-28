@@ -31,7 +31,6 @@ def fitsUInt32 (v : UInt64) : Option Int32 :=
 def shrinkInsn : Insn → Option Insn
   | .alu64Reg .mov d s => if d == s then none else some (.alu64Reg .mov d s)
   | .alu64Imm .add _ 0 => none
-  | .alu64Imm .sub _ 0 => none
   | .alu64Imm .or  _ 0 => none
   | .alu64Imm .xor _ 0 => none
   | .alu64Imm .lsh _ 0 => none

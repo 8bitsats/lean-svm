@@ -16,6 +16,22 @@ lake exe lean-svm build Examples.DutchAuction Examples.DutchAuction.entrypoint -
 lake exe lean-svm build Examples.BondingCurve Examples.BondingCurve.entrypoint -o build/bonding_curve.so
 lake exe lean-svm build Examples.CompilerRegression Examples.CompilerRegression.entrypoint -o build/compiler_regression.so
 
+echo "=== 2b. Verify bit-for-bit reproducible compiler builds (independent invocations) ==="
+REPRO_DIR=$(mktemp -d)
+trap 'rm -rf "$REPRO_DIR"' EXIT
+for pair in "Examples.Counter:Examples.Counter.entrypoint:counter.so" \
+            "Examples.Amm:Examples.Amm.entrypoint:amm.so" \
+            "Examples.CompilerRegression:Examples.CompilerRegression.entrypoint:compiler_regression.so"; do
+  IFS=':' read -r mod entry outf <<< "$pair"
+  lake exe lean-svm build "$mod" "$entry" -o "$REPRO_DIR/$outf" >/dev/null
+  cmp -s "build/$outf" "$REPRO_DIR/$outf" || {
+    echo "FAIL: non-deterministic compiler output for $outf!" >&2
+    exit 1
+  }
+  sha=$(sha256sum "build/$outf" | awk '{print $1}')
+  echo "  [REPRO OK] build/$outf  sha256=$sha"
+done
+
 echo "=== 3. Compile hand-rolled #![no_std] Rust baselines (if Solana platform-tools installed) ==="
 SOLANA_TOOLS="${SOLANA_TOOLS:-$HOME/.cache/solana/v1.58/platform-tools}"
 if [ -x "$SOLANA_TOOLS/rust/bin/rustc" ]; then

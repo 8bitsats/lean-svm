@@ -165,12 +165,20 @@ def emitStmt (f : Func) (alloc : AllocResult) (stmt : Stmt) (cmpCounter : Nat) (
       (o2.push (.neg64 Reg.r0) |>.push (.stx .b8 Reg.r10 Reg.r0 off), cmpCounter)
     | .imm _ => (out, cmpCounter)
   | .binImm op dst lhs imm =>
-    let imm' := op.maskShiftImm imm
+    -- sBPF v3 (SIMD-0174): `SUB64_IMM`/`SUB32_IMM` compute `imm - dst` (reversed!), so ALWAYS
+    -- lower `.sub64`/`.sub32` immediates as `.add` with `-imm` (never emit `SUB_IMM`!).
+    let (effOp, effImm) :=
+      if op == .sub64 && imm.toInt != -2147483648 then
+        (.add64, Int32.ofInt (-imm.toInt))
+      else if op == .sub32 && imm.toInt != -2147483648 then
+        (.add32, Int32.ofInt (-imm.toInt))
+      else
+        (op, op.maskShiftImm imm)
     let emitAlu (d : Reg) (acc : Array Insn) : Array Insn :=
-      if op.is32 then
-        let acc1 := acc.push (.alu32Imm op.toAluOp d imm')
-        if op.toAluOp.signExtendsInAlu32 then acc1.push (.alu32Reg .mov d d) else acc1
-      else acc.push (.alu64Imm op.toAluOp d imm')
+      if effOp.is32 then
+        let acc1 := acc.push (.alu32Imm effOp.toAluOp d effImm)
+        if effOp.toAluOp.signExtendsInAlu32 then acc1.push (.alu32Reg .mov d d) else acc1
+      else acc.push (.alu64Imm effOp.toAluOp d effImm)
     match getLoc alloc dst with
     | .reg dr =>
       let (lr, o1) := loadVReg alloc lhs dr out

@@ -261,7 +261,110 @@ private def forwardOptPass (f : Func) : Func × Bool := Id.run do
   let mut ranges    : Std.HashMap VReg VRange := {}
   let mut changed   := false
 
-  -- Pre-scan `constImm` and record incoming edges (with predecessor index in `f.blocks`)
+  -- Pre-scan SSA unique-def counts, defining BlockId (`0 = f.params`, `blk.id = blk defs`),
+  -- unique-def `constImm`, and incoming edges (with predecessor index in `f.blocks`).
+  let mut defCount   : Std.HashMap VReg Nat := {}
+  let mut defBlockId : Std.HashMap VReg BlockId := {}
+  let mut idToIdx    : Std.HashMap BlockId Nat := {}
+  for fp in f.params do
+    defCount := defCount.insert fp (defCount.getD fp 0 + 1)
+    defBlockId := defBlockId.insert fp 0
+  for bi in [0:f.blocks.size] do
+    let blk := f.blocks[bi]!
+    idToIdx := idToIdx.insert blk.id bi
+    for bp in blk.params do
+      defCount := defCount.insert bp (defCount.getD bp 0 + 1)
+      defBlockId := defBlockId.insert bp blk.id
+    for s in blk.stmts do
+      if let some d := s.defReg? then
+        defCount := defCount.insert d (defCount.getD d 0 + 1)
+        defBlockId := defBlockId.insert d blk.id
+  let isUniqueDef (v : VReg) : Bool := defCount.getD v 0 == 1
+
+  -- Guard: if any `VReg` has non-unique definition, bail out conservatively (strict SSA safety!).
+  let mut allUniqueDefs := true
+  for (_, c) in defCount.toList do
+    if c > 1 then allUniqueDefs := false
+  if !allUniqueDefs then return (f, false)
+
+  -- Compute exact dominator tree (`idom`) over reachable blocks from entry block `0`
+  -- using Cooper-Harvey-Kennedy iterative RPO intersection (handles LCNF join points
+  -- emitted in arbitrary array order while guaranteeing strict dominance & acyclicity!).
+  let mut visited : Std.HashSet BlockId := {}
+  let mut postOrder : Array BlockId := #[]
+  if idToIdx.contains 0 then
+    let mut stack : Array (BlockId × Bool) := #[(0, false)]
+    while !stack.isEmpty do
+      let (bid, done) := stack.back!
+      stack := stack.pop
+      if done then
+        postOrder := postOrder.push bid
+      else if !visited.contains bid then
+        visited := visited.insert bid
+        stack := stack.push (bid, true)
+        if let some bi := idToIdx.get? bid then
+          for s in f.blocks[bi]!.term.succs do
+            if !visited.contains s && idToIdx.contains s then
+              stack := stack.push (s, false)
+  let rpo : Array BlockId := postOrder.reverse
+  let mut rpoIdx : Std.HashMap BlockId Nat := {}
+  for i in [0:rpo.size] do
+    rpoIdx := rpoIdx.insert rpo[i]! i
+  let mut rpoPreds : Std.HashMap BlockId (Array BlockId) := {}
+  for bid in rpo do
+    if let some bi := idToIdx.get? bid then
+      for s in f.blocks[bi]!.term.succs do
+        if visited.contains s then
+          rpoPreds := rpoPreds.insert s ((rpoPreds.getD s #[]).push bid)
+  let nRpo := rpo.size
+  let mut idom : Array (Option Nat) := Array.replicate nRpo none
+  if nRpo > 0 then
+    idom := idom.set! 0 (some 0)
+    let intersect (idoms : Array (Option Nat)) (b1 b2 : Nat) : Nat := Id.run do
+      let mut f1 := b1
+      let mut f2 := b2
+      for _ in [0:nRpo * 2 + 2] do
+        if f1 == f2 then break
+        while f1 > f2 do
+          match idoms[f1]! with
+          | some p => if p == f1 then break else f1 := p
+          | none => break
+        while f2 > f1 do
+          match idoms[f2]! with
+          | some p => if p == f2 then break else f2 := p
+          | none => break
+      return f1
+    let mut domChanged := true
+    for _ in [0:nRpo + 2] do
+      if !domChanged then break
+      domChanged := false
+      for i in [1:nRpo] do
+        let bid := rpo[i]!
+        let ps := rpoPreds.getD bid #[]
+        let mut newIdom : Option Nat := none
+        for pBid in ps do
+          if let some pi := rpoIdx.get? pBid then
+            if idom[pi]!.isSome then
+              newIdom := match newIdom with
+                | none => some pi
+                | some cur => some (intersect idom pi cur)
+        if newIdom != idom[i]! then
+          idom := idom.set! i newIdom
+          domChanged := true
+  let strictlyDominates (defBid useBid : BlockId) : Bool := Id.run do
+    if defBid == useBid then return false
+    match rpoIdx.get? defBid, rpoIdx.get? useBid with
+    | some di, some ui =>
+      let mut cur := ui
+      for _ in [0:nRpo + 1] do
+        if cur == di then return true
+        if cur == 0 then return false
+        match idom[cur]! with
+        | some p => if p == cur then return false else cur := p
+        | none => return false
+      return false
+    | _, _ => return false
+
   let mut incomingArgs : Std.HashMap BlockId (Array (Nat × Array VReg)) := {}
   let addIncoming (m : Std.HashMap BlockId (Array (Nat × Array VReg)))
       (predIdx : Nat) (tgt : BlockId) (args : Array VReg) :=
@@ -270,48 +373,55 @@ private def forwardOptPass (f : Func) : Func × Bool := Id.run do
     let blk := f.blocks[bi]!
     for s in blk.stmts do
       match s with
-      | .constImm d v => consts := consts.insert d v
+      | .constImm d v => if isUniqueDef d then consts := consts.insert d v
       | _ => pure ()
-    match blk.term with
-    | .jmp t a => incomingArgs := addIncoming incomingArgs bi t a
-    | .br _ t ta e ea | .brCmp _ _ _ t ta e ea | .brCmpImm _ _ _ t ta e ea =>
-      incomingArgs := addIncoming (addIncoming incomingArgs bi t ta) bi e ea
-    | _ => pure ()
+    if visited.contains blk.id then
+      match blk.term with
+      | .jmp t a => incomingArgs := addIncoming incomingArgs bi t a
+      | .br _ t ta e ea | .brCmp _ _ _ t ta e ea | .brCmpImm _ _ _ t ta e ea =>
+        incomingArgs := addIncoming (addIncoming incomingArgs bi t ta) bi e ea
+      | _ => pure ()
 
-  for blk in f.blocks do
+  for bi in [0:f.blocks.size] do
+    let blk := f.blocks[bi]!
     if blk.id != 0 && !blk.params.isEmpty then
       if let some edges := incomingArgs.get? blk.id then
         if !edges.isEmpty then
           for k in [0:blk.params.size] do
             let p := blk.params[k]!
-            let mut commonC? : Option UInt64 := none
-            let mut allSameC := true
-            let mut commonV? : Option VReg := none
-            let mut allSameV := true
-            for (_, edge) in edges do
-              if k < edge.size then
-                let arg := edge[k]!
-                -- Constant propagation across incoming edges (ignoring self-loops `arg == p`)
-                if arg != p then
-                  match consts.get? arg with
-                  | some cv =>
-                    match commonC? with
-                    | none => commonC? := some cv
-                    | some prev => if prev != cv then allSameC := false
-                  | none => allSameC := false
-                  match commonV? with
-                  | none => commonV? := some arg
-                  | some prev => if prev != arg then allSameV := false
-              else
-                allSameC := false
-                allSameV := false
-            if allSameV then
-              if let some v := commonV? then
-                aliases := aliases.insert p v
-                changed := true
-            if allSameC then
-              if let some cv := commonC? then
-                consts := consts.insert p cv
+            if isUniqueDef p then
+              let mut commonC? : Option UInt64 := none
+              let mut allSameC := true
+              let mut commonV? : Option VReg := none
+              let mut allSameV := true
+              for (_, edge) in edges do
+                if k < edge.size then
+                  let arg := edge[k]!
+                  -- Constant/alias propagation across incoming edges (ignoring self-loops `arg == p`)
+                  if arg != p then
+                    match consts.get? arg with
+                    | some cv =>
+                      match commonC? with
+                      | none => commonC? := some cv
+                      | some prev => if prev != cv then allSameC := false
+                    | none => allSameC := false
+                    match commonV? with
+                    | none => commonV? := some arg
+                    | some prev => if prev != arg then allSameV := false
+                else
+                  allSameC := false
+                  allSameV := false
+              -- Exact dominance & acyclicity guard: only alias `p -> v` when `v`'s defining block
+              -- strictly dominates `blk.id` (strict partial order => impossible to form cycles or use-before-def!).
+              if allSameV then
+                if let some v := commonV? then
+                  if let some defBid := defBlockId.get? v then
+                    if isUniqueDef v && strictlyDominates defBid blk.id && resolveAlias aliases v != p then
+                      aliases := aliases.insert p v
+                      changed := true
+              if allSameC then
+                if let some cv := commonC? then
+                  consts := consts.insert p cv
 
   let mut newBlocks : Array Block := Array.emptyWithCapacity f.blocks.size
 
@@ -905,13 +1015,27 @@ private def dcePass (f : Func) : Func × Bool := Id.run do
     Merges all identical constant-return exit blocks (e.g. multiple `Err.invalidAccountData`
     exits share ONE 2-slot `lddw r0, err; exit` tail block — slashes `.so` size!). -/
 private def cfgCleanupPass (f : Func) : Func × Bool := Id.run do
+  -- Track which blocks use each `VReg` so forwarding `bbK(ps): jmp bbT(ps)` NEVER deletes a
+  -- block parameter `p` that is still referenced directly inside another block!
+  let mut useBlocks : Std.HashMap VReg (Std.HashSet BlockId) := {}
+  for blk in f.blocks do
+    for s in blk.stmts do
+      for u in s.usedRegs do
+        useBlocks := useBlocks.insert u ((useBlocks.getD u {}).insert blk.id)
+    for u in blk.term.usedRegs do
+      useBlocks := useBlocks.insert u ((useBlocks.getD u {}).insert blk.id)
+  let usedOnlyIn (v : VReg) (bid : BlockId) : Bool :=
+    match useBlocks.get? v with
+    | none => true
+    | some bs => bs.toList.all (· == bid)
+
   let mut fwd : Std.HashMap BlockId BlockId := {}
-  -- 1. Detect trivial forwarding blocks `bbK(ps): jmp bbT(ps)`
+  -- 1. Detect trivial forwarding blocks `bbK(ps): jmp bbT(ps)` (only when every `p ∈ ps` is unused outside `bbK`!)
   for blk in f.blocks do
     if blk.id != 0 && blk.stmts.isEmpty then
       match blk.term with
       | .jmp tgt args =>
-        if tgt != blk.id && args == blk.params then
+        if tgt != blk.id && args == blk.params && blk.params.all (fun p => usedOnlyIn p blk.id) then
           fwd := fwd.insert blk.id tgt
       | _ => pure ()
 
@@ -1058,7 +1182,7 @@ private def switchDispatchPass (f : Func) : Func × Bool := Id.run do
         let mut defaultBlk := e0
         let mut chainIds : Array BlockId := #[]
         for _ in [0:64] do
-          if predCount.getD curId 0 != 1 then break
+          if curId == 0 || curId == blk.id || predCount.getD curId 0 != 1 then break
           match updatedMap.get? curId with
           | some nb =>
             if nb.params.isEmpty && nb.stmts.isEmpty then
@@ -1121,15 +1245,113 @@ private def switchDispatchPass (f : Func) : Func × Bool := Id.run do
   outBlocks := outBlocks ++ extraBlocks
   return ({ f with blocks := outBlocks }, true)
 
+/-- Formally Verified Jump-Threading Pass (`jumpThreadPass`):
+    Eliminates intermediate boolean-join dispatch blocks produced by Lean 4 LCNF for short-circuit
+    `&&` / `||` chains (such as `pubkeyEq` and multi-condition `SolanaM.require` guards!):
+    Suppose block `T(p)` has `T.id ≠ 0`, `stmts = #[]`, `params = #[p]` (with `p` unused outside `T`),
+    and `term = .brCmpImm op p imm tBlk #[] eBlk #[]` (`tBlk ≠ T.id`, `eBlk ≠ T.id`):
+    - **Rule 1 (Constant Edge Threading):** Any incoming edge `(T, #[arg])` where `arg` has a unique-def
+      constant `.constImm arg cv` is rewritten directly to `(if op.evalU64 cv (signExt32 imm) then tBlk else eBlk, #[])`.
+    - **Rule 2 (Unconditional Jump-to-Dispatch Inlining):** Any block `B` (`B.id ≠ T.id`) ending in
+      `.jmp T #[arg]` is rewritten directly to `.brCmpImm op arg imm tBlk #[] eBlk #[]` — immediately
+      unlocking `cmp + brCmpImm -> brCmp` fusion in `forwardOptPass` and dead-block removal in `cfgCleanupPass`! -/
+private def jumpThreadPass (f : Func) : Func × Bool := Id.run do
+  -- Collect unique-def `constImm` and block-use sets (strict SSA guard).
+  let mut defCount : Std.HashMap VReg Nat := {}
+  let mut useBlocks : Std.HashMap VReg (Std.HashSet BlockId) := {}
+  for fp in f.params do
+    defCount := defCount.insert fp (defCount.getD fp 0 + 1)
+  for blk in f.blocks do
+    for bp in blk.params do
+      defCount := defCount.insert bp (defCount.getD bp 0 + 1)
+    for s in blk.stmts do
+      if let some d := s.defReg? then
+        defCount := defCount.insert d (defCount.getD d 0 + 1)
+      for u in s.usedRegs do
+        useBlocks := useBlocks.insert u ((useBlocks.getD u {}).insert blk.id)
+    for u in blk.term.usedRegs do
+      useBlocks := useBlocks.insert u ((useBlocks.getD u {}).insert blk.id)
+  for (_, c) in defCount.toList do
+    if c > 1 then return (f, false)
+
+  let mut consts : Std.HashMap VReg UInt64 := {}
+  for blk in f.blocks do
+    for s in blk.stmts do
+      match s with
+      | .constImm d v => consts := consts.insert d v
+      | _ => pure ()
+
+  let usedOnlyIn (v : VReg) (bid : BlockId) : Bool :=
+    match useBlocks.get? v with
+    | none => true
+    | some bs => bs.toList.all (· == bid)
+
+  -- Detect empty 1-param dispatch blocks `T(p): brCmpImm op p imm tBlk #[] eBlk #[]`
+  let mut dispatchBlks : Std.HashMap BlockId (CmpOp × Int32 × BlockId × BlockId) := {}
+  for blk in f.blocks do
+    if blk.id != 0 && blk.stmts.isEmpty && blk.params.size == 1 then
+      let p := blk.params[0]!
+      if usedOnlyIn p blk.id then
+        match blk.term with
+        | .brCmpImm op l imm tBlk ta eBlk ea =>
+          if l == p && ta.isEmpty && ea.isEmpty && tBlk != blk.id && eBlk != blk.id then
+            dispatchBlks := dispatchBlks.insert blk.id (op, imm, tBlk, eBlk)
+        | _ => pure ()
+
+  if dispatchBlks.isEmpty then return (f, false)
+
+  let threadEdge (tgt : BlockId) (args : Array VReg) : BlockId × Array VReg × Bool :=
+    if args.size == 1 then
+      match dispatchBlks.get? tgt, consts.get? args[0]! with
+      | some (op, imm, tBlk, eBlk), some cv =>
+        let rhs : UInt64 := Int64.toUInt64 (Int64.ofInt imm.toInt)
+        let chosen := if op.evalU64 cv rhs then tBlk else eBlk
+        (chosen, #[], true)
+      | _, _ => (tgt, args, false)
+    else (tgt, args, false)
+
+  let mut changed := false
+  let mut newBlocks : Array Block := Array.emptyWithCapacity f.blocks.size
+  for blk in f.blocks do
+    let (t', cBlk) : Term × Bool :=
+      match blk.term with
+      | .jmp tgt args =>
+        let (t1, a1, c1) := threadEdge tgt args
+        if c1 then
+          (.jmp t1 a1, true)
+        else if args.size == 1 && tgt != blk.id then
+          match dispatchBlks.get? tgt with
+          | some (op, imm, tBlk, eBlk) =>
+            (.brCmpImm op args[0]! imm tBlk #[] eBlk #[], true)
+          | none => (.jmp tgt args, false)
+        else (.jmp tgt args, false)
+      | .br c t ta e ea =>
+        let (t1, ta1, c1) := threadEdge t ta
+        let (e1, ea1, c2) := threadEdge e ea
+        (.br c t1 ta1 e1 ea1, c1 || c2)
+      | .brCmp op l r t ta e ea =>
+        let (t1, ta1, c1) := threadEdge t ta
+        let (e1, ea1, c2) := threadEdge e ea
+        (.brCmp op l r t1 ta1 e1 ea1, c1 || c2)
+      | .brCmpImm op l imm t ta e ea =>
+        let (t1, ta1, c1) := threadEdge t ta
+        let (e1, ea1, c2) := threadEdge e ea
+        (.brCmpImm op l imm t1 ta1 e1 ea1, c1 || c2)
+      | other => (other, false)
+    if cBlk then changed := true
+    newBlocks := newBlocks.push { blk with term := t' }
+  return ({ f with blocks := newBlocks }, changed)
+
 /-- Run all IR optimization passes to a fixed point (bounded to 12 iterations). -/
 def optimizeFunc (f : Func) : Func := Id.run do
   let mut cur := f
   for _ in [0:12] do
     let (f1, c1) := forwardOptPass cur
-    let (f2, c2) := dcePass f1
-    let (f3, c3) := cfgCleanupPass f2
-    cur := f3
-    if !c1 && !c2 && !c3 then break
+    let (f2, c2) := jumpThreadPass f1
+    let (f3, c3) := dcePass f2
+    let (f4, c4) := cfgCleanupPass f3
+    cur := f4
+    if !c1 && !c2 && !c3 && !c4 then break
   let (fSw, cSw) := switchDispatchPass cur
   if cSw then
     let (fClean, _) := cfgCleanupPass fSw

@@ -102,11 +102,21 @@ def listNoDup [BEq α] : List α → Bool
   | []      => true
   | x :: xs => !xs.contains x && listNoDup xs
 
-/-- Check CFG structural integrity of `blocks` (unique IDs, block 0 exists, all edges match
-    existing target blocks with exact parameter arity, and all statement immediates are legal). -/
+/-- Collect every `VReg` defined in `params` and `blocks` (params + block params + stmt defs). -/
+def collectAllDefVRegs (params : Array VReg) (blocks : List Block) : List VReg :=
+  params.toList ++ blocks.flatMap fun blk =>
+    blk.params.toList ++ blk.stmts.toList.filterMap Stmt.defReg?
+
+/-- Check strict SSA unique-definition property: no `VReg` is defined more than once in `f`. -/
+def checkFuncSSA (params : Array VReg) (blocks : List Block) : Bool :=
+  listNoDup (collectAllDefVRegs params blocks)
+
+/-- Check CFG structural integrity of `blocks` (unique IDs, block 0 exists, strict SSA unique-def,
+    all edges match existing target blocks with exact parameter arity, and all statement immediates are legal). -/
 def checkBlocksCFG (params : Array VReg) (blocks : List Block) : Bool :=
   params.size ≤ 5 &&
   listNoDup (blocks.map (·.id)) &&
+  checkFuncSSA params blocks &&
   (findBlock? blocks 0).isSome &&
   blocks.all fun blk =>
     listNoDup blk.params.toList &&
@@ -407,12 +417,13 @@ def stackAccessLegal (base : Reg) (sz : MemSize) (off : Int16) : Bool :=
     (-4096 : Int) ≤ off.toInt && off.toInt + memSizeBytes sz ≤ 0
   else true
 
-/-- Check ALU immediate legality for strict sBPF v3. -/
+/-- Check ALU immediate legality for strict sBPF v3 (SIMD-0174: `SUB_IMM` computes `imm - dst`,
+    so `SUB64_IMM`/`SUB32_IMM` are strictly forbidden in validated sBPF v3 output!). -/
 def sbpfAluImmLegal (is64 : Bool) (op : AluOp) (imm : Int32) : Bool :=
   match op with
   | .lsh | .rsh | .arsh =>
     0 ≤ imm.toInt && imm.toInt < (if is64 then 64 else 32)
-  | .sub => imm.toInt ≠ -2147483648
+  | .sub => false
   | .div | .mod => imm.toInt ≠ 0
   | _ => true
 
