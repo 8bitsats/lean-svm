@@ -11,6 +11,7 @@ import EquivAsymmetricSvm.SbpfV3EncodingEquiv
 import EquivAsymmetricSvm.CompilerSemEquiv
 import EquivAsymmetricSvm.RuntimeAndElfEquiv
 import EquivAsymmetricSvm.BountyEndToEndTransfer
+import EquivAsymmetricSvm.LowerAndCfgEquiv
 
 namespace EquivAsymmetricSvm
 

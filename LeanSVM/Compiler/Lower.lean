@@ -102,28 +102,28 @@ structure LowerState where
 
 abbrev LowerM := StateT LowerState (Except String)
 
-private def freshVReg : LowerM VReg := do
+def freshVReg : LowerM VReg := do
   let st ← get
   let v := st.nextVReg
   set { st with nextVReg := v + 1 }
   return v
 
-private def newBlock (params : Array VReg := #[]) : LowerM BlockId := do
+def newBlock (params : Array VReg := #[]) : LowerM BlockId := do
   let st ← get
   let id := st.blocks.size
   set { st with blocks := st.blocks.push { id, params } }
   return id
 
-private def switchBlock (id : BlockId) : LowerM Unit :=
+def switchBlock (id : BlockId) : LowerM Unit :=
   modify fun st => { st with curBlock := id }
 
-private def emit (s : Stmt) : LowerM Unit :=
+def emit (s : Stmt) : LowerM Unit :=
   modify fun st =>
     let bid := st.curBlock
     let blk := st.blocks[bid]!
     { st with blocks := st.blocks.set! bid { blk with stmts := blk.stmts.push s } }
 
-private def setTerm (t : Term) : LowerM Unit :=
+def setTerm (t : Term) : LowerM Unit :=
   modify fun st =>
     let bid := st.curBlock
     let blk := st.blocks[bid]!
@@ -133,7 +133,7 @@ private def curBlockTerminated : LowerM Bool := do
   let st ← get
   return st.blocks[st.curBlock]!.term != .unreach
 
-private def emitConst (val : UInt64) : LowerM VReg := do
+def emitConst (val : UInt64) : LowerM VReg := do
   let r ← freshVReg
   emit (.constImm r val)
   return r
@@ -203,41 +203,54 @@ private def getOrAllocArgsPack (needBytes : Nat) : LowerM (VReg × Int16) := do
     emit (.stackAddr r newOff)
     return (r, newOff)
 
+mutual
 /-- Check if a `Val` carries zero runtime data (all fields recursively erased). -/
-private partial def valIsAllErased : Val → Bool
+def valIsAllErased : Val → Bool
   | .erased => true
-  | .structVal fields => fields.all valIsAllErased
-  | .ctorVal _ fields => fields.all valIsAllErased
+  | .structVal fields => valListIsAllErased fields.toList
+  | .ctorVal _ fields => valListIsAllErased fields.toList
   | _ => false
 
+/-- Check if every `Val` in a list carries zero runtime data. -/
+def valListIsAllErased : List Val → Bool
+  | [] => true
+  | v :: vs => valIsAllErased v && valListIsAllErased vs
+end
+
+mutual
 /-- Materialize a strictly scalar `Val` as a single `VReg`.
     Soundness invariant: NEVER silently drops payload fields from a multi-slot constructor or struct! -/
-private partial def valToReg (v : Val) : LowerM VReg := do
-  match v with
+def valToReg : Val → LowerM VReg
   | .reg r => return r
   | .natLit n => emitConst n.toUInt64
   | .erased => emitConst 0
-  | .ctorVal tag #[] => emitConst tag.toUInt64
   | .ctorVal tag fields =>
-    if fields.all valIsAllErased then
+    if valListIsAllErased fields.toList then
       emitConst tag.toUInt64
     else if tag == 0 then
       -- Single-ctor scalar wrapper (e.g. `UInt64.mk`, `BitVec.ofFin`, `Fin.mk`, or `SvmStep.ok v st`
       -- with 1 non-erased scalar field and erased ghost fields).
-      let live := fields.filter (fun f => !valIsAllErased f)
-      if live.size == 1 then valToReg live[0]!
-      else throw s!"expected scalar value for register, got multi-field constructor: {repr v}"
+      valToRegSingleLive fields.toList "expected scalar value for register, got multi-field constructor"
     else
-      throw s!"cannot coerce non-scalar tagged constructor (tag={tag}) with payload into single register: {repr v}"
+      throw s!"cannot coerce non-scalar tagged constructor (tag={tag}) with payload into single register"
   | .structVal fields =>
-    let live := fields.filter (fun f => !valIsAllErased f)
-    if live.isEmpty then emitConst 0
-    else if live.size == 1 then valToReg live[0]!
-    else throw s!"expected scalar value for register, got multi-field struct ({live.size} live fields): {repr v}"
+    if valListIsAllErased fields.toList then
+      emitConst 0
+    else
+      valToRegSingleLive fields.toList "expected scalar value for register, got multi-field struct"
   | .dynCtor tag payloads _ =>
     if payloads.isEmpty then return tag
-    else throw s!"cannot coerce dynamic tagged sum with {payloads.size} payload register(s) into single register: {repr v}"
+    else throw s!"cannot coerce dynamic tagged sum with {payloads.size} payload register(s) into single register"
   | other => throw s!"expected scalar value for register, got: {repr other}"
+
+/-- Extract and materialize the unique non-erased scalar field in a field list, failing if >1 live. -/
+def valToRegSingleLive : List Val → String → LowerM VReg
+  | [], _ => emitConst 0
+  | v :: vs, msg =>
+    if valIsAllErased v then valToRegSingleLive vs msg
+    else if valListIsAllErased vs then valToReg v
+    else throw msg
+end
 
 /-- Extract compile-time constant `Nat` if available (for `stackAlloc`, widths, etc.). -/
 private def valToConstNat? : Val → Option Nat
@@ -429,9 +442,22 @@ def unpackListFromRegs : List ValLayout → Array VReg → Nat → Except String
     return (v :: vs, p2)
 end
 
+/-- Pad `rs` with zero-initialized registers up to `n`, failing if `rs.size > n`. -/
+def padRegsTo (rs : Array VReg) (n : Nat) : LowerM (Array VReg) :=
+  if rs.size > n then
+    throw s!"layout mismatch: payload width {rs.size} exceeds taggedSum maxPayloadRegs {n}"
+  else
+    let rec go : Nat → Array VReg → LowerM (Array VReg)
+      | 0, out => return out
+      | k + 1, out => do
+        let z ← emitConst 0
+        go k (out.push z)
+    go (n - rs.size) rs
+
+mutual
 /-- Flatten a `Val` into exactly `layout.width` virtual registers according to `layout`.
     Soundness invariant: NEVER silently drops any non-erased field or payload! -/
-private partial def packValToLayout (v : Val) (layout : ValLayout) : LowerM (Array VReg) := do
+def packValToLayout (v : Val) (layout : ValLayout) : LowerM (Array VReg) := do
   match layout with
   | .erased =>
     if valIsAllErased v then return #[]
@@ -443,7 +469,7 @@ private partial def packValToLayout (v : Val) (layout : ValLayout) : LowerM (Arr
     | .reg r => return #[r]
     | .natLit n => return #[← emitConst n.toUInt64]
     | .ctorVal tag fields =>
-      if fields.all valIsAllErased then return #[← emitConst tag.toUInt64]
+      if valListIsAllErased fields.toList then return #[← emitConst tag.toUInt64]
       else throw s!"layout mismatch: expected payload-free enum tag, got {repr v}"
     | .dynCtor tag payloads _ =>
       if payloads.isEmpty then return #[tag]
@@ -451,13 +477,9 @@ private partial def packValToLayout (v : Val) (layout : ValLayout) : LowerM (Arr
     | other => throw s!"layout mismatch: expected enum tag, got {repr other}"
   | .struct fieldLayouts =>
     let packFields (fields : Array Val) : LowerM (Array VReg) := do
-      for idx in [fieldLayouts.size:fields.size] do
-        if !valIsAllErased fields[idx]! then
-          throw s!"layout mismatch: struct value has extra non-erased field at idx {idx}"
-      let mut out : Array VReg := #[]
-      for idx in [0:fieldLayouts.size] do
-        out := out ++ (← packValToLayout (fields.getD idx .erased) fieldLayouts[idx]!)
-      return out
+      if !valListIsAllErased (fields.extract fieldLayouts.size fields.size).toList then
+        throw s!"layout mismatch: struct value has extra non-erased field(s)"
+      packFieldsToLayouts fields 0 fieldLayouts.toList
     match v with
     | .structVal fields => packFields fields
     | .ctorVal 0 fields => packFields fields
@@ -473,34 +495,43 @@ private partial def packValToLayout (v : Val) (layout : ValLayout) : LowerM (Arr
       else throw s!"layout mismatch: expected struct of width {layout.width}, got natLit {n}"
     | other => throw s!"layout mismatch: expected struct {repr fieldLayouts}, got {repr other}"
   | .taggedSum ctorLayouts maxPay =>
-    let padTo (rs : Array VReg) (n : Nat) : LowerM (Array VReg) := do
-      if rs.size > n then
-        throw s!"layout mismatch: payload width {rs.size} exceeds taggedSum maxPayloadRegs {n}"
-      let mut out := rs
-      while out.size < n do
-        out := out.push (← emitConst 0)
-      return out
     match v with
     | .ctorVal tag fields =>
-      if tag >= ctorLayouts.size then
+      if h : tag < ctorLayouts.size then
+        let cLayouts := ctorLayouts[tag]
+        if !valListIsAllErased (fields.extract cLayouts.size fields.size).toList then
+          throw s!"layout mismatch: constructor tag {tag} has extra non-erased field(s)"
+        let payRegs ← packFieldsToLayouts fields 0 cLayouts.toList
+        let padded ← padRegsTo payRegs maxPay
+        let tagReg ← emitConst tag.toUInt64
+        return #[tagReg] ++ padded
+      else
         throw s!"layout mismatch: constructor tag {tag} out of range ({ctorLayouts.size} ctors)"
-      let cLayouts := ctorLayouts[tag]!
-      for idx in [cLayouts.size:fields.size] do
-        if !valIsAllErased fields[idx]! then
-          throw s!"layout mismatch: constructor tag {tag} has extra non-erased field at idx {idx}"
-      let mut payRegs : Array VReg := #[]
-      for idx in [0:cLayouts.size] do
-        payRegs := payRegs ++ (← packValToLayout (fields.getD idx .erased) cLayouts[idx]!)
-      let padded ← padTo payRegs maxPay
-      let tagReg ← emitConst tag.toUInt64
-      return #[tagReg] ++ padded
     | .dynCtor tagReg payloads _ =>
-      let padded ← padTo payloads maxPay
+      let padded ← padRegsTo payloads maxPay
       return #[tagReg] ++ padded
     | .reg tagReg =>
       if maxPay == 0 then return #[tagReg]
       else throw s!"layout mismatch: cannot widen scalar reg v{tagReg} into taggedSum (maxPay={maxPay})"
     | other => throw s!"layout mismatch: expected taggedSum (maxPay={maxPay}), got {repr other}"
+termination_by sizeOf layout
+decreasing_by
+  all_goals simp_wf
+  · cases fieldLayouts; simp; omega
+  · have hElem : sizeOf ctorLayouts[tag] < sizeOf ctorLayouts := Array.sizeOf_getElem ctorLayouts tag h
+    have hList : sizeOf ctorLayouts[tag].toList < sizeOf ctorLayouts[tag] := by
+      cases ctorLayouts[tag]; simp
+    omega
+
+/-- Flatten a list of field layouts from `fields` starting at index `idx`. -/
+def packFieldsToLayouts (fields : Array Val) (idx : Nat) : List ValLayout → LowerM (Array VReg)
+  | [] => return #[]
+  | fl :: fls => do
+    let r1 ← packValToLayout (fields.getD idx .erased) fl
+    let r2 ← packFieldsToLayouts fields (idx + 1) fls
+    return r1 ++ r2
+termination_by ls => sizeOf ls
+end
 
 /-- Map `Val` of a `SolanaM Unit` / `UInt64` entrypoint return to the `r0` exit code `VReg`. -/
 private def lowerEntryReturn (v : Val) : LowerM Unit := do
@@ -547,7 +578,7 @@ private def lowerArg (envMap : Std.HashMap FVarId Val) (a : Arg .pure) : Val :=
   | .erased | .type .. => .erased
 
 /-- Lower a known binary scalar operation (`UInt64`, `UInt32`, `UInt16`, `UInt8`, `Nat`). -/
-private def lowerBinScalar (op : BinOp) (mask? : Option UInt64) (a b : Val) : LowerM Val := do
+def lowerBinScalar (op : BinOp) (mask? : Option UInt64) (a b : Val) : LowerM Val := do
   let ra ← valToReg a
   let rb ← valToReg b
   let dst ← freshVReg
@@ -562,7 +593,7 @@ private def lowerBinScalar (op : BinOp) (mask? : Option UInt64) (a b : Val) : Lo
 
 /-- Lower Lean's saturating `Nat.sub` (`if a < b then 0 else a - b`) so `(0 : Nat) - 1 = 0`
     matches Lean semantics instead of wrapping modulo `2^64`. -/
-private def lowerSaturatingSub (a b : Val) : LowerM Val := do
+def lowerSaturatingSub (a b : Val) : LowerM Val := do
   match a, b with
   | .natLit x, .natLit y => return .natLit (x - y)
   | _, _ =>
@@ -587,7 +618,7 @@ private def lowerSaturatingSub (a b : Val) : LowerM Val := do
     raise sBPF `DivisionByZero`. For `.div32`/`.mod32`, masks `b` (and `a` on the zero-mod path)
     to 32 bits so high bits cannot bypass the zero guard; `VRange` folds away the mask and guard
     whenever operands are statically known to be 32-bit / nonzero! -/
-private def lowerDivModScalar (op : BinOp) (a b : Val) : LowerM Val := do
+def lowerDivModScalar (op : BinOp) (a b : Val) : LowerM Val := do
   let isDiv := match op with | .div64 | .div32 => true | _ => false
   let mask32IfNeeded (r : VReg) : LowerM VReg := do
     if op.is32 then
@@ -627,7 +658,7 @@ private def lowerDivModScalar (op : BinOp) (a b : Val) : LowerM Val := do
     return .reg jp
 
 /-- Lower a known scalar comparison (`UInt64/32/16/8`, `Nat`, `Bool`). -/
-private def lowerCmpScalar (op : CmpOp) (a b : Val) : LowerM Val := do
+def lowerCmpScalar (op : CmpOp) (a b : Val) : LowerM Val := do
   let ra ← valToReg a
   let rb ← valToReg b
   let dst ← freshVReg
@@ -656,7 +687,7 @@ def hardwareIntrinsicRuntimeArity? : Name → Option Nat
     arguments remain intact, and failing loudly instead of falling through to closure errors if
     LCNF dropped a runtime parameter from a hardware intrinsic).
     Returns `some val` if handled, or `none` if it should be inlined as a user/library declaration. -/
-private def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Option Val) := do
+def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Option Val) := do
   -- Filter out leading erased/type args where Lean polymorphic functions pass type args
   let nonErased := vals.filter (fun v => match v with | .erased => false | _ => true)
   let (baseName, isRedArg) := stripRedArg declName

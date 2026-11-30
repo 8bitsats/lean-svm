@@ -14,4 +14,5 @@ import LeanSVM.Compiler.RegAlloc
 import LeanSVM.Compiler.CodeGen
 import LeanSVM.Compiler.Validate
 import LeanSVM.Compiler.Proofs
+import LeanSVM.Compiler.LowerProofs
 import LeanSVM.Compiler.Driver
