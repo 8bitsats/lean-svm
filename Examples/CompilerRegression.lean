@@ -31,6 +31,11 @@ structure Triplet where
   y : UInt32
   flag : Bool
 
+/-- Outlined helper with an unused parameter (LCNF emits `useRedArg._redArg`) verifying
+    `._redArg` lowering and `@[noinline]` preservation across arity reduction. -/
+@[noinline] def useRedArg (_unused : UInt64) (x : UInt64) : UInt64 :=
+  x + 33
+
 /-- Outlined helper taking `Option UInt64` (exact PR #6 regression: must pass tag + payload!). -/
 @[noinline] def useOpt (o : Option UInt64) : UInt64 :=
   match o with
@@ -188,5 +193,6 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     AccountView.writeDataU64 outAcc 224 excRes
     AccountView.writeDataU64 outAcc 232 tripRes
     AccountView.writeDataU64 outAcc 240 loopRes
+    AccountView.writeDataU64 outAcc 248 (useRedArg natSeed div64In)
 
 end Examples.CompilerRegression

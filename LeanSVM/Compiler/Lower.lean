@@ -634,13 +634,39 @@ private def lowerCmpScalar (op : CmpOp) (a b : Val) : LowerM Val := do
   emit (.cmp op dst ra rb)
   return .reg dst
 
+/-- Strip Lean LCNF's `._redArg` arity-reduction suffix if present. -/
+def stripRedArg (n : Name) : Name × Bool :=
+  match n with
+  | .str p "_redArg" => (p, true)
+  | _ => (n, false)
+
+/-- Expected count of non-`SvmState` runtime arguments for every LeanSVM hardware intrinsic. -/
+def hardwareIntrinsicRuntimeArity? : Name → Option Nat
+  | ``LeanSVM.rawLoadU8 | ``LeanSVM.rawLoadU16 | ``LeanSVM.rawLoadU32 | ``LeanSVM.rawLoadU64
+  | ``LeanSVM.rawStackAlloc | ``LeanSVM.sysLog | ``LeanSVM.sysGetClock => some 1
+  | ``LeanSVM.rawStoreU8 | ``LeanSVM.rawStoreU16 | ``LeanSVM.rawStoreU32 | ``LeanSVM.rawStoreU64 => some 2
+  | ``LeanSVM.sysLogComputeUnits => some 0
+  | ``LeanSVM.sysMemcpy | ``LeanSVM.sysMemset | ``LeanSVM.sysSha256 => some 3
+  | ``LeanSVM.sysMemcmp => some 4
+  | ``LeanSVM.sysLog64 | ``LeanSVM.sysInvokeSignedC => some 5
+  | _ => none
+
 /-- Lower a `LetValue.const` call if it is a recognized Lean primitive or LeanSVM hardware intrinsic.
+    Handles Lean LCNF `._redArg` arity-reduced variants safely (only lowering when all runtime
+    arguments remain intact, and failing loudly instead of falling through to closure errors if
+    LCNF dropped a runtime parameter from a hardware intrinsic).
     Returns `some val` if handled, or `none` if it should be inlined as a user/library declaration. -/
 private def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Option Val) := do
   -- Filter out leading erased/type args where Lean polymorphic functions pass type args
   let nonErased := vals.filter (fun v => match v with | .erased => false | _ => true)
+  let (baseName, isRedArg) := stripRedArg declName
 
-  match declName with
+  if isRedArg then
+    if let some expectedArity := hardwareIntrinsicRuntimeArity? baseName then
+      if nonErased.size < expectedArity then
+        throw s!"hardware intrinsic '{baseName}' was arity-reduced to '{declName}' by Lean LCNF with dropped runtime parameter(s) (expected {expectedArity}, got {nonErased.size}); ensure its pure Lean model uses all runtime parameters"
+
+  match baseName with
   -- === LeanSVM Hardware Memory Intrinsics ===
   | ``LeanSVM.rawLoadU8 =>
     let ptr ← valToReg (vals.getD 0 .erased)
@@ -920,7 +946,7 @@ private def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Opt
   | ``Bool.decEq | ``Bool.beq => some <$> lowerCmpScalar .eq (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``Decidable.decide | ``instDecidableEqBool | ``instDecidableNot =>
     -- In mono LCNF, `Decidable` is represented as `Bool` (0 or 1)!
-    if declName == ``instDecidableNot then
+    if baseName == ``instDecidableNot then
       let r ← valToReg (nonErased.getD 0 .erased)
       let dst ← freshVReg
       emit (.binImm .xor64 dst r 1)
@@ -928,12 +954,17 @@ private def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Opt
     else
       return some (nonErased.getD 0 .erased)
 
-  -- === Polymorphic BEq / bne / Ord helpers that occasionally remain in mono LCNF ===
+  -- === Polymorphic BEq / bne / Ord helpers (incl. `bne._redArg`) that occasionally remain in mono LCNF ===
   | ``bne =>
-    -- `bne α inst a b` -> `a != b`
+    -- `bne α inst a b` / `bne._redArg inst a b` -> `a != b` (only when operands are scalars!)
     let n := nonErased.size
     if n >= 2 then
-      some <$> lowerCmpScalar .ne nonErased[n - 2]! nonErased[n - 1]!
+      let lhs := nonErased[n - 2]!
+      let rhs := nonErased[n - 1]!
+      match lhs, rhs with
+      | .reg _, .reg _ | .reg _, .natLit _ | .natLit _, .reg _ | .natLit _, .natLit _ =>
+        some <$> lowerCmpScalar .ne lhs rhs
+      | _, _ => return none
     else return none
 
   -- === Zero-cost Unit / PUnit / SvmState constructors ===
@@ -988,19 +1019,13 @@ private partial def codeMayFail (env : Environment) (c : Code .pure)
     let declMayFail : Bool :=
       match d.value with
       | .const n _ _ _ =>
-        if n == ``LeanSVM.SvmStep.err || n == ``LeanSVM.SolanaM.fail ||
-           n == ``LeanSVM.SolanaM.require || n == ``LeanSVM.sysInvokeSignedC then
+        let (baseName, _) := stripRedArg n
+        if baseName == ``LeanSVM.SvmStep.err || baseName == ``LeanSVM.SolanaM.fail ||
+           baseName == ``LeanSVM.SolanaM.require || baseName == ``LeanSVM.sysInvokeSignedC then
           true
-        else if n == ``LeanSVM.SvmStep.ok || isCtor env n then
+        else if baseName == ``LeanSVM.SvmStep.ok || isCtor env baseName then
           false
-        else if n == ``LeanSVM.rawLoadU8 || n == ``LeanSVM.rawLoadU16 ||
-                n == ``LeanSVM.rawLoadU32 || n == ``LeanSVM.rawLoadU64 ||
-                n == ``LeanSVM.rawStoreU8 || n == ``LeanSVM.rawStoreU16 ||
-                n == ``LeanSVM.rawStoreU32 || n == ``LeanSVM.rawStoreU64 ||
-                n == ``LeanSVM.rawStackAlloc || n == ``LeanSVM.sysLog ||
-                n == ``LeanSVM.sysLog64 || n == ``LeanSVM.sysLogComputeUnits ||
-                n == ``LeanSVM.sysMemcpy || n == ``LeanSVM.sysMemset ||
-                n == ``LeanSVM.sysGetClock || n == ``LeanSVM.sysSha256 then
+        else if (hardwareIntrinsicRuntimeArity? baseName).isSome then
           false
         else if visited.contains n then
           false
@@ -1083,7 +1108,8 @@ private partial def containsSyscall (c : Code .pure) : Bool :=
   | .let d k =>
     let hit := match d.value with
       | .const n _ _ _ =>
-        n == ``LeanSVM.sysGetClock || n == ``LeanSVM.sysSha256 || n == ``LeanSVM.sysInvokeSignedC
+        let (baseName, _) := stripRedArg n
+        baseName == ``LeanSVM.sysGetClock || baseName == ``LeanSVM.sysSha256 || baseName == ``LeanSVM.sysInvokeSignedC
       | _ => false
     hit || containsSyscall k
   | .jp d k => containsSyscall d.value || containsSyscall k
@@ -1108,6 +1134,7 @@ private def shouldAutoOutline (env : Environment) (callCounts : Std.HashMap Name
           (ns.startsWith "LeanSVM.AccountView." && n != `LeanSVM.AccountView.nextCursor) then
     false
   else if Lean.Compiler.hasNoInlineAttribute env n ||
+          Lean.Compiler.hasNoInlineAttribute env (stripRedArg n).1 ||
           ns.endsWith "div128Loop" || ns.endsWith "isqrt64" then
     true
   else

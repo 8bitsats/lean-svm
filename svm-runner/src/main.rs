@@ -1049,6 +1049,7 @@ fn test_compiler_optimizations() {
     assert_eq!(u64::from_le_bytes(d[224..232].try_into().unwrap()), 1042, "useExc(.error 42) must return 1042");
     assert_eq!(u64::from_le_bytes(d[232..240].try_into().unwrap()), 7, "useTriplet(⟨3,4,false⟩) must return 7");
     assert_eq!(u64::from_le_bytes(d[240..248].try_into().unwrap()), 999, "sumOptLoop 0 none must return none -> 999");
+    assert_eq!(u64::from_le_bytes(d[248..256].try_into().unwrap()), 33, "useRedArg 0 0 must return 33");
     assert!(meta.compute_units_consumed < 650, "expected inline memsets + scalar guards + syscalls + non-scalar helpers < 650 CUs, got {}", meta.compute_units_consumed);
 
     // Also test positive non-zero Nat.sub (5 - 1 = 4) and positive non-zero div/mod (1000 / 7 = 142, 1000 % 7 = 6, 142 ^ 6 = 136)
@@ -1080,6 +1081,7 @@ fn test_compiler_optimizations() {
     assert_eq!(u64::from_le_bytes(dp[224..232].try_into().unwrap()), 57, "useExc(.ok (5, 7)) must return 57");
     assert_eq!(u64::from_le_bytes(dp[232..240].try_into().unwrap()), 13, "useTriplet(⟨5,7,true⟩) must return 13");
     assert_eq!(u64::from_le_bytes(dp[240..248].try_into().unwrap()), 15, "sumOptLoop 5 none must return some 15");
+    assert_eq!(u64::from_le_bytes(dp[248..256].try_into().unwrap()), 40, "useRedArg 5 7 must return 40");
 
     // And test UInt32 divisor = 0x1_0000_0000 (low 32 bits == 0, high 32 bits != 0 -> UInt32 div/mod by 0!)
     let mut ix_data2 = Vec::with_capacity(42);

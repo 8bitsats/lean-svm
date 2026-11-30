@@ -6126,4 +6126,21 @@ theorem unpackValFromRegs_taggedSum_exact (ctorLayouts : Array (Array ValLayout)
   · simp only [Array.size_extract]
     omega
 
+/-- **THEOREM (`stripRedArg` Exact Arity-Reduction Suffix Stripping)**:
+    Directly on production `LeanSVM.Compiler.stripRedArg`:
+    1. Any `._redArg`-suffixed name strips cleanly to `(base, true)`.
+    2. Any non-`_redArg` name is preserved unchanged with `false`. -/
+theorem stripRedArg_redArg (base : Lean.Name) :
+    stripRedArg (.str base "_redArg") = (base, true) := rfl
+
+theorem stripRedArg_plain (n : Lean.Name) (h : ∀ p, n ≠ .str p "_redArg") :
+    stripRedArg n = (n, false) := by
+  cases n with
+  | anonymous => rfl
+  | num _ _ => rfl
+  | str p s =>
+    by_cases hs : s = "_redArg"
+    · exact absurd (by rw [hs]) (h p)
+    · simp [stripRedArg]
+
 end LeanSVM.Compiler.Proofs
