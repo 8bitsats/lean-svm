@@ -153,6 +153,21 @@ lake exe lean-svm build Examples.Amm Examples.Amm.entrypoint -o build/amm.so
 
 ---
 
+## Consensus Equivalence to `asymmetric-research/lean-svm` (`equiv-asymmetric-svm/`)
+
+To keep core `lean-svm` strictly zero-dependency, the machine-checked equivalence suite against [`asymmetric-research/lean-svm`](https://github.com/asymmetric-research/lean-svm) (rev `61170a60b7ce`, Firedancer/Agave consensus sBPF v3 + SVM runtime specification) lives in the standalone sub-package [`equiv-asymmetric-svm/`](equiv-asymmetric-svm/):
+
+- [`EquivAsymmetricSvm/SbpfV3EncodingEquiv.lean`](equiv-asymmetric-svm/EquivAsymmetricSvm/SbpfV3EncodingEquiv.lean) — bit-exact `pushRawInsn` → `Svm.RawInstr.ofWord` → `Svm.decode .v3` roundtrip across all `LeanSVM.SBPF.Insn` variants, plus exact Murmur3-32 syscall hash equality (`hashSyscallName = Svm.symbolKey`) across all 23 Solana syscalls.
+- [`EquivAsymmetricSvm/CompilerSemEquiv.lean`](equiv-asymmetric-svm/EquivAsymmetricSvm/CompilerSemEquiv.lean) — bridges `LeanSVM.Compiler.Proofs` (`evalAlu64`, `evalAlu32SBPF`, `evalJmpCond`, `execInsn`, `execStraight`, `emitConst64`) and all control-flow instructions (`ja`, `jccReg`, `jccImm`, `callSyscall`, `exit`) directly to `Svm.aluEval .v3`, `Svm.Cond.eval`, `Svm.step`, and `Svm.run`.
+- [`EquivAsymmetricSvm/RuntimeAndElfEquiv.lean`](equiv-asymmetric-svm/EquivAsymmetricSvm/RuntimeAndElfEquiv.lean) — `pushEhdr` ↔ `Svm.Elf.Ehdr.read` (`v3` / SIMD-0189), static verifier acceptance under `Svm.verifyInstr` across all valid emitted sBPF v3 instructions, and bit-exact `LeanSVM` ↔ `Svm.Memory` load/store agreement.
+- [`EquivAsymmetricSvm/BountyEndToEndTransfer.lean`](equiv-asymmetric-svm/EquivAsymmetricSvm/BountyEndToEndTransfer.lean) — transfers `LeanSVM` `SvmState` safety/conservation/authorization invariants onto `Svm.run`, `Svm.Conformance.observe`, and multi-transaction `Svm.SlotBank` traces (`Svm.SlotBank.commit_conserves`, `Svm.SlotBank.failed_txn_preserves_program`, `Svm.run_exit_keeps`).
+
+```bash
+cd equiv-asymmetric-svm && lake build
+```
+
+---
+
 ## License & Disclaimer
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
