@@ -6060,4 +6060,70 @@ theorem pushEhdr_sbpf_v3_header_exact (eShoff : UInt64) (ePhnum eShnum eShstrndx
   rw [hList]
   exact ⟨by simpa using hsz, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+/-! ## Multi-Register `ValLayout` Unpacking Soundness (`LeanSVM.Compiler.Lower`) -/
+
+mutual
+/-- **THEOREM (`unpackValFromRegs` Exact Width Preservation & Zero-Drop Completeness)**:
+    Directly on production `LeanSVM.Compiler.unpackValFromRegs` / `unpackListFromRegs`:
+    whenever `pos + l.width ≤ regs.size`, unpacking ALWAYS succeeds and consumes
+    EXACTLY `l.width` registers (`nextPos = pos + l.width`). -/
+theorem unpackValFromRegs_ok_of_le (l : ValLayout) (regs : Array VReg) (pos : Nat)
+    (h : pos + l.width ≤ regs.size) :
+    ∃ v, unpackValFromRegs l regs pos = .ok (v, pos + l.width) := by
+  cases l with
+  | erased =>
+    exact ⟨.erased, rfl⟩
+  | scalar =>
+    have hlt : pos < regs.size := by simp [ValLayout.width] at h; omega
+    exact ⟨.reg regs[pos], by simp [unpackValFromRegs, ValLayout.width, hlt]⟩
+  | enumTag =>
+    have hlt : pos < regs.size := by simp [ValLayout.width] at h; omega
+    exact ⟨.reg regs[pos], by simp [unpackValFromRegs, ValLayout.width, hlt]⟩
+  | struct fields =>
+    simp only [ValLayout.width] at h
+    rcases unpackListFromRegs_ok_of_le fields.toList regs pos h with ⟨vs, hvs⟩
+    refine ⟨.structVal vs.toArray, ?_⟩
+    simp [unpackValFromRegs, ValLayout.width, hvs, Bind.bind, Except.bind, Pure.pure, Except.pure]
+  | taggedSum ctorLayouts maxPay =>
+    have hle : pos + 1 + maxPay ≤ regs.size := by simp [ValLayout.width] at h; omega
+    refine ⟨.dynCtor regs[pos]! (regs.extract (pos + 1) (pos + 1 + maxPay)) (some ctorLayouts), ?_⟩
+    simp only [unpackValFromRegs, ValLayout.width, hle, ↓reduceIte]
+    have hEq : pos + 1 + maxPay = pos + (1 + maxPay) := by omega
+    rw [hEq]
+
+/-- Companion completeness theorem for `unpackListFromRegs`. -/
+theorem unpackListFromRegs_ok_of_le (ls : List ValLayout) (regs : Array VReg) (pos : Nat)
+    (h : pos + ValLayout.widths ls ≤ regs.size) :
+    ∃ vs, unpackListFromRegs ls regs pos = .ok (vs, pos + ValLayout.widths ls) := by
+  cases ls with
+  | nil =>
+    exact ⟨[], by simp [unpackListFromRegs, ValLayout.widths]⟩
+  | cons l rest =>
+    simp only [ValLayout.widths] at h
+    have h1 : pos + l.width ≤ regs.size := by omega
+    rcases unpackValFromRegs_ok_of_le l regs pos h1 with ⟨v, hv⟩
+    have h2 : (pos + l.width) + ValLayout.widths rest ≤ regs.size := by omega
+    rcases unpackListFromRegs_ok_of_le rest regs (pos + l.width) h2 with ⟨vs, hvs⟩
+    refine ⟨v :: vs, ?_⟩
+    simp only [unpackListFromRegs, ValLayout.widths, hv, Bind.bind, Except.bind, hvs,
+      Pure.pure, Except.pure]
+    have hEq : pos + l.width + ValLayout.widths rest = pos + (l.width + ValLayout.widths rest) := by omega
+    rw [hEq]
+end
+
+/-- **THEOREM (`unpackValFromRegs` Tagged-Sum Zero-Drop Payload Preservation)**:
+    Unpacking a `.taggedSum ctorLayouts maxPay` value from `regs[pos..pos+1+maxPay)` ALWAYS
+    preserves the exact tag register `regs[pos]!`, all `maxPay` payload registers without
+    truncation (`payloads.size = maxPay`), and the full `ctorLayouts` metadata! -/
+theorem unpackValFromRegs_taggedSum_exact (ctorLayouts : Array (Array ValLayout)) (maxPay : Nat)
+    (regs : Array VReg) (pos : Nat) (h : pos + 1 + maxPay ≤ regs.size) :
+    unpackValFromRegs (.taggedSum ctorLayouts maxPay) regs pos =
+      .ok (.dynCtor regs[pos]! (regs.extract (pos + 1) (pos + 1 + maxPay)) (some ctorLayouts),
+           pos + 1 + maxPay) ∧
+    (regs.extract (pos + 1) (pos + 1 + maxPay)).size = maxPay := by
+  constructor
+  · simp [unpackValFromRegs, h]
+  · simp only [Array.size_extract]
+    omega
+
 end LeanSVM.Compiler.Proofs

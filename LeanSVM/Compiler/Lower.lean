@@ -23,6 +23,33 @@ namespace LeanSVM.Compiler
 open Lean
 open Lean.Compiler.LCNF
 
+/-- Exact multi-register layout of a zero-allocation unboxed LCNF type.
+    Every type crossing a register boundary (join point, tail-recursive loop, or outlined helper)
+    is assigned a `ValLayout` determining the exact number of `VReg`s (`ValLayout.width`) and how
+    values are flattened/reconstructed without ever dropping fields. -/
+inductive ValLayout where
+  | erased
+  | scalar
+  | enumTag
+  | struct (fields : Array ValLayout)
+  | taggedSum (ctorLayouts : Array (Array ValLayout)) (maxPayloadRegs : Nat)
+  deriving Repr, Inhabited, BEq
+
+mutual
+/-- Total number of runtime `VReg`s required to represent a value with layout `l`. -/
+def ValLayout.width : ValLayout → Nat
+  | .erased => 0
+  | .scalar => 1
+  | .enumTag => 1
+  | .struct fields => ValLayout.widths fields.toList
+  | .taggedSum _ maxPay => 1 + maxPay
+
+/-- Sum of widths across a list of field layouts. -/
+def ValLayout.widths : List ValLayout → Nat
+  | [] => 0
+  | x :: xs => x.width + ValLayout.widths xs
+end
+
 /-- Compile-time unboxed representation of any LCNF value (ZERO heap objects!). -/
 inductive Val where
   | erased
@@ -31,9 +58,11 @@ inductive Val where
   | strLit (roOff : UInt32) (byteLen : UInt64)
   | structVal (fields : Array Val)
   | ctorVal (tag : Nat) (fields : Array Val)
-  /-- Dynamically-tagged unboxed constructor (e.g., `SvmStep` / `Option` across a branch merge).
-      Lives purely in virtual registers: `tag` + unboxed `payload` regs! -/
+  /-- Dynamically-tagged unboxed constructor (e.g., `SvmStep` / `Option` / `Except` across a branch merge).
+      Lives purely in virtual registers: `tag` + unboxed `payloads` regs, with optional per-ctor
+      `ValLayout` metadata for reconstructing nested non-scalar payloads! -/
   | dynCtor (tag : VReg) (payloads : Array VReg)
+      (ctorLayouts? : Option (Array (Array ValLayout)) := none)
   deriving Repr, Inhabited
 
 /-- Continuation describing what to do with a function/block's return `Val`. -/
@@ -45,9 +74,9 @@ inductive RetTarget where
 
 /-- Join point descriptor for LCNF `Code.jp` / `Code.jmp` and tail-recursive self-loops. -/
 structure JpInfo where
-  blockId   : BlockId
-  paramRegs : Array VReg -- flat VReg params of the target basic block
-  paramKind : Array Bool -- true = takes a VReg, false = erased (skip)
+  blockId      : BlockId
+  paramRegs    : Array VReg      -- flat VReg params of the target basic block
+  paramLayouts : Array ValLayout -- exact multi-register layout of each LCNF parameter
 
 /-- Mutable builder state for lowering one Solana entrypoint into a single optimized `Func`
     plus optional outlined internal sBPF helper functions (`call local_fn`). -/
@@ -63,7 +92,7 @@ structure LowerState where
   /-- Reusable stack arg-pack buffer `(baseOff, byteCap)` for `> 5`-arg outlined helpers. -/
   callArgsPack?   : Option (Int16 × Nat) := none
   /-- Stack of active inlined-function frames for tail-recursion loop detection. -/
-  activeRecLoops  : List (Name × BlockId × Array VReg × Array Bool) := []
+  activeRecLoops  : List (Name × BlockId × Array VReg × Array ValLayout) := []
   /-- Outlined pure scalar helper functions (compiled once, called via 1-CU sBPF `call`). -/
   outlinedHelpers : Array Func := #[]
   outlinedNames   : Std.HashMap Name String := {}
@@ -174,20 +203,40 @@ private def getOrAllocArgsPack (needBytes : Nat) : LowerM (VReg × Int16) := do
     emit (.stackAddr r newOff)
     return (r, newOff)
 
-/-- Materialize a `Val` as a single scalar `VReg`. -/
-private def valToReg (v : Val) : LowerM VReg := do
+/-- Check if a `Val` carries zero runtime data (all fields recursively erased). -/
+private partial def valIsAllErased : Val → Bool
+  | .erased => true
+  | .structVal fields => fields.all valIsAllErased
+  | .ctorVal _ fields => fields.all valIsAllErased
+  | _ => false
+
+/-- Materialize a strictly scalar `Val` as a single `VReg`.
+    Soundness invariant: NEVER silently drops payload fields from a multi-slot constructor or struct! -/
+private partial def valToReg (v : Val) : LowerM VReg := do
   match v with
   | .reg r => return r
   | .natLit n => emitConst n.toUInt64
   | .erased => emitConst 0
   | .ctorVal tag #[] => emitConst tag.toUInt64
-  | .ctorVal tag #[.erased] => emitConst tag.toUInt64
-  | .ctorVal 0 #[a, .erased] => valToReg a
-  | .ctorVal tag #[a] =>
-    -- Single-field wrapper (e.g. `UInt64.mk`, `BitVec.ofFin`, `Fin.mk`)
-    if tag == 0 then valToReg a else emitConst tag.toUInt64
-  | .structVal #[a] => valToReg a
-  | .dynCtor tag _ => return tag
+  | .ctorVal tag fields =>
+    if fields.all valIsAllErased then
+      emitConst tag.toUInt64
+    else if tag == 0 then
+      -- Single-ctor scalar wrapper (e.g. `UInt64.mk`, `BitVec.ofFin`, `Fin.mk`, or `SvmStep.ok v st`
+      -- with 1 non-erased scalar field and erased ghost fields).
+      let live := fields.filter (fun f => !valIsAllErased f)
+      if live.size == 1 then valToReg live[0]!
+      else throw s!"expected scalar value for register, got multi-field constructor: {repr v}"
+    else
+      throw s!"cannot coerce non-scalar tagged constructor (tag={tag}) with payload into single register: {repr v}"
+  | .structVal fields =>
+    let live := fields.filter (fun f => !valIsAllErased f)
+    if live.isEmpty then emitConst 0
+    else if live.size == 1 then valToReg live[0]!
+    else throw s!"expected scalar value for register, got multi-field struct ({live.size} live fields): {repr v}"
+  | .dynCtor tag payloads _ =>
+    if payloads.isEmpty then return tag
+    else throw s!"cannot coerce dynamic tagged sum with {payloads.size} payload register(s) into single register: {repr v}"
   | other => throw s!"expected scalar value for register, got: {repr other}"
 
 /-- Extract compile-time constant `Nat` if available (for `stackAlloc`, widths, etc.). -/
@@ -225,10 +274,233 @@ private def isCtor (env : Environment) (name : Name) : Bool :=
 
 /-- Check if an LCNF type is a zero-cost erased type (`Unit`, `PUnit`, `SvmState`, `lcErased`). -/
 private def isErasedType (ty : Expr) : Bool :=
-  match ty.getAppFn with
+  match ty.consumeMData.getAppFn with
   | .const n _ =>
     n == ``Unit || n == ``PUnit || n == ``LeanSVM.SvmState || n == `lcErased || n == `lcAny
   | _ => false
+
+private def peelForallTy (e : Expr) : Expr :=
+  match e with
+  | .forallE _ _ b _ => peelForallTy b
+  | other => other
+
+/-- Check whether `e` is a `Prop` type (erased at runtime, 0 registers). -/
+private partial def isPropType (env : Environment) (e : Expr) : Bool :=
+  match e.consumeMData with
+  | .forallE _ _ b _ => isPropType env b
+  | other =>
+    match other.getAppFn with
+    | .const n _ =>
+      match env.find? n with
+      | some ci =>
+        match peelForallTy ci.type with
+        | .sort l => l.isZero
+        | _ => false
+      | none => false
+    | _ => false
+
+/-- Maximum flat virtual registers allowed for a single unboxed value across register boundaries. -/
+private def maxLayoutRegs : Nat := 16
+
+/-- Compute the exact multi-register `ValLayout` of any monomorphic LCNF type `ty` in `env`.
+    Returns `none` for unrepresentable types (recursive inductives, closures, heap types like
+    `String`/`Array`, indexed families, dependent runtime fields, or widths `> maxLayoutRegs`)
+    so register boundaries NEVER silently truncate multi-register values to 1 register! -/
+partial def computeLayout? (env : Environment) (ty : Expr)
+    (visited : Std.HashSet Name := {}) (fuel : Nat := 16) : Option ValLayout :=
+  if fuel == 0 then none
+  else
+    let ty := ty.consumeMData
+    if ty.isSort then some .erased
+    else if ty.isForall then none
+    else if isPropType env ty then some .erased
+    else
+      match ty.getAppFn with
+      | .const n _ =>
+        if n == ``Unit || n == ``PUnit || n == ``LeanSVM.SvmState || n == `lcErased then
+          some .erased
+        else if n == `lcAny then
+          -- Polymorphic/unspecialized boxed object in Mono LCNF: cannot assume 1 scalar register!
+          none
+        else if n == ``UInt64 || n == ``UInt32 || n == ``UInt16 || n == ``UInt8 ||
+                n == ``USize || n == ``Bool || n == ``Nat ||
+                n == ``Int64 || n == ``Int32 || n == ``Int16 || n == ``Int8 ||
+                n == ``Char || n == ``Fin || n == ``BitVec then
+          some .scalar
+        else if n == ``String || n == ``Array || n == ``ByteArray ||
+                n == ``Float || n == ``Float32 then
+          none
+        else if visited.contains n then
+          none
+        else
+          let typeArgs := ty.getAppArgs
+          match env.find? n with
+          | some (.defnInfo di) =>
+            -- Transparent type synonym / `abbrev` (e.g. `LeanSVM.Ptr := UInt64`, `AccountView := Ptr`).
+            let unfolded := di.value.beta typeArgs
+            computeLayout? env unfolded (visited.insert n) (fuel - 1)
+          | some (.inductInfo ii) =>
+            if ii.isRec || ii.numIndices > 0 then none
+            else
+              let visited' := visited.insert n
+              let ctorLayouts? : Option (Array (Array ValLayout)) := Id.run do
+                let mut allCtors : Array (Array ValLayout) := #[]
+                for ctorName in ii.ctors do
+                  let some (.ctorInfo ci) := env.find? ctorName | return none
+                  if ci.numParams > typeArgs.size then return none
+                  -- Instantiate `ci.numParams` leading forall binders with `typeArgs`.
+                  let mut curTy := ci.type
+                  for i in [0:ci.numParams] do
+                    match curTy.consumeMData with
+                    | .forallE _ _ body _ => curTy := body.instantiate1 typeArgs[i]!
+                    | _ => return none
+                  let mut fieldLayouts : Array ValLayout := #[]
+                  for _ in [0:ci.numFields] do
+                    match curTy.consumeMData with
+                    | .forallE _ dom body _ =>
+                      if isPropType env dom then
+                        fieldLayouts := fieldLayouts.push .erased
+                      else if dom.hasLooseBVars then
+                        return none
+                      else
+                        match computeLayout? env dom visited' (fuel - 1) with
+                        | some fl => fieldLayouts := fieldLayouts.push fl
+                        | none => return none
+                      curTy := body
+                    | _ => return none
+                  allCtors := allCtors.push fieldLayouts
+                return some allCtors
+              match ctorLayouts? with
+              | none => none
+              | some allCtors =>
+                if allCtors.isEmpty then
+                  some .erased
+                else if allCtors.size == 1 then
+                  let fls := allCtors[0]!
+                  let w := fls.foldl (fun acc f => acc + f.width) 0
+                  if w > maxLayoutRegs then none else some (.struct fls)
+                else
+                  let maxPay := allCtors.foldl (fun m fls =>
+                    max m (fls.foldl (fun acc f => acc + f.width) 0)) 0
+                  if maxPay == 0 then
+                    some .enumTag
+                  else if 1 + maxPay > maxLayoutRegs then
+                    none
+                  else
+                    some (.taggedSum allCtors maxPay)
+          | _ => none
+      | _ => none
+
+/-- Require a valid multi-register `ValLayout` at a register boundary, or fail loudly at compile time. -/
+private def requireLayout (env : Environment) (ty : Expr) (what : String) : LowerM ValLayout :=
+  match computeLayout? env ty with
+  | some l => pure l
+  | none =>
+    throw s!"unsupported non-scalar/unrepresentable type `{ty}` at {what} (cannot safely map to fixed sBPF registers)"
+
+mutual
+/-- Reconstruct a `Val` from a flat `regs` array starting at `pos` according to `layout`.
+    Total & verified: always consumes exactly `layout.width` registers. -/
+def unpackValFromRegs (layout : ValLayout) (regs : Array VReg) (pos : Nat) :
+    Except String (Val × Nat) :=
+  match layout with
+  | .erased => .ok (.erased, pos)
+  | .scalar | .enumTag =>
+    if h : pos < regs.size then
+      .ok (.reg regs[pos], pos + 1)
+    else
+      .error s!"register unpack underflow at pos {pos} (have {regs.size} regs)"
+  | .struct fieldLayouts => do
+    let (fields, nextPos) ← unpackListFromRegs fieldLayouts.toList regs pos
+    return (.structVal fields.toArray, nextPos)
+  | .taggedSum ctorLayouts maxPay =>
+    if pos + 1 + maxPay <= regs.size then
+      let tagReg := regs[pos]!
+      let payloads := regs.extract (pos + 1) (pos + 1 + maxPay)
+      .ok (.dynCtor tagReg payloads (some ctorLayouts), pos + 1 + maxPay)
+    else
+      .error s!"register unpack underflow for taggedSum at pos {pos} (need {1 + maxPay}, have {regs.size})"
+
+def unpackListFromRegs : List ValLayout → Array VReg → Nat → Except String (List Val × Nat)
+  | [], _, pos => .ok ([], pos)
+  | l :: ls, regs, pos => do
+    let (v, p1) ← unpackValFromRegs l regs pos
+    let (vs, p2) ← unpackListFromRegs ls regs p1
+    return (v :: vs, p2)
+end
+
+/-- Flatten a `Val` into exactly `layout.width` virtual registers according to `layout`.
+    Soundness invariant: NEVER silently drops any non-erased field or payload! -/
+private partial def packValToLayout (v : Val) (layout : ValLayout) : LowerM (Array VReg) := do
+  match layout with
+  | .erased =>
+    if valIsAllErased v then return #[]
+    else throw s!"layout mismatch: expected erased value, got {repr v}"
+  | .scalar =>
+    return #[← valToReg v]
+  | .enumTag =>
+    match v with
+    | .reg r => return #[r]
+    | .natLit n => return #[← emitConst n.toUInt64]
+    | .ctorVal tag fields =>
+      if fields.all valIsAllErased then return #[← emitConst tag.toUInt64]
+      else throw s!"layout mismatch: expected payload-free enum tag, got {repr v}"
+    | .dynCtor tag payloads _ =>
+      if payloads.isEmpty then return #[tag]
+      else throw s!"layout mismatch: expected payload-free enum tag, got {repr v}"
+    | other => throw s!"layout mismatch: expected enum tag, got {repr other}"
+  | .struct fieldLayouts =>
+    let packFields (fields : Array Val) : LowerM (Array VReg) := do
+      for idx in [fieldLayouts.size:fields.size] do
+        if !valIsAllErased fields[idx]! then
+          throw s!"layout mismatch: struct value has extra non-erased field at idx {idx}"
+      let mut out : Array VReg := #[]
+      for idx in [0:fieldLayouts.size] do
+        out := out ++ (← packValToLayout (fields.getD idx .erased) fieldLayouts[idx]!)
+      return out
+    match v with
+    | .structVal fields => packFields fields
+    | .ctorVal 0 fields => packFields fields
+    | .erased =>
+      if layout.width == 0 then return #[]
+      else throw s!"layout mismatch: expected struct of width {layout.width}, got .erased"
+    | .reg r =>
+      -- Mono LCNF occasionally erases 1-live-field newtype wrappers directly to a scalar register.
+      if layout.width == 1 then return #[r]
+      else throw s!"layout mismatch: expected struct of width {layout.width}, got scalar reg v{r}"
+    | .natLit n =>
+      if layout.width == 1 then return #[← emitConst n.toUInt64]
+      else throw s!"layout mismatch: expected struct of width {layout.width}, got natLit {n}"
+    | other => throw s!"layout mismatch: expected struct {repr fieldLayouts}, got {repr other}"
+  | .taggedSum ctorLayouts maxPay =>
+    let padTo (rs : Array VReg) (n : Nat) : LowerM (Array VReg) := do
+      if rs.size > n then
+        throw s!"layout mismatch: payload width {rs.size} exceeds taggedSum maxPayloadRegs {n}"
+      let mut out := rs
+      while out.size < n do
+        out := out.push (← emitConst 0)
+      return out
+    match v with
+    | .ctorVal tag fields =>
+      if tag >= ctorLayouts.size then
+        throw s!"layout mismatch: constructor tag {tag} out of range ({ctorLayouts.size} ctors)"
+      let cLayouts := ctorLayouts[tag]!
+      for idx in [cLayouts.size:fields.size] do
+        if !valIsAllErased fields[idx]! then
+          throw s!"layout mismatch: constructor tag {tag} has extra non-erased field at idx {idx}"
+      let mut payRegs : Array VReg := #[]
+      for idx in [0:cLayouts.size] do
+        payRegs := payRegs ++ (← packValToLayout (fields.getD idx .erased) cLayouts[idx]!)
+      let padded ← padTo payRegs maxPay
+      let tagReg ← emitConst tag.toUInt64
+      return #[tagReg] ++ padded
+    | .dynCtor tagReg payloads _ =>
+      let padded ← padTo payloads maxPay
+      return #[tagReg] ++ padded
+    | .reg tagReg =>
+      if maxPay == 0 then return #[tagReg]
+      else throw s!"layout mismatch: cannot widen scalar reg v{tagReg} into taggedSum (maxPay={maxPay})"
+    | other => throw s!"layout mismatch: expected taggedSum (maxPay={maxPay}), got {repr other}"
 
 /-- Map `Val` of a `SolanaM Unit` / `UInt64` entrypoint return to the `r0` exit code `VReg`. -/
 private def lowerEntryReturn (v : Val) : LowerM Unit := do
@@ -253,7 +525,7 @@ private def lowerEntryReturn (v : Val) : LowerM Unit := do
     -- e.g. `SolanaM.runEntry` returning `(code, st)`
     let r ← valToReg (fields.getD 0 .erased)
     setTerm (.ret r)
-  | .dynCtor tag payloads =>
+  | .dynCtor tag payloads _ =>
     -- Dynamic `SvmStep Unit`: if tag == 0 -> return 0, else return payloads[0]
     let okBlk ← newBlock
     let errBlk ← newBlock
@@ -262,36 +534,11 @@ private def lowerEntryReturn (v : Val) : LowerM Unit := do
     let zeroReg ← emitConst 0
     setTerm (.ret zeroReg)
     switchBlock errBlk
-    let errCode := payloads.getD 0 tag
-    setTerm (.ret errCode)
-  | other => throw s!"unsupported entrypoint return value: {repr other}"
-
-/-- Flatten a `Val` into its runtime `VReg`s (for passing to a join point or loop header). -/
-private def flattenVal (v : Val) : LowerM (Array VReg) := do
-  match v with
-  | .erased => return #[]
-  | .reg r => return #[r]
-  | .natLit n => return #[← emitConst n.toUInt64]
-  | .strLit off len =>
-    let rOff ← freshVReg
-    emit (.constRodata rOff off)
-    let rLen ← emitConst len
-    return #[rOff, rLen]
-  | .structVal fields =>
-    let mut rs : Array VReg := #[]
-    for f in fields do
-      rs := rs ++ (← flattenVal f)
-    return rs
-  | .ctorVal tag fields =>
-    if fields.isEmpty then
-      return #[← emitConst tag.toUInt64]
+    if h : 0 < payloads.size then
+      setTerm (.ret payloads[0])
     else
-      let mut rs : Array VReg := #[← emitConst tag.toUInt64]
-      for f in fields do
-        rs := rs ++ (← flattenVal f)
-      return rs
-  | .dynCtor tag payloads =>
-    return #[tag] ++ payloads
+      throw "entrypoint dynamic SvmStep error missing error-code payload register"
+  | other => throw s!"unsupported entrypoint return value: {repr other}"
 
 /-- Lower an LCNF `Arg .pure` using the local variable map. -/
 private def lowerArg (envMap : Std.HashMap FVarId Val) (a : Arg .pure) : Val :=
@@ -695,13 +942,8 @@ private def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Opt
 
   | _ => return none
 
-private def peelForallTy (e : Expr) : Expr :=
-  match e with
-  | .forallE _ _ b _ => peelForallTy b
-  | other => other
-
 private def isScalarType (ty : Expr) : Bool :=
-  match (peelForallTy ty).getAppFn with
+  match (peelForallTy ty).consumeMData.getAppFn with
   | .const n _ =>
     n == ``UInt64 || n == ``UInt32 || n == ``UInt16 || n == ``UInt8 || n == ``Bool || n == ``Nat
   | _ => false
@@ -876,32 +1118,53 @@ private def shouldAutoOutline (env : Environment) (callCounts : Std.HashMap Name
       (cnt >= 5 && sz >= 12) || (cnt >= 2 && (sz >= 16 || containsSyscall body)) || sz >= 44
     | .extern _ => false
 
-private def nonErasedParamCount (d : Decl .pure) : Nat :=
-  d.params.foldl (fun c p => if isErasedType p.type then c else c + 1) 0
+/-- Compute multi-register `ValLayout` for every parameter of `d` and the total flat `VReg` count.
+    Returns `none` if any parameter has an unrepresentable type. -/
+private def computeParamLayouts? (env : Environment) (d : Decl .pure) : Option (Array ValLayout × Nat) := Id.run do
+  let mut layouts : Array ValLayout := #[]
+  let mut totalRegs : Nat := 0
+  for p in d.params do
+    match computeLayout? env p.type with
+    | some l =>
+      layouts := layouts.push l
+      totalRegs := totalRegs + l.width
+    | none => return none
+  return some (layouts, totalRegs)
 
 private def isInfallibleSvmHelper (env : Environment) (d : Decl .pure) : Bool :=
-  let cnt := nonErasedParamCount d
-  if cnt > 12 then false
-  else
-    match d.value with
-    | .code body => isSvmStepScalarType d.type && !codeMayFail env body
-    | _ => false
+  match computeParamLayouts? env d with
+  | none => false
+  | some (_, cnt) =>
+    if cnt > 12 then false
+    else
+      match d.value with
+      | .code body => isSvmStepScalarType d.type && !codeMayFail env body
+      | _ => false
 
 private def isFallibleSvmHelper (env : Environment) (d : Decl .pure) : Bool :=
-  let cnt := nonErasedParamCount d
-  if cnt > 12 then false
-  else
-    match d.value with
-    | .code body => isSvmStepScalarType d.type && codeMayFail env body
-    | _ => false
+  match computeParamLayouts? env d with
+  | none => false
+  | some (_, cnt) =>
+    if cnt > 12 then false
+    else
+      match d.value with
+      | .code body => isSvmStepScalarType d.type && codeMayFail env body
+      | _ => false
 
-private def isScalarHelper (d : Decl .pure) : Bool :=
-  let cnt := nonErasedParamCount d
-  cnt >= 1 && cnt <= 12 && isScalarType d.type
+private def isScalarHelper (env : Environment) (d : Decl .pure) : Bool :=
+  match computeParamLayouts? env d with
+  | none => false
+  | some (_, cnt) => cnt >= 1 && cnt <= 12 && isScalarType d.type
 
-private def isSvmUnitHelper (d : Decl .pure) : Bool :=
-  let cnt := nonErasedParamCount d
-  cnt <= 12 && isSvmStepUnitType d.type
+private def isSvmUnitHelper (env : Environment) (d : Decl .pure) : Bool :=
+  match computeParamLayouts? env d with
+  | none => false
+  | some (_, cnt) => cnt <= 12 && isSvmStepUnitType d.type
+
+private def liftUnpack {α : Type} (res : Except String α) : LowerM α :=
+  match res with
+  | .ok a => pure a
+  | .error e => throw e
 
 /-- Lower LCNF `Code .pure` into `SbfIR` blocks.
     `onReturn` handles `.return fvar` (either exiting the entrypoint or jumping to an inlined caller's continuation). -/
@@ -940,12 +1203,50 @@ partial def lowerCode
           pure (.strLit off len)
       | .proj _ idx structFid _ =>
         match envMap.getD structFid .erased with
-        | .structVal fields => pure (fields.getD idx .erased)
-        | .ctorVal _ fields => pure (fields.getD idx .erased)
-        | .dynCtor _ payloads => pure (.reg (payloads.getD idx 0))
-        | .erased => pure .erased
+        | .structVal fields =>
+          if h : idx < fields.size then pure fields[idx]
+          else if isErasedType decl.type then pure .erased
+          else throw s!"cannot project out-of-range field {idx} from structVal (size={fields.size})"
+        | .ctorVal _ fields =>
+          if h : idx < fields.size then pure fields[idx]
+          else if isErasedType decl.type then pure .erased
+          else throw s!"cannot project out-of-range field {idx} from ctorVal (size={fields.size})"
+        | .dynCtor _ payloads ctorLayouts? =>
+          if isErasedType decl.type then pure .erased
+          else if let some cls := ctorLayouts? then
+            if h1 : cls.size == 1 then
+              let fls := cls[0]!
+              if h2 : idx < fls.size then
+                let (vals, _) ← liftUnpack (unpackListFromRegs fls.toList payloads 0)
+                pure (vals.toArray[idx]!)
+              else
+                throw s!"cannot project out-of-range field {idx} from dynCtor layout (size={fls.size})"
+            else if h : idx < payloads.size then
+              -- Fallback for raw `.proj` on multi-ctor `dynCtor` (only sound for scalar field!)
+              match computeLayout? env decl.type with
+              | some .scalar | some .enumTag => pure (.reg payloads[idx])
+              | some .erased => pure .erased
+              | _ => throw s!"cannot project non-scalar field {idx} (type `{decl.type}`) directly from dynCtor"
+            else
+              throw s!"cannot project field {idx} from dynCtor (only {payloads.size} payload regs)"
+          else if h : idx < payloads.size then
+            match computeLayout? env decl.type with
+            | some .scalar | some .enumTag => pure (.reg payloads[idx])
+            | some .erased => pure .erased
+            | _ => throw s!"cannot project non-scalar field {idx} (type `{decl.type}`) directly from untyped dynCtor"
+          else
+            throw s!"cannot project field {idx} from dynCtor (only {payloads.size} payload regs)"
+        | .erased =>
+          if isErasedType decl.type then pure .erased
+          else throw s!"cannot project non-erased field {idx} (type `{decl.type}`) from erased value"
         | .reg r =>
-          if idx == 0 then pure (.reg r)
+          if isErasedType decl.type then pure .erased
+          else if idx == 0 then
+            match computeLayout? env decl.type with
+            | some l =>
+              if l.width <= 1 then pure (.reg r)
+              else throw s!"cannot project multi-register field 0 (type `{decl.type}`, width={l.width}) from scalar reg v{r}"
+            | none => throw s!"cannot project unrepresentable field 0 (type `{decl.type}`) from scalar reg v{r}"
           else throw s!"cannot project field {idx} from scalar register v{r}"
         | other => throw s!"cannot project field {idx} from {repr other}"
       | .fvar fid args =>
@@ -984,14 +1285,13 @@ partial def lowerCode
             -- 3. Check for tail-recursive self-call inside a recursive loop!
             let recLoop? := (← get).activeRecLoops.find? (fun e => e.1 == declName)
             match recLoop?, k with
-            | some (_, loopBlk, _, paramKinds), .return retFid =>
+            | some (_, loopBlk, _, paramLayouts), .return retFid =>
               if retFid == decl.fvarId then
-                -- TAIL CALL! Jump straight back to `loopBlk` with updated arguments (0 call, 0 stack!)
+                -- TAIL CALL! Jump straight back to `loopBlk` with multi-register flattened args (0 call, 0 stack!)
                 let mut jmpArgs : Array VReg := #[]
-                for idx in [0:paramKinds.size] do
-                  if paramKinds[idx]! then
-                    let v := argVals.getD idx .erased
-                    jmpArgs := jmpArgs.push (← valToReg v)
+                for idx in [0:paramLayouts.size] do
+                  let v := argVals.getD idx .erased
+                  jmpArgs := jmpArgs ++ (← packValToLayout v paramLayouts[idx]!)
                 setTerm (.jmp loopBlk jmpArgs)
                 return ()
               else
@@ -1006,12 +1306,13 @@ partial def lowerCode
                 | .code calleeBody =>
                   let cc := (← get).callCounts
                   let autoOut := shouldAutoOutline env cc calleeDecl
-                  let isSvmUnit := isSvmUnitHelper calleeDecl
+                  let isSvmUnit := isSvmUnitHelper env calleeDecl
                   let isInfallibleSvm := isInfallibleSvmHelper env calleeDecl
                   let isFallibleSvm := isFallibleSvmHelper env calleeDecl
-                  let isScalar := isScalarHelper calleeDecl
+                  let isScalar := isScalarHelper env calleeDecl
                   if autoOut && (isScalar || isSvmUnit || isInfallibleSvm || isFallibleSvm) then
-                    let numValArgs := nonErasedParamCount calleeDecl
+                    let some (paramLayouts, numValArgs) := computeParamLayouts? env calleeDecl
+                      | throw s!"outlined helper '{declName}' has unrepresentable parameter type"
                     let totalPassSlots := numValArgs + (if isFallibleSvm then 1 else 0)
                     let usesPack := totalPassSlots > 5
                     let packBytes := (totalPassSlots - 4) * 8
@@ -1042,46 +1343,33 @@ partial def lowerCode
                         switchBlock hEntryBlk
                         let mut hParams : Array VReg := #[]
                         let mut hValRegs : Array VReg := #[]
-                        let mut hKinds : Array Bool := #[]
-                        let mut hEnv : Std.HashMap FVarId Val := {}
                         let mut packPtrReg? : Option VReg := none
                         if usesPack then
-                          -- First 4 value params arrive in `r1..r4`; `r5` is stack arg-pack pointer!
-                          let mut valIdx : Nat := 0
-                          let mut overflowParams : Array (FVarId × Nat) := #[]
-                          for p in calleeDecl.params do
-                            if isErasedType p.type then
-                              hKinds := hKinds.push false
-                              hEnv := hEnv.insert p.fvarId .erased
-                            else
-                              hKinds := hKinds.push true
-                              if valIdx < 4 then
-                                let pr ← freshVReg
-                                hParams := hParams.push pr
-                                hValRegs := hValRegs.push pr
-                                hEnv := hEnv.insert p.fvarId (.reg pr)
-                              else
-                                overflowParams := overflowParams.push (p.fvarId, valIdx - 4)
-                              valIdx := valIdx + 1
+                          -- First 4 flat register slots arrive in `r1..r4`; `r5` is stack arg-pack pointer!
+                          let directCnt := min numValArgs 4
+                          for _ in [0:directCnt] do
+                            let pr ← freshVReg
+                            hParams := hParams.push pr
+                            hValRegs := hValRegs.push pr
                           let packReg ← freshVReg
                           hParams := hParams.push packReg
                           packPtrReg? := some packReg
-                          for (fid, slotIdx) in overflowParams do
+                          for slotIdx in [0:(numValArgs - directCnt)] do
                             let vr ← freshVReg
                             emit (.load .b8 vr packReg (Int16.ofInt (slotIdx * 8)))
                             hValRegs := hValRegs.push vr
-                            hEnv := hEnv.insert fid (.reg vr)
                         else
-                          for p in calleeDecl.params do
-                            if isErasedType p.type then
-                              hKinds := hKinds.push false
-                              hEnv := hEnv.insert p.fvarId .erased
-                            else
-                              let pr ← freshVReg
-                              hParams := hParams.push pr
-                              hValRegs := hValRegs.push pr
-                              hKinds := hKinds.push true
-                              hEnv := hEnv.insert p.fvarId (.reg pr)
+                          for _ in [0:numValArgs] do
+                            let pr ← freshVReg
+                            hParams := hParams.push pr
+                            hValRegs := hValRegs.push pr
+                        -- Unpack flat `hValRegs` back into multi-register `Val`s for every parameter!
+                        let mut hEnv : Std.HashMap FVarId Val := {}
+                        let mut hPos : Nat := 0
+                        for idx in [0:calleeDecl.params.size] do
+                          let (pv, nextPos) ← liftUnpack (unpackValFromRegs paramLayouts[idx]! hValRegs hPos)
+                          hEnv := hEnv.insert calleeDecl.params[idx]!.fvarId pv
+                          hPos := nextPos
                         -- For fallible `SolanaM α` helpers, determine `(outPtrReg, outOff)`!
                         let outPtrInfo? : Option (VReg × Int16) ← if isFallibleSvm then
                             match packPtrReg? with
@@ -1106,16 +1394,19 @@ partial def lowerCode
                             | .ctorVal 1 fields =>
                               let er ← valToReg (fields.getD 0 .erased)
                               setTerm (.ret er)
-                            | .dynCtor tag payloads =>
-                              let okB ← newBlock
-                              let errB ← newBlock
-                              setTerm (.brCmpImm .eq tag 0 okB #[] errB #[])
-                              switchBlock okB
-                              emit (.store .b8 outPtrReg outOff (payloads.getD 0 tag))
-                              let z ← emitConst 0
-                              setTerm (.ret z)
-                              switchBlock errB
-                              setTerm (.ret (payloads.getD 0 tag))
+                            | .dynCtor tag payloads _ =>
+                              if h : 0 < payloads.size then
+                                let okB ← newBlock
+                                let errB ← newBlock
+                                setTerm (.brCmpImm .eq tag 0 okB #[] errB #[])
+                                switchBlock okB
+                                emit (.store .b8 outPtrReg outOff payloads[0])
+                                let z ← emitConst 0
+                                setTerm (.ret z)
+                                switchBlock errB
+                                setTerm (.ret payloads[0])
+                              else
+                                throw s!"fallible outlined helper '{declName}' dynamic SvmStep missing payload register"
                             | other =>
                               let vr ← valToReg other
                               emit (.store .b8 outPtrReg outOff vr)
@@ -1124,18 +1415,18 @@ partial def lowerCode
                           else fun rv => do let r ← valToReg rv; setTerm (.ret r)
                         if containsConst calleeBody declName then
                           let mut loopParams : Array VReg := #[]
+                          for _ in [0:numValArgs] do
+                            loopParams := loopParams.push (← freshVReg)
                           let mut loopEnv : Std.HashMap FVarId Val := {}
-                          for p in calleeDecl.params do
-                            if isErasedType p.type then
-                              loopEnv := loopEnv.insert p.fvarId .erased
-                            else
-                              let lr ← freshVReg
-                              loopParams := loopParams.push lr
-                              loopEnv := loopEnv.insert p.fvarId (.reg lr)
+                          let mut lPos : Nat := 0
+                          for idx in [0:calleeDecl.params.size] do
+                            let (pv, nextPos) ← liftUnpack (unpackValFromRegs paramLayouts[idx]! loopParams lPos)
+                            loopEnv := loopEnv.insert calleeDecl.params[idx]!.fvarId pv
+                            lPos := nextPos
                           let lBlk ← newBlock loopParams
                           setTerm (.jmp lBlk hValRegs)
                           switchBlock lBlk
-                          modify fun st => { st with activeRecLoops := [(declName, lBlk, loopParams, hKinds)] }
+                          modify fun st => { st with activeRecLoops := [(declName, lBlk, loopParams, paramLayouts)] }
                           lowerCode calleeBody loopEnv {} helperRet (fuel - 1) isSvmUnit
                         else
                           lowerCode calleeBody hEnv {} helperRet (fuel - 1) isSvmUnit
@@ -1162,8 +1453,7 @@ partial def lowerCode
                         pure lbl
                     let mut callArgs : Array VReg := #[]
                     for idx in [0:calleeDecl.params.size] do
-                      if !isErasedType calleeDecl.params[idx]!.type then
-                        callArgs := callArgs.push (← valToReg (argVals.getD idx .erased))
+                      callArgs := callArgs ++ (← packValToLayout (argVals.getD idx .erased) paramLayouts[idx]!)
                     let (passArgs, outSlotOff?) : Array VReg × Option Int16 ←
                       if usesPack then
                         let (packPtrReg, packBaseOff) ← getOrAllocArgsPack packBytes
@@ -1226,29 +1516,33 @@ partial def lowerCode
                   -- Check if `calleeDecl` is self-recursive (e.g. `LeanSVM.Input.skipAccounts`)
                   let isSelfRec := containsConst calleeBody declName
                   if isSelfRec then
-                    -- Lower recursive helper as a tight in-place loop!
+                    -- Lower recursive helper as a tight in-place loop with full multi-register layouts!
                     let mut pRegs : Array VReg := #[]
-                    let mut pKinds : Array Bool := #[]
+                    let mut pLayouts : Array ValLayout := #[]
                     let mut initArgs : Array VReg := #[]
                     let mut calleeEnv : Std.HashMap FVarId Val := {}
                     for idx in [0:calleeDecl.params.size] do
                       let p := calleeDecl.params[idx]!
                       let av := argVals.getD idx .erased
-                      if isErasedType p.type || (match av with | .erased => true | _ => false) then
-                        pKinds := pKinds.push false
-                        calleeEnv := calleeEnv.insert p.fvarId .erased
-                      else
+                      let layout ←
+                        if isErasedType p.type || p.type.isSort then pure ValLayout.erased
+                        else requireLayout env p.type s!"recursive loop '{declName}' parameter '{p.binderName}'"
+                      pLayouts := pLayouts.push layout
+                      let packed ← packValToLayout av layout
+                      initArgs := initArgs ++ packed
+                      let mut paramVRegs : Array VReg := #[]
+                      for _ in [0:layout.width] do
                         let pr ← freshVReg
                         pRegs := pRegs.push pr
-                        pKinds := pKinds.push true
-                        initArgs := initArgs.push (← valToReg av)
-                        calleeEnv := calleeEnv.insert p.fvarId (.reg pr)
+                        paramVRegs := paramVRegs.push pr
+                      let (pv, _) ← liftUnpack (unpackValFromRegs layout paramVRegs 0)
+                      calleeEnv := calleeEnv.insert p.fvarId pv
                     let loopBlk ← newBlock pRegs
                     setTerm (.jmp loopBlk initArgs)
                     switchBlock loopBlk
                     -- Push active loop onto stack & lower body; if continuation `k` is trivial `return decl.fvarId`,
-                    -- forward directly to `onReturn`! Otherwise ALWAYS join `(tagReg, payReg)` so errors propagate!
-                    modify fun st => { st with activeRecLoops := (declName, loopBlk, pRegs, pKinds) :: st.activeRecLoops }
+                    -- forward directly to `onReturn`! Otherwise join using exact `retLayout`!
+                    modify fun st => { st with activeRecLoops := (declName, loopBlk, pRegs, pLayouts) :: st.activeRecLoops }
                     let isDirectTailRet := match k with | .return retFid => retFid == decl.fvarId | _ => false
                     if isDirectTailRet then
                       lowerCode calleeBody calleeEnv {} onReturn (fuel - 1) isDirectEntryRet
@@ -1256,35 +1550,18 @@ partial def lowerCode
                       return ()
                     else
                       -- Loop produces a value consumed by continuation `k` (e.g. `let after ← skipAccounts ...; ...`)
-                      let tagReg ← freshVReg
-                      let payReg ← freshVReg
-                      let afterBlk ← newBlock #[tagReg, payReg]
+                      let retTy := peelForallTy calleeDecl.type
+                      let retLayout ← requireLayout env retTy s!"recursive loop '{declName}' return value"
+                      let mut afterRegs : Array VReg := #[]
+                      for _ in [0:retLayout.width] do
+                        afterRegs := afterRegs.push (← freshVReg)
+                      let afterBlk ← newBlock afterRegs
                       lowerCode calleeBody calleeEnv {} (fun rv => do
-                        match rv with
-                        | .ctorVal tag fields =>
-                          let tReg ← emitConst tag.toUInt64
-                          let pReg ← valToReg (fields.getD 0 .erased)
-                          setTerm (.jmp afterBlk #[tReg, pReg])
-                        | .dynCtor t ps =>
-                          let pReg := ps.getD 0 t
-                          setTerm (.jmp afterBlk #[t, pReg])
-                        | other =>
-                          let tReg ← emitConst 0
-                          let pReg ← valToReg other
-                          setTerm (.jmp afterBlk #[tReg, pReg])) (fuel - 1) false
+                        let packed ← packValToLayout rv retLayout
+                        setTerm (.jmp afterBlk packed)) (fuel - 1) false
                       modify fun st => { st with activeRecLoops := st.activeRecLoops.tail! }
                       switchBlock afterBlk
-                      -- Peel forall binders to inspect actual return type (e.g. `Ptr → UInt64 → SvmState → SvmStep Ptr`)
-                      let rec peelForall (e : Expr) : Expr :=
-                        match e with
-                        | .forallE _ _ b _ => peelForall b
-                        | other => other
-                      let retTyFn := (peelForall calleeDecl.type).getAppFn.constName?
-                      let retVal : Val :=
-                        if retTyFn == some ``LeanSVM.SvmStep then
-                          .dynCtor tagReg #[payReg]
-                        else
-                          .reg payReg
+                      let (retVal, _) ← liftUnpack (unpackValFromRegs retLayout afterRegs 0)
                       let envMap' := envMap.insert decl.fvarId retVal
                       lowerCode k envMap' jpMap onReturn (fuel - 1) isDirectEntryRet
                       return ()
@@ -1298,45 +1575,44 @@ partial def lowerCode
                     if isTailRet then
                       lowerCode calleeBody calleeEnv {} onReturn (fuel - 1) isDirectEntryRet
                       return ()
-                    else if isSvmStepScalarOrUnitType calleeDecl.type then
-                      -- Join all return paths of `calleeBody` into a single `afterBlk(tagReg, payReg)`
-                      -- so continuation `k` is lowered EXACTLY ONCE (O(N) instead of O(2^N))!
-                      let tagReg ← freshVReg
-                      let payReg ← freshVReg
-                      let afterBlk ← newBlock #[tagReg, payReg]
-                      lowerCode calleeBody calleeEnv {} (fun rv => do
-                        match rv with
-                        | .ctorVal tag fields =>
-                          let tReg ← emitConst tag.toUInt64
-                          let pReg ← valToReg (fields.getD 0 .erased)
-                          setTerm (.jmp afterBlk #[tReg, pReg])
-                        | .dynCtor t ps =>
-                          let pReg := ps.getD 0 t
-                          setTerm (.jmp afterBlk #[t, pReg])
-                        | other =>
-                          let tReg ← emitConst 0
-                          let pReg ← valToReg other
-                          setTerm (.jmp afterBlk #[tReg, pReg])) (fuel - 1) false
-                      switchBlock afterBlk
-                      let envMap' := envMap.insert decl.fvarId (.dynCtor tagReg #[payReg])
-                      lowerCode k envMap' jpMap onReturn fuel isDirectEntryRet
-                      return ()
-                    else if isScalarType calleeDecl.type && codeSize calleeBody > 4 then
-                      let resReg ← freshVReg
-                      let afterBlk ← newBlock #[resReg]
-                      lowerCode calleeBody calleeEnv {} (fun rv => do
-                        let r ← valToReg rv
-                        setTerm (.jmp afterBlk #[r])) (fuel - 1) false
-                      switchBlock afterBlk
-                      let envMap' := envMap.insert decl.fvarId (.reg resReg)
-                      lowerCode k envMap' jpMap onReturn fuel isDirectEntryRet
-                      return ()
                     else
-                      -- Compound struct-returning helper (e.g. `Input.parse*`): CPS inline so SROA eliminates struct!
-                      lowerCode calleeBody calleeEnv {} (fun rv => do
-                        let envMap' := envMap.insert decl.fvarId rv
-                        lowerCode k envMap' jpMap onReturn fuel isDirectEntryRet) (fuel - 1) false
-                      return ()
+                      let retTy := peelForallTy calleeDecl.type
+                      let joinLayout? : Option ValLayout :=
+                        if isSvmStepScalarOrUnitType calleeDecl.type then
+                          computeLayout? env retTy
+                        else if codeSize calleeBody > 4 then
+                          match computeLayout? env retTy with
+                          | some l =>
+                            -- Join scalars, enums, taggedSums (`Option`/`Except`/`SvmStep`), and small structs
+                            if l.width <= 8 then
+                              match l with
+                              | .struct _ => if isScalarType retTy then some l else none
+                              | _ => some l
+                            else none
+                          | none => none
+                        else none
+                      match joinLayout? with
+                      | some retLayout =>
+                        -- Join all return paths of `calleeBody` into a single `afterBlk(afterRegs)`
+                        -- so continuation `k` is lowered EXACTLY ONCE (O(N) instead of O(2^N))!
+                        let mut afterRegs : Array VReg := #[]
+                        for _ in [0:retLayout.width] do
+                          afterRegs := afterRegs.push (← freshVReg)
+                        let afterBlk ← newBlock afterRegs
+                        lowerCode calleeBody calleeEnv {} (fun rv => do
+                          let packed ← packValToLayout rv retLayout
+                          setTerm (.jmp afterBlk packed)) (fuel - 1) false
+                        switchBlock afterBlk
+                        let (retVal, _) ← liftUnpack (unpackValFromRegs retLayout afterRegs 0)
+                        let envMap' := envMap.insert decl.fvarId retVal
+                        lowerCode k envMap' jpMap onReturn fuel isDirectEntryRet
+                        return ()
+                      | none =>
+                        -- Compound struct-returning helper (e.g. `Input.parse*`): CPS inline so SROA eliminates struct!
+                        lowerCode calleeBody calleeEnv {} (fun rv => do
+                          let envMap' := envMap.insert decl.fvarId rv
+                          lowerCode k envMap' jpMap onReturn fuel isDirectEntryRet) (fuel - 1) false
+                        return ()
                 | .extern _ =>
                   throw s!"unsupported external Lean declaration in sBPF program: {declName}"
               | none =>
@@ -1348,21 +1624,24 @@ partial def lowerCode
     throw "local closures (`Code.fun`) are not supported in zero-allocation sBPF; mark helpers `@[inline]` or top-level"
 
   | .jp jpDecl k =>
-    -- Lower join point `jpDecl` as a first-class SSA basic block with block parameters!
+    -- Lower join point `jpDecl` as a first-class SSA basic block with multi-register block parameters!
     let mut pRegs : Array VReg := #[]
-    let mut pKinds : Array Bool := #[]
+    let mut pLayouts : Array ValLayout := #[]
     let mut jpEnv := envMap
     for p in jpDecl.params do
-      if isErasedType p.type then
-        pKinds := pKinds.push false
-        jpEnv := jpEnv.insert p.fvarId .erased
-      else
+      let layout ←
+        if isErasedType p.type || p.type.isSort then pure ValLayout.erased
+        else requireLayout env p.type s!"join point '{jpDecl.binderName}' parameter '{p.binderName}'"
+      pLayouts := pLayouts.push layout
+      let mut paramVRegs : Array VReg := #[]
+      for _ in [0:layout.width] do
         let pr ← freshVReg
         pRegs := pRegs.push pr
-        pKinds := pKinds.push true
-        jpEnv := jpEnv.insert p.fvarId (.reg pr)
+        paramVRegs := paramVRegs.push pr
+      let (pv, _) ← liftUnpack (unpackValFromRegs layout paramVRegs 0)
+      jpEnv := jpEnv.insert p.fvarId pv
     let jpBlk ← newBlock pRegs
-    let jpMap' := jpMap.insert jpDecl.fvarId { blockId := jpBlk, paramRegs := pRegs, paramKind := pKinds }
+    let jpMap' := jpMap.insert jpDecl.fvarId { blockId := jpBlk, paramRegs := pRegs, paramLayouts := pLayouts }
     -- Lower `k` first so all incoming `jmp jpBlk args` edges exist before lowering `jpDecl.value`!
     lowerCode k envMap jpMap' onReturn (fuel - 1) isDirectEntryRet
     let savedBlk := (← get).curBlock
@@ -1374,22 +1653,26 @@ partial def lowerCode
     match jpMap.get? fid with
     | some jp =>
       let mut jmpRegs : Array VReg := #[]
-      for idx in [0:jp.paramKind.size] do
-        if jp.paramKind[idx]! then
-          let av := lowerArg envMap (args.getD idx .erased)
-          jmpRegs := jmpRegs.push (← valToReg av)
+      for idx in [0:jp.paramLayouts.size] do
+        let av := lowerArg envMap (args.getD idx .erased)
+        jmpRegs := jmpRegs ++ (← packValToLayout av jp.paramLayouts[idx]!)
       setTerm (.jmp jp.blockId jmpRegs)
     | none => throw s!"undefined join point fvar: {fid.name}"
 
   | .cases cs =>
     let discrVal := envMap.getD cs.discr .erased
-    -- Helper to lower a chosen `Alt .pure` binding its constructor fields
+    -- Helper to lower a chosen `Alt .pure` binding its constructor fields strictly (never silently zeroing!)
     let lowerAlt (alt : Alt .pure) (fields : Array Val) : LowerM Unit := do
       match alt with
-      | .alt _ params body _ =>
+      | .alt ctorName params body _ =>
         let mut e := envMap
         for idx in [0:params.size] do
-          e := e.insert params[idx]!.fvarId (fields.getD idx .erased)
+          if h : idx < fields.size then
+            e := e.insert params[idx]!.fvarId fields[idx]
+          else if isErasedType params[idx]!.type then
+            e := e.insert params[idx]!.fvarId .erased
+          else
+            throw s!"cannot unpack non-erased field '{params[idx]!.binderName}' (idx {idx}) of constructor '{ctorName}' (only {fields.size} field(s) available)"
         lowerCode body e jpMap onReturn (fuel - 1) isDirectEntryRet
       | .default body =>
         lowerCode body envMap jpMap onReturn (fuel - 1) isDirectEntryRet
@@ -1416,18 +1699,17 @@ partial def lowerCode
       if cs.alts.size > 0 then lowerAlt cs.alts[0]! fields
       else setTerm .unreach
 
-    -- Case 3: Dynamic tagged constructor (e.g. `SvmStep` returned from a loop!)
-    | .dynCtor tagReg payloads =>
-      let fields := payloads.map Val.reg
-      lowerSwitch tagReg fields cs.alts envMap jpMap onReturn (fuel - 1) isDirectEntryRet
+    -- Case 3: Dynamic tagged constructor (e.g. `SvmStep`, `Option`, `Except` across a join/loop/call!)
+    | .dynCtor tagReg payloads ctorLayouts? =>
+      lowerSwitch tagReg payloads ctorLayouts? cs.alts envMap jpMap onReturn (fuel - 1) isDirectEntryRet
 
-    -- Case 4: Dynamic scalar (`Bool`, `UInt8/64`, enum tag)
+    -- Case 4: Dynamic scalar (`Bool`, `UInt8/64`, payload-free enum tag)
     | .reg tagReg =>
-      lowerSwitch tagReg #[] cs.alts envMap jpMap onReturn (fuel - 1) isDirectEntryRet
+      lowerSwitch tagReg #[] none cs.alts envMap jpMap onReturn (fuel - 1) isDirectEntryRet
 
     | .natLit n =>
       let r ← emitConst n.toUInt64
-      lowerSwitch r #[] cs.alts envMap jpMap onReturn (fuel - 1) isDirectEntryRet
+      lowerSwitch r #[] none cs.alts envMap jpMap onReturn (fuel - 1) isDirectEntryRet
 
     | .erased =>
       if cs.alts.size > 0 then lowerAlt cs.alts[0]! #[]
@@ -1451,10 +1733,13 @@ where
   extractLoopVal (v : Val) : LowerM VReg :=
     match v with
     | .ctorVal _ fields => valToReg (fields.getD 0 .erased)
-    | .dynCtor _ ps => return ps.getD 0 0
+    | .dynCtor _ ps _ =>
+      if h : 0 < ps.size then return ps[0]
+      else throw "infallible SvmStep helper dynamic return missing payload register"
     | other => valToReg other
 
-  lowerSwitch (tagReg : VReg) (fields : Array Val) (alts : Array (Alt .pure))
+  lowerSwitch (tagReg : VReg) (payloadRegs : Array VReg)
+      (ctorLayouts? : Option (Array (Array ValLayout))) (alts : Array (Alt .pure))
       (envMap : Std.HashMap FVarId Val) (jpMap : Std.HashMap FVarId JpInfo)
       (onReturn : Val → LowerM Unit) (fuel : Nat) (isDirectEntryRet : Bool) : LowerM Unit := do
     let env := (← get).env
@@ -1467,15 +1752,40 @@ where
       | .ctorAlt info _ _   => explicit := explicit.push (info.cidx, a)
       | .default _          => default? := some a
 
-    let lowerOne (alt : Alt .pure) : LowerM Unit :=
+    let lowerOne (alt : Alt .pure) : LowerM Unit := do
       match alt with
-      | .alt _ params body _ =>
-        let e := Id.run do
-          let mut m := envMap
+      | .alt ctorName params body _ =>
+        let cidx := getCtorIdx env ctorName
+        let mut m := envMap
+        match ctorLayouts? with
+        | some cls =>
+          if hC : cidx < cls.size then
+            let fls := cls[cidx]
+            let mut pos := 0
+            for idx in [0:params.size] do
+              if hF : idx < fls.size then
+                let (fv, nextPos) ← liftUnpack (unpackValFromRegs fls[idx] payloadRegs pos)
+                m := m.insert params[idx]!.fvarId fv
+                pos := nextPos
+              else if isErasedType params[idx]!.type then
+                m := m.insert params[idx]!.fvarId .erased
+              else
+                throw s!"constructor '{ctorName}' expects non-erased field '{params[idx]!.binderName}' (idx {idx}) missing from layout"
+          else
+            throw s!"constructor '{ctorName}' (tag={cidx}) out of range for taggedSum layout ({cls.size} ctors)"
+        | none =>
           for idx in [0:params.size] do
-            m := m.insert params[idx]!.fvarId (fields.getD idx .erased)
-          return m
-        lowerCode body e jpMap onReturn fuel isDirectEntryRet
+            if hP : idx < payloadRegs.size then
+              match computeLayout? env params[idx]!.type with
+              | some .erased => m := m.insert params[idx]!.fvarId .erased
+              | some .scalar | some .enumTag => m := m.insert params[idx]!.fvarId (.reg payloadRegs[idx])
+              | _ =>
+                throw s!"cannot unpack non-scalar field '{params[idx]!.binderName}' (type `{params[idx]!.type}`) of '{ctorName}' without layout metadata"
+            else if isErasedType params[idx]!.type then
+              m := m.insert params[idx]!.fvarId .erased
+            else
+              throw s!"cannot unpack non-erased field '{params[idx]!.binderName}' (idx {idx}, type `{params[idx]!.type}`) of '{ctorName}' from scalar/payload-free value"
+        lowerCode body m jpMap onReturn fuel isDirectEntryRet
       | .default body | .ctorAlt _ body _ =>
         lowerCode body envMap jpMap onReturn fuel isDirectEntryRet
 
@@ -1551,6 +1861,8 @@ def lowerEntrypoint (env : Environment) (entryName : Name) : Except String Progr
     for idx in [0:decl.params.size] do
       let p := decl.params[idx]!
       if idx == 0 && !isErasedType p.type then
+        if computeLayout? env p.type != some .scalar then
+          throw s!"Solana entrypoint '{entryName}' parameter '{p.binderName}' must be a scalar `Ptr` (got `{p.type}`)"
         let r ← freshVReg
         irParams := irParams.push r
         envMap := envMap.insert p.fvarId (.reg r)

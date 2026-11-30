@@ -25,6 +25,49 @@ open LeanSVM
 
 namespace Examples.CompilerRegression
 
+/-- Custom 3-field struct used to test multi-register struct crossing join points & outlined helpers. -/
+structure Triplet where
+  x : UInt64
+  y : UInt32
+  flag : Bool
+
+/-- Outlined helper taking `Option UInt64` (exact PR #6 regression: must pass tag + payload!). -/
+@[noinline] def useOpt (o : Option UInt64) : UInt64 :=
+  match o with
+  | none => 77
+  | some d => d + 100
+
+/-- Outlined helper taking nested `Except UInt64 (UInt64 × UInt64)` (tag + 2 payload regs!). -/
+@[noinline] def useExc (e : Except UInt64 (UInt64 × UInt64)) : UInt64 :=
+  match e with
+  | .error err => err + 1000
+  | .ok (x, y) => x * 10 + y
+
+/-- Outlined helper taking 3-field struct `Triplet` (3 flat payload regs!). -/
+@[noinline] def useTriplet (t : Triplet) : UInt64 :=
+  t.x + t.y.toUInt64 + (if t.flag then 1 else 0)
+
+/-- Tail-recursive loop carrying an `Option UInt64` accumulator across loop iterations and returning `Option UInt64`. -/
+def sumOptLoop (n : UInt64) (acc : Option UInt64) : Option UInt64 :=
+  if n == 0 then acc
+  else
+    let nextAcc := match acc with
+      | none => some n
+      | some s => some (s + n)
+    sumOptLoop (n - 1) nextAcc
+termination_by n.toNat
+decreasing_by
+  have hne : n.toNat ≠ 0 := by
+    intro h
+    have hn : n = 0 := UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h)
+    subst hn
+    simp_all
+  have hsub : (n - 1).toNat = n.toNat - 1 := by
+    rw [UInt64.toNat_sub_of_le]
+    · rfl
+    · exact UInt64.le_iff_toNat_le.mpr (Nat.succ_le_of_lt (Nat.pos_of_ne_zero hne))
+  omega
+
 /-- Unreachable helper that MUST be stripped by `removeDeadHelpers` after `VRange` folds the
     impossible `u8 > 500` branch! -/
 @[noinline] def unreachableHelper (acc : AccountView) (v : UInt64) : SolanaM Unit := do
@@ -40,7 +83,7 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
   let owned ← pubkeyEq (AccountView.ownerPtr outAcc) progId
   SolanaM.require owned Err.illegalOwner
   let dlen ← AccountView.dataLen outAcc
-  SolanaM.require (dlen == 224) Err.invalidAccountData
+  SolanaM.require (dlen == 256) Err.invalidAccountData
   SolanaM.require (ix.len == 42) Err.invalidInstructionData
 
   -- 1. Sign-extension edge cases on UInt32 arithmetic (crossing bit 31!)
@@ -128,5 +171,22 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     storeU64 shaSlices 24 1
     let rcSha ← sha256 shaSlices 2 (base + 184)
     SolanaM.require (rcSha == 0) Err.invalidArgument
+
+    -- 7. Multi-register non-scalar values crossing join points, outlined `@[noinline]` helpers, and loops!
+    let optVal : Option UInt64 := if natSeed != 0 then some div64In else none
+    let optRes := useOpt optVal
+    let excVal : Except UInt64 (UInt64 × UInt64) :=
+      if natSeed != 0 then .ok (natSeed, div64In) else .error 42
+    let excRes := useExc excVal
+    let tripVal : Triplet :=
+      if natSeed != 0 then ⟨natSeed, div64In.toUInt32, true⟩ else ⟨3, 4, false⟩
+    let tripRes := useTriplet tripVal
+    let loopRes := match sumOptLoop natSeed none with
+      | none => 999
+      | some s => s
+    AccountView.writeDataU64 outAcc 216 optRes
+    AccountView.writeDataU64 outAcc 224 excRes
+    AccountView.writeDataU64 outAcc 232 tripRes
+    AccountView.writeDataU64 outAcc 240 loopRes
 
 end Examples.CompilerRegression
