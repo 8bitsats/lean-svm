@@ -165,17 +165,21 @@ def emitStmt (f : Func) (alloc : AllocResult) (stmt : Stmt) (cmpCounter : Nat) (
       (o2.push (.neg64 Reg.r0) |>.push (.stx .b8 Reg.r10 Reg.r0 off), cmpCounter)
     | .imm _ => (out, cmpCounter)
   | .binImm op dst lhs imm =>
-    -- sBPF v3 (SIMD-0174): `SUB64_IMM`/`SUB32_IMM` compute `imm - dst` (reversed!), so ALWAYS
-    -- lower `.sub64`/`.sub32` immediates as `.add` with `-imm` (never emit `SUB_IMM`!).
+    -- Normalize ALL `.sub64`/`.sub32` immediates to `ADD_IMM` (never emitting `SUB64_IMM`/`SUB32_IMM`)
+    -- so emitted bytecode is version-invariant across both sBPF v2 (`imm - dst`) and v3 (`dst - imm`):
+    -- - `sub64 d, -2^31` -> `add64 d, 2^30; add64 d, 2^30` (0 extra regs, exact in `UInt64`!)
+    -- - `sub32 d, imm`   -> `add32 d, Int32.ofInt (-imm.toInt)` (works for ALL `Int32`, incl. `-2^31`!)
     let (effOp, effImm) :=
       if op == .sub64 && imm.toInt != -2147483648 then
         (.add64, Int32.ofInt (-imm.toInt))
-      else if op == .sub32 && imm.toInt != -2147483648 then
+      else if op == .sub32 then
         (.add32, Int32.ofInt (-imm.toInt))
       else
         (op, op.maskShiftImm imm)
     let emitAlu (d : Reg) (acc : Array Insn) : Array Insn :=
-      if effOp.is32 then
+      if op == .sub64 && imm.toInt == -2147483648 then
+        (acc.push (.alu64Imm .add d 1073741824)).push (.alu64Imm .add d 1073741824)
+      else if effOp.is32 then
         let acc1 := acc.push (.alu32Imm effOp.toAluOp d effImm)
         if effOp.toAluOp.signExtendsInAlu32 then acc1.push (.alu32Reg .mov d d) else acc1
       else acc.push (.alu64Imm effOp.toAluOp d effImm)

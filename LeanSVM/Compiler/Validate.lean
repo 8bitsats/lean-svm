@@ -83,13 +83,13 @@ def locPreservedAcrossCall : Loc → Bool
   | .stack _ => true
   | .imm _   => true
 
-/-- True iff `Stmt` has verifier-legal shift immediates and v3-safe `sub` immediates. -/
+/-- True iff `Stmt` has verifier-legal shift immediates (note: `CodeGen` lowers ALL `.sub64`/`.sub32`
+    immediates, including `-2^31`, to `ADD_IMM` without ever emitting `SUB_IMM`). -/
 def stmtImmWellFormed : Stmt → Bool
   | .binImm op _ _ imm =>
     match op with
     | .lsh64 | .rsh64 | .arsh64 => 0 ≤ imm.toInt && imm.toInt < 64
     | .lsh32 | .rsh32           => 0 ≤ imm.toInt && imm.toInt < 32
-    | .sub64 | .sub32           => imm.toInt ≠ -2147483648
     | _                         => true
   | _ => true
 
@@ -417,8 +417,9 @@ def stackAccessLegal (base : Reg) (sz : MemSize) (off : Int16) : Bool :=
     (-4096 : Int) ≤ off.toInt && off.toInt + memSizeBytes sz ≤ 0
   else true
 
-/-- Check ALU immediate legality for strict sBPF v3 (SIMD-0174: `SUB_IMM` computes `imm - dst`,
-    so `SUB64_IMM`/`SUB32_IMM` are strictly forbidden in validated sBPF v3 output!). -/
+/-- Check ALU immediate legality for strict sBPF v3: shift immediates in bounds, non-zero `div`/`mod`
+    immediates, and `SUB64_IMM`/`SUB32_IMM` forbidden (defense-in-depth for V2/V3 invariance since
+    Agave swaps `SUB_IMM` operands in V2 while V3 uses `dst - imm`; `CodeGen` always emits `ADD_IMM`). -/
 def sbpfAluImmLegal (is64 : Bool) (op : AluOp) (imm : Int32) : Bool :=
   match op with
   | .lsh | .rsh | .arsh =>

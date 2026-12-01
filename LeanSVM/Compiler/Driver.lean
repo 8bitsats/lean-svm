@@ -12,12 +12,14 @@ import LeanSVM.Compiler.Optimize
 import LeanSVM.Compiler.RegAlloc
 import LeanSVM.Compiler.CodeGen
 import LeanSVM.Compiler.Validate
+import LeanSVM.Compiler.ProgramRefinement
 import LeanSVM.SBPF.ISA
 import LeanSVM.SBPF.ELF
 
 namespace LeanSVM.Compiler
 
 open Lean
+open LeanSVM.Compiler.ProgramRefinement
 
 structure CompileOptions where
   dumpIR      : Bool := false
@@ -60,20 +62,25 @@ def compileEntrypoint (env : Environment) (entryName : Name) (opts : CompileOpti
       String.intercalate "\n\n" ((optProg.entry :: optProg.helpers.toList).map formatFunc)
     else ""
 
-  -- Stage 3: Formally Verified Translation Validation (CFG, Immediates, Liveness & RegAlloc)
-  --          + Direct sBPF CodeGen + Peephole Optimization
+  -- Stage 3: Formally Verified Whole-Program Translation Validation
+  --          (`validateProgramCFG`, `validateFuncAlloc`, AND `validateProgramRefinement`
+  --           across entry + every helper!) + Direct sBPF CodeGen + Peephole Optimization
   validateProgramCFG optProg
-  let entryAlloc := allocateRegisters optProg.entry
+  let entryCert := buildFuncCert optProg.entry
+  let entryAlloc := entryCert.alloc
   validateFuncAlloc optProg.entry entryAlloc
+  let helperCerts := optProg.helpers.toList.map buildFuncCert
+  for (hc, hf) in List.zip helperCerts optProg.helpers.toList do
+    validateFuncAlloc hf hc.alloc
+  if !validateProgramRefinement optProg entryCert helperCerts then
+    throw s!"[lean-svm] Whole-program refinement validation failed for {entryName} (validateProgramRefinement = false)"
   let mut allInsns := generateFuncCodeWithAlloc optProg.entry entryAlloc
   let mut maxStack := entryAlloc.totalStackBytes
   let mut totalSpills := entryAlloc.spillCount
-  for h in optProg.helpers do
-    let hAlloc := allocateRegisters h
-    validateFuncAlloc h hAlloc
-    allInsns := allInsns ++ generateFuncCodeWithAlloc h hAlloc
-    maxStack := max maxStack hAlloc.totalStackBytes
-    totalSpills := totalSpills + hAlloc.spillCount
+  for (hc, hf) in List.zip helperCerts optProg.helpers.toList do
+    allInsns := allInsns ++ generateFuncCodeWithAlloc hf hc.alloc
+    maxStack := max maxStack hc.alloc.totalStackBytes
+    totalSpills := totalSpills + hc.alloc.spillCount
   let insns := SBPF.peepholeOptimize allInsns
   validateSbpfProgram entryName.toString insns
   let alloc : AllocResult := { entryAlloc with totalStackBytes := maxStack, spillCount := totalSpills }

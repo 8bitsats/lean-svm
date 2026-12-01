@@ -940,6 +940,20 @@ private def forwardOptPass (f : Func) : Func × Bool := Id.run do
 
   return ({ f with blocks := newBlocks }, changed)
 
+/-- Pure DCE statement filter used by `dcePass`: keeps every statement with `hasSideEffect = true`
+    (stores, syscalls, calls, and potentially-trapping `div`/`mod`), every statement without a
+    def register, and every pure statement whose defined `VReg` is live in `used`. -/
+def dceKeepStmt (used : Std.HashSet VReg) (s : Stmt) : Bool :=
+  if s.hasSideEffect then true
+  else
+    match s.defReg? with
+    | some d => used.contains d
+    | none => true
+
+/-- Pure DCE block statement filter used by `dcePass`. -/
+def dceFilterStmts (used : Std.HashSet VReg) (stmts : Array Stmt) : Array Stmt :=
+  stmts.filter (dceKeepStmt used)
+
 /-- Dead Code & Dead Block-Parameter Elimination. -/
 private def dcePass (f : Func) : Func × Bool := Id.run do
   let mut used : Std.HashSet VReg := {}
@@ -998,16 +1012,8 @@ private def dcePass (f : Func) : Func × Bool := Id.run do
       | .brCmpImm op l imm t ta e ea => .brCmpImm op l imm t (filterEdge t ta) e (filterEdge e ea)
       | other => other
     if newTerm != blk.term then changed := true
-    let mut kept : Array Stmt := Array.emptyWithCapacity blk.stmts.size
-    for s in blk.stmts do
-      if s.hasSideEffect then
-        kept := kept.push s
-      else
-        match s.defReg? with
-        | some d =>
-          if used.contains d then kept := kept.push s
-          else changed := true
-        | none => kept := kept.push s
+    let kept := dceFilterStmts used blk.stmts
+    if kept.size != blk.stmts.size then changed := true
     newBlocks := newBlocks.push { blk with params := newParams, stmts := kept, term := newTerm }
   return ({ f with blocks := newBlocks }, changed)
 

@@ -106,6 +106,12 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
       AccountView.writeDataU64 outAcc 0 (x.toNat * y.toNat).toUInt64
     else if tag == 2 then
       AccountView.writeDataU64 outAcc 0 (natAddHelper x.toNat y.toNat).toUInt64
+    else if tag == 3 then
+      -- `sub64` with `Int32.minValue` (`-2^31 = 0xFFFFFFFF80000000`): lowered as 2x `add64 +0x40000000` (0 `SUB64_IMM`!)
+      AccountView.writeDataU64 outAcc 0 (x - (0xFFFFFFFF80000000 : UInt64))
+    else if tag == 4 then
+      -- `sub32` with `Int32.minValue` (`0x80000000`): lowered as `add32 -2^31; mov32` (0 `SUB32_IMM`!)
+      AccountView.writeDataU64 outAcc 0 (x.toUInt32 - (0x80000000 : UInt32)).toUInt64
     else
       SolanaM.fail Err.invalidInstructionData
   else

@@ -19,13 +19,14 @@
 -/
 import Std.Tactic.BVDecide
 import LeanSVM.Compiler.IR
+import LeanSVM.Compiler.Lower
 import LeanSVM.Compiler.Optimize
 import LeanSVM.Compiler.RegAlloc
 import LeanSVM.Compiler.CodeGen
 import LeanSVM.Compiler.Validate
-import LeanSVM.Compiler.Driver
 import LeanSVM.SBPF.ISA
 import LeanSVM.SBPF.Peephole
+import LeanSVM.SBPF.ELF
 
 namespace LeanSVM.Compiler.Proofs
 
@@ -245,21 +246,18 @@ def MachState.setMem (st : MachState) (m : UInt64 → UInt8) : MachState :=
 @[simp] theorem setMem_rodata (st : MachState) (m : UInt64 → UInt8) :
     (st.setMem m).rodataBase = st.rodataBase := rfl
 
-/-- Execute one straight-line Solana sBPF v3 instruction (exact SIMD-0174 semantics:
-    `SUB64_IMM` and `SUB32_IMM` compute `imm - dst`, NOT `dst - imm`!). -/
+/-- Execute one straight-line Solana sBPF v3 instruction (Agave `solana-sbpf` ≥ 0.23 / SIMD-0377
+    / `asymmetric-research/lean-svm` `.v3`: `swap_sub_reg_imm_operands` is V2-only, so on sBPF v3
+    both `SUB64_IMM` and `SUB32_IMM` compute `dst - imm`! Straight-line `execInsn` uses total
+    ALU semantics for non-trapping executions; see `execInsnChecked` below and
+    `EquivAsymmetricSvm.CompilerSemEquiv` for exact Agave `DivideByZero` trap semantics). -/
 def execInsn (insn : Insn) (st : MachState) : MachState :=
   match insn with
   | .label _ => st
   | .alu64Reg op d s => st.setReg d (evalAlu64 op (st.regs d) (st.regs s))
-  | .alu64Imm op d imm =>
-    match op with
-    | .sub => st.setReg d (signExt32 imm - st.regs d)
-    | _    => st.setReg d (evalAlu64 op (st.regs d) (signExt32 imm))
+  | .alu64Imm op d imm => st.setReg d (evalAlu64 op (st.regs d) (signExt32 imm))
   | .alu32Reg op d s => st.setReg d (evalAlu32SBPF op (st.regs d) (st.regs s))
-  | .alu32Imm op d imm =>
-    match op with
-    | .sub => st.setReg d (evalAlu32SBPF .sub (zeroExt32 imm) (st.regs d))
-    | _    => st.setReg d (evalAlu32SBPF op (st.regs d) (zeroExt32 imm))
+  | .alu32Imm op d imm => st.setReg d (evalAlu32SBPF op (st.regs d) (zeroExt32 imm))
   | .neg64 d => st.setReg d (0 - st.regs d)
   | .lddw d imm => st.setReg d imm
   | .lddwRodata d off => st.setReg d (st.rodataBase + off.toUInt64)
@@ -273,6 +271,119 @@ def execInsn (insn : Insn) (st : MachState) : MachState :=
     let addr := st.regs d + signExt16 off
     st.setMem (storeBytes st.mem addr sz (signExt32 imm))
   | _ => st
+
+/-- Explicit runtime trap kind for trap-aware sBPF v3 ALU execution (matching Agave `solana-sbpf`
+    and `asymmetric-research/lean-svm`'s `Svm.Fault.divideByZero`). -/
+inductive MachTrap where
+  | divideByZero
+  deriving DecidableEq, Repr
+
+/-- Trap-aware 64-bit sBPF v3 ALU evaluator: throws `MachTrap.divideByZero` on `div`/`mod` by 0. -/
+def evalAlu64Checked (op : AluOp) (a b : UInt64) : Except MachTrap UInt64 :=
+  match op with
+  | .div | .mod => if b == 0 then .error .divideByZero else .ok (evalAlu64 op a b)
+  | _ => .ok (evalAlu64 op a b)
+
+/-- Trap-aware 32-bit sBPF v3 ALU evaluator: throws `MachTrap.divideByZero` when `b.toUInt32 == 0`. -/
+def evalAlu32SBPFChecked (op : AluOp) (a b : UInt64) : Except MachTrap UInt64 :=
+  match op with
+  | .div | .mod => if b.toUInt32 == 0 then .error .divideByZero else .ok (evalAlu32SBPF op a b)
+  | _ => .ok (evalAlu32SBPF op a b)
+
+/-- Trap-aware single-instruction sBPF v3 step: matches Agave `solana-sbpf` `DivideByZero` traps
+    on `div64`/`mod64`/`div32`/`mod32` (both reg and imm forms), and agrees with `execInsn` on
+    every non-trapping execution! -/
+def execInsnChecked (insn : Insn) (st : MachState) : Except MachTrap MachState :=
+  match insn with
+  | .alu64Reg op d s => do
+    let v ← evalAlu64Checked op (st.regs d) (st.regs s)
+    pure (st.setReg d v)
+  | .alu64Imm op d imm => do
+    let v ← evalAlu64Checked op (st.regs d) (signExt32 imm)
+    pure (st.setReg d v)
+  | .alu32Reg op d s => do
+    let v ← evalAlu32SBPFChecked op (st.regs d) (st.regs s)
+    pure (st.setReg d v)
+  | .alu32Imm op d imm => do
+    let v ← evalAlu32SBPFChecked op (st.regs d) (zeroExt32 imm)
+    pure (st.setReg d v)
+  | other => .ok (execInsn other st)
+
+/-- **THEOREM (`execInsnChecked_divMod_zero_traps`)**:
+    Under trap-aware sBPF v3 semantics, EVERY 64-bit and 32-bit division/modulo instruction
+    (`alu64Reg`, `alu64Imm`, `alu32Reg`, `alu32Imm`) traps with `MachTrap.divideByZero` when
+    the divisor (or low 32 bits for `alu32`) is zero — matching Agave `solana-sbpf`! -/
+theorem execInsnChecked_divMod_zero_traps (op : AluOp) (hdm : op = .div ∨ op = .mod)
+    (d s : Reg) (imm : Int32) (st : MachState) :
+    (st.regs s = 0 → execInsnChecked (.alu64Reg op d s) st = .error .divideByZero) ∧
+    (signExt32 imm = 0 → execInsnChecked (.alu64Imm op d imm) st = .error .divideByZero) ∧
+    ((st.regs s).toUInt32 = 0 → execInsnChecked (.alu32Reg op d s) st = .error .divideByZero) ∧
+    ((zeroExt32 imm).toUInt32 = 0 → execInsnChecked (.alu32Imm op d imm) st = .error .divideByZero) := by
+  rcases hdm with rfl | rfl <;>
+    exact ⟨fun h => by simp [execInsnChecked, evalAlu64Checked, h, bind, Except.bind],
+           fun h => by simp [execInsnChecked, evalAlu64Checked, h, bind, Except.bind],
+           fun h => by simp [execInsnChecked, evalAlu32SBPFChecked, h, bind, Except.bind],
+           fun h => by simp [execInsnChecked, evalAlu32SBPFChecked, h, bind, Except.bind]⟩
+
+private theorem evalAlu64Checked_ok (op : AluOp) (a b v : UInt64)
+    (h : evalAlu64Checked op a b = .ok v) : v = evalAlu64 op a b := by
+  unfold evalAlu64Checked at h
+  cases op with
+  | div | mod =>
+    dsimp only at h
+    split at h
+    · cases h
+    · exact (Except.ok.inj h).symm
+  | _ => exact (Except.ok.inj h).symm
+
+private theorem evalAlu32SBPFChecked_ok (op : AluOp) (a b v : UInt64)
+    (h : evalAlu32SBPFChecked op a b = .ok v) : v = evalAlu32SBPF op a b := by
+  unfold evalAlu32SBPFChecked at h
+  cases op with
+  | div | mod =>
+    dsimp only at h
+    split at h
+    · cases h
+    · exact (Except.ok.inj h).symm
+  | _ => exact (Except.ok.inj h).symm
+
+/-- **THEOREM (`execInsnChecked_ok_eq_execInsn`)**:
+    Every non-trapping execution of `execInsnChecked` agrees bit-for-bit with total `execInsn`! -/
+theorem execInsnChecked_ok_eq_execInsn (insn : Insn) (st st' : MachState)
+    (hOk : execInsnChecked insn st = .ok st') :
+    st' = execInsn insn st := by
+  cases insn with
+  | alu64Reg op d s =>
+    unfold execInsnChecked at hOk; simp only [bind, Except.bind, pure, Except.pure] at hOk
+    cases hV : evalAlu64Checked op (st.regs d) (st.regs s) with
+    | error _ => rw [hV] at hOk; cases hOk
+    | ok v =>
+      rw [hV] at hOk; cases hOk
+      rw [evalAlu64Checked_ok op _ _ v hV]; rfl
+  | alu64Imm op d imm =>
+    unfold execInsnChecked at hOk; simp only [bind, Except.bind, pure, Except.pure] at hOk
+    cases hV : evalAlu64Checked op (st.regs d) (signExt32 imm) with
+    | error _ => rw [hV] at hOk; cases hOk
+    | ok v =>
+      rw [hV] at hOk; cases hOk
+      rw [evalAlu64Checked_ok op _ _ v hV]; rfl
+  | alu32Reg op d s =>
+    unfold execInsnChecked at hOk; simp only [bind, Except.bind, pure, Except.pure] at hOk
+    cases hV : evalAlu32SBPFChecked op (st.regs d) (st.regs s) with
+    | error _ => rw [hV] at hOk; cases hOk
+    | ok v =>
+      rw [hV] at hOk; cases hOk
+      rw [evalAlu32SBPFChecked_ok op _ _ v hV]; rfl
+  | alu32Imm op d imm =>
+    unfold execInsnChecked at hOk; simp only [bind, Except.bind, pure, Except.pure] at hOk
+    cases hV : evalAlu32SBPFChecked op (st.regs d) (zeroExt32 imm) with
+    | error _ => rw [hV] at hOk; cases hOk
+    | ok v =>
+      rw [hV] at hOk; cases hOk
+      rw [evalAlu32SBPFChecked_ok op _ _ v hV]; rfl
+  | _ =>
+    simp only [execInsnChecked, Except.ok.injEq] at hOk
+    exact hOk.symm
 
 /-- Execute a list of straight-line instructions sequentially. -/
 def execStraight : List Insn → MachState → MachState
@@ -2277,78 +2388,86 @@ theorem BinOp.maskShiftImm_sound (op : BinOp) (a : UInt64) (imm : Int32) :
     · intro h; rcases h with h | h | h <;> cases h
     · intro h; rcases h with h | h <;> cases h
 
-/-- **THEOREM (`CodeGen.emitStmt .binImm` Soundness & Zero-Clobber under TRUE sBPF v3 SIMD-0174)**.
-    Under `hSafe` (automatically enforced by `Validate.stmtImmWellFormed`), `emitStmt .binImm`
-    NEVER emits reversed `SUB64_IMM`/`SUB32_IMM` and computes exact `evalBinImm op lhs imm`! -/
-theorem emitStmt_binImm_sound (f : Func) (alloc : AllocResult) (op : BinOp)
-    (dst lhs : VReg) (imm : Int32) (cnt : Nat) (st : MachState)
-    (hDstNotImm : ∀ val, getLoc alloc dst ≠ .imm val)
-    (hDstNotR10 : getLoc alloc dst ≠ .reg Reg.r10)
-    (hSafe : (op = .sub64 ∨ op = .sub32) → imm.toInt ≠ -2147483648) :
-    let (insns, _) := emitStmt f alloc (.binImm op dst lhs imm) cnt #[]
-    let st' := execStraight insns.toList st
-    readLoc st' (getLoc alloc dst) = evalBinImm op (readLoc st (getLoc alloc lhs)) imm ∧
-    (∀ r', r' ≠ Reg.r0 → Loc.reg r' ≠ getLoc alloc dst → st'.regs r' = st.regs r') ∧
-    (∀ o, (∀ off, getLoc alloc dst = .stack off → Int.natAbs (o.toInt - off.toInt) ≥ 8) →
-      readLoc st' (.stack o) = readLoc st (.stack o)) := by
-  let effPair : BinOp × Int32 :=
-    if op == .sub64 && imm.toInt != -2147483648 then
-      (.add64, Int32.ofInt (-imm.toInt))
-    else if op == .sub32 && imm.toInt != -2147483648 then
-      (.add32, Int32.ofInt (-imm.toInt))
-    else
-      (op, op.maskShiftImm imm)
-  let effOp  := effPair.1
-  let effImm := effPair.2
+/-- Pure arithmetic lemma for `Int32.minValue` (`-2^31`):
+    1. In 64-bit unsigned arithmetic, adding `0x40000000` twice equals subtracting `signExt32 (-2^31)`.
+    2. In 32-bit unsigned arithmetic, adding `(-2^31 : Int32).toUInt32` equals subtracting it! -/
+theorem subImm_minInt32_sound (a : UInt64) (imm : Int32) (hMin : imm.toInt = -2147483648) :
+    (a + signExt32 1073741824) + signExt32 1073741824 = a - signExt32 imm ∧
+    evalBinImm .add32 a (Int32.ofInt (-imm.toInt)) = evalBinImm .sub32 a imm := by
+  have h107 : (1073741824 : Int32).toInt = 1073741824 := by decide
+  have hSign107 : (signExt32 1073741824).toNat = 1073741824 := by
+    unfold signExt32; rw [h107]; decide
+  have hSignMin : (signExt32 imm).toNat = 18446744071562067968 := by
+    unfold signExt32; rw [hMin]; decide
+  constructor
+  · have hSum : signExt32 1073741824 + signExt32 1073741824 = (0 : UInt64) - signExt32 imm := by
+      apply UInt64.toNat_inj.mp
+      have hP64 : (2 : Nat) ^ 64 = 18446744073709551616 := by decide
+      rw [UInt64.toNat_add, UInt64.toNat_sub, hSign107, hSignMin, hP64]
+      decide
+    rw [UInt64.add_assoc, hSum]
+    apply UInt64.eq_of_toBitVec_eq; simp [BitVec.sub_eq_add_neg]
+  · simp only [evalBinImm, BinOp.is32, ↓reduceIte, BinOp.toAluOp, evalAlu32]
+    congr 1
+    have hNegOf : Int32.ofInt (-imm.toInt) = imm := by
+      apply Int32.toInt_inj.mp
+      rw [hMin]
+      have hEq : (Int32.ofInt 2147483648).toInt = -2147483648 := by decide
+      exact hEq
+    rw [hNegOf]
+    have hLow : (zeroExt32 imm).toUInt32.toNat = 2147483648 := by
+      have hImmEq : imm = Int32.ofInt (-2147483648) := by
+        apply Int32.toInt_inj.mp; rw [hMin]; decide
+      rw [hImmEq]; unfold zeroExt32; decide
+    apply UInt32.toNat_inj.mp
+    have hP32 : (2 : Nat) ^ 32 = 4294967296 := by decide
+    have ha := (a.toUInt32).toNat_lt
+    rw [UInt32.toNat_add, UInt32.toNat_sub, hLow, hP32]
+    omega
+
+private def binImmEffPair (op : BinOp) (imm : Int32) : BinOp × Int32 :=
+  if op == .sub64 && imm.toInt != -2147483648 then
+    (.add64, Int32.ofInt (-imm.toInt))
+  else if op == .sub32 then
+    (.add32, Int32.ofInt (-imm.toInt))
+  else
+    (op, op.maskShiftImm imm)
+
+private theorem binImmEffPair_sem (op : BinOp) (imm : Int32) (a : UInt64)
+    (hNotMin64 : op = .sub64 → imm.toInt ≠ -2147483648) :
+    evalBinImm (binImmEffPair op imm).1 a (binImmEffPair op imm).2 = evalBinImm op a imm := by
   have hbeq64 : ∀ x : BinOp, (x == .sub64) = decide (x = .sub64) := by intro x; cases x <;> rfl
   have hbeq32 : ∀ x : BinOp, (x == .sub32) = decide (x = .sub32) := by intro x; cases x <;> rfl
-  have hEffNotSub : effOp.toAluOp ≠ .sub := by
-    dsimp only [effOp, effPair]
-    rw [hbeq64, hbeq32]
-    cases op
-    case sub64 =>
-      have hne : imm.toInt ≠ -2147483648 := hSafe (Or.inl rfl)
-      have hb : (imm.toInt != -2147483648) = true := bne_iff_ne.mpr hne
-      simp [hb, BinOp.toAluOp]
-    case sub32 =>
-      have hne : imm.toInt ≠ -2147483648 := hSafe (Or.inr rfl)
-      have hb : (imm.toInt != -2147483648) = true := bne_iff_ne.mpr hne
-      simp [hb, BinOp.toAluOp]
-    all_goals
-      simp [BinOp.toAluOp]
-  have hEffSem : ∀ a : UInt64, evalBinImm effOp a effImm = evalBinImm op a imm := by
-    intro a
-    dsimp only [effOp, effImm, effPair]
-    rw [hbeq64, hbeq32]
-    cases op
-    case sub64 =>
-      have hne : imm.toInt ≠ -2147483648 := hSafe (Or.inl rfl)
-      have hb : (imm.toInt != -2147483648) = true := bne_iff_ne.mpr hne
-      simp only [decide_true, hb, Bool.and_self, ↓reduceIte]
-      have hlo : -2147483648 ≤ imm.toInt := imm.le_toInt
-      have hhi : imm.toInt ≤ 2147483647 := imm.toInt_le
-      have hnegInt : (Int32.ofInt (-imm.toInt)).toInt = -imm.toInt :=
-        int32_toInt_ofInt_in_range (-imm.toInt) (by omega) (by omega)
-      have h64_neg : signExt32 (Int32.ofInt (-imm.toInt)) = 0 - signExt32 imm := by
-        unfold signExt32; rw [hnegInt]
-        have hInt : Int64.ofInt (-imm.toInt) = -Int64.ofInt imm.toInt := by
-          apply Int64.toInt_inj.mp
-          rw [Int64.toInt_ofInt, Int64.toInt_neg, Int64.toInt_ofInt]
-          have hsz : Int64.size = 2 ^ 64 := rfl
-          rw [hsz, Int.bmod_eq_of_le (n := imm.toInt) (m := 2 ^ 64) (by omega) (by omega)]
-        rw [hInt]
-        have hbv : ∀ x : Int64, (-x).toUInt64 = 0 - x.toUInt64 := fun x => by
-          apply UInt64.eq_of_toBitVec_eq; simp
-        exact hbv (Int64.ofInt imm.toInt)
-      simp only [evalBinImm, BinOp.is32, Bool.false_eq_true, ↓reduceIte, BinOp.toAluOp, evalAlu64]
-      rw [h64_neg]
-      apply UInt64.eq_of_toBitVec_eq; simp [BitVec.sub_eq_add_neg]
-    case sub32 =>
-      have hne : imm.toInt ≠ -2147483648 := hSafe (Or.inr rfl)
-      have hb : (imm.toInt != -2147483648) = true := bne_iff_ne.mpr hne
-      simp only [reduceCtorEq, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte,
-        decide_true, hb, Bool.and_self]
-      have hlo : -2147483648 ≤ imm.toInt := imm.le_toInt
+  unfold binImmEffPair
+  rw [hbeq64, hbeq32]
+  cases op
+  case sub64 =>
+    have hne : imm.toInt ≠ -2147483648 := hNotMin64 rfl
+    have hb : (imm.toInt != -2147483648) = true := bne_iff_ne.mpr hne
+    simp only [decide_true, hb, Bool.and_self, ↓reduceIte]
+    have hlo : -2147483648 ≤ imm.toInt := imm.le_toInt
+    have hhi : imm.toInt ≤ 2147483647 := imm.toInt_le
+    have hnegInt : (Int32.ofInt (-imm.toInt)).toInt = -imm.toInt :=
+      int32_toInt_ofInt_in_range (-imm.toInt) (by omega) (by omega)
+    have h64_neg : signExt32 (Int32.ofInt (-imm.toInt)) = 0 - signExt32 imm := by
+      unfold signExt32; rw [hnegInt]
+      have hInt : Int64.ofInt (-imm.toInt) = -Int64.ofInt imm.toInt := by
+        apply Int64.toInt_inj.mp
+        rw [Int64.toInt_ofInt, Int64.toInt_neg, Int64.toInt_ofInt]
+        have hsz : Int64.size = 2 ^ 64 := rfl
+        rw [hsz, Int.bmod_eq_of_le (n := imm.toInt) (m := 2 ^ 64) (by omega) (by omega)]
+      rw [hInt]
+      have hbv : ∀ x : Int64, (-x).toUInt64 = 0 - x.toUInt64 := fun x => by
+        apply UInt64.eq_of_toBitVec_eq; simp
+      exact hbv (Int64.ofInt imm.toInt)
+    simp only [evalBinImm, BinOp.is32, Bool.false_eq_true, ↓reduceIte, BinOp.toAluOp, evalAlu64]
+    rw [h64_neg]
+    apply UInt64.eq_of_toBitVec_eq; simp [BitVec.sub_eq_add_neg]
+  case sub32 =>
+    simp only [reduceCtorEq, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, decide_true]
+    by_cases hMin : imm.toInt = -2147483648
+    · exact (subImm_minInt32_sound a imm hMin).2
+    · have hlo : -2147483648 ≤ imm.toInt := imm.le_toInt
       have hhi : imm.toInt ≤ 2147483647 := imm.toInt_le
       have hnegInt : (Int32.ofInt (-imm.toInt)).toInt = -imm.toInt :=
         int32_toInt_ofInt_in_range (-imm.toInt) (by omega) (by omega)
@@ -2377,53 +2496,86 @@ theorem emitStmt_binImm_sound (f : Func) (alloc : AllocResult) (op : BinOp)
       simp only [evalBinImm, BinOp.is32, ↓reduceIte, BinOp.toAluOp, evalAlu32]
       rw [h32_neg]; congr 1
       apply UInt32.eq_of_toBitVec_eq; simp [BitVec.sub_eq_add_neg]
-    all_goals
-      simp only [reduceCtorEq, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
-      exact (BinOp.maskShiftImm_sound _ a imm).1
-  have hExecAlu64Imm : ∀ (d : Reg) (st0 : MachState),
-      execInsn (.alu64Imm effOp.toAluOp d effImm) st0 =
-      st0.setReg d (evalAlu64 effOp.toAluOp (st0.regs d) (signExt32 effImm)) := by
-    intro d st0; unfold execInsn
-    cases hop : effOp.toAluOp with
-    | sub => exact absurd hop hEffNotSub
-    | _ => rfl
-  have hExecAlu32Imm : ∀ (d : Reg) (st0 : MachState),
-      execInsn (.alu32Imm effOp.toAluOp d effImm) st0 =
-      st0.setReg d (evalAlu32SBPF effOp.toAluOp (st0.regs d) (zeroExt32 effImm)) := by
-    intro d st0; unfold execInsn
-    cases hop : effOp.toAluOp with
-    | sub => exact absurd hop hEffNotSub
-    | _ => rfl
-  have hEmitAlu : ∀ (d : Reg) (acc : Array Insn) (st0 : MachState),
-      execStraight ((if effOp.is32 then
-                       let acc1 := acc.push (.alu32Imm effOp.toAluOp d effImm)
-                       if effOp.toAluOp.signExtendsInAlu32 then acc1.push (.alu32Reg .mov d d) else acc1
-                     else acc.push (.alu64Imm effOp.toAluOp d effImm)).toList) st0 =
+  all_goals
+    simp only [reduceCtorEq, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+    exact (BinOp.maskShiftImm_sound _ a imm).1
+
+private theorem setReg_setReg_same (st : MachState) (d : Reg) (v1 v2 : UInt64) :
+    (st.setReg d v1).setReg d v2 = st.setReg d v2 := by
+  cases st
+  simp only [MachState.setReg, MachState.mk.injEq, and_true]
+  funext r'; by_cases hr : r' = d <;> simp [hr]
+
+private theorem emitBinImm_alu_sound (op : BinOp) (imm : Int32) (d : Reg)
+    (acc : Array Insn) (st0 : MachState) :
+    let effOp := (binImmEffPair op imm).1
+    let effImm := (binImmEffPair op imm).2
+    execStraight ((if op == .sub64 && imm.toInt == -2147483648 then
+                     (acc.push (.alu64Imm .add d 1073741824)).push (.alu64Imm .add d 1073741824)
+                   else if effOp.is32 then
+                     let acc1 := acc.push (.alu32Imm effOp.toAluOp d effImm)
+                     if effOp.toAluOp.signExtendsInAlu32 then acc1.push (.alu32Reg .mov d d) else acc1
+                   else acc.push (.alu64Imm effOp.toAluOp d effImm)).toList) st0 =
+    (execStraight acc.toList st0).setReg d
+      (evalBinImm op ((execStraight acc.toList st0).regs d) imm) := by
+  dsimp only
+  have hbeq64 : ∀ x : BinOp, (x == .sub64) = decide (x = .sub64) := by intro x; cases x <;> rfl
+  by_cases hMin64 : (op == .sub64 && imm.toInt == -2147483648) = true
+  · have hMinPair : op = .sub64 ∧ imm.toInt = -2147483648 := by
+      have h1 := hMin64
+      rw [hbeq64] at h1
+      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h1
+      exact h1
+    rcases hMinPair with ⟨rfl, hMin⟩
+    simp only [hMin64, ↓reduceIte]
+    rw [Array.toList_push, Array.toList_push, execStraight_append, execStraight_append]
+    rw [execStraight_cons, execStraight_nil, execStraight_cons, execStraight_nil]
+    change (((execStraight acc.toList st0).setReg d
+      ((execStraight acc.toList st0).regs d + signExt32 1073741824)).setReg d
+      ((((execStraight acc.toList st0).setReg d
+        ((execStraight acc.toList st0).regs d + signExt32 1073741824)).regs d) + signExt32 1073741824)) =
       (execStraight acc.toList st0).setReg d
-        (evalBinImm op ((execStraight acc.toList st0).regs d) imm) := by
-    intro d acc st0; rw [← hEffSem]; unfold evalBinImm
-    cases h32 : effOp.is32
+        ((execStraight acc.toList st0).regs d - signExt32 imm)
+    rw [setReg_same, setReg_setReg_same]
+    rw [(subImm_minInt32_sound ((execStraight acc.toList st0).regs d) imm hMin).1]
+  · have hF : (op == .sub64 && imm.toInt == -2147483648) = false := Bool.eq_false_iff.mpr hMin64
+    have hNotMin64 : op = .sub64 → imm.toInt ≠ -2147483648 := by
+      rintro rfl hEq
+      apply hMin64
+      rw [hbeq64, hEq, beq_self_eq_true]
+      rfl
+    simp only [hF, Bool.false_eq_true, ↓reduceIte]
+    rw [← binImmEffPair_sem op imm _ hNotMin64]; unfold evalBinImm
+    cases h32 : (binImmEffPair op imm).1.is32
     · simp only [Bool.false_eq_true, ↓reduceIte, Array.toList_push, execStraight_append,
-        execStraight_cons, execStraight_nil, hExecAlu64Imm]
+        execStraight_cons, execStraight_nil, execInsn]
     · simp only [↓reduceIte]
-      have hfix := evalAlu32SBPF_fixup effOp.toAluOp ((execStraight acc.toList st0).regs d) (zeroExt32 effImm)
-      cases hsx : effOp.toAluOp.signExtendsInAlu32
+      have hfix := evalAlu32SBPF_fixup (binImmEffPair op imm).1.toAluOp
+        ((execStraight acc.toList st0).regs d) (zeroExt32 (binImmEffPair op imm).2)
+      cases hsx : (binImmEffPair op imm).1.toAluOp.signExtendsInAlu32
       · simp only [hsx, Bool.false_eq_true, ↓reduceIte] at hfix ⊢
-        simp only [Array.toList_push, execStraight_append, execStraight_cons, execStraight_nil, hExecAlu32Imm, hfix]
+        simp only [Array.toList_push, execStraight_append, execStraight_cons, execStraight_nil, execInsn, hfix]
       · simp only [hsx, ↓reduceIte] at hfix ⊢
         rw [Array.toList_push, execStraight_append, Array.toList_push, execStraight_append]
-        simp only [execStraight_cons, execStraight_nil, hExecAlu32Imm]
-        simp only [execInsn, setReg_same]
-        have hsr : ((execStraight acc.toList st0).setReg d
-            (evalAlu32SBPF effOp.toAluOp ((execStraight acc.toList st0).regs d) (zeroExt32 effImm))).setReg d
-            (evalAlu32SBPF .mov
-              (evalAlu32SBPF effOp.toAluOp ((execStraight acc.toList st0).regs d) (zeroExt32 effImm))
-              (evalAlu32SBPF effOp.toAluOp ((execStraight acc.toList st0).regs d) (zeroExt32 effImm))) =
-            (execStraight acc.toList st0).setReg d (evalAlu32 effOp.toAluOp ((execStraight acc.toList st0).regs d)
-              (zeroExt32 effImm)) := by
-          rw [hfix]; cases execStraight acc.toList st0; simp [MachState.setReg]
-          funext r'; by_cases hr : r' = d <;> simp [hr]
-        exact hsr
+        simp only [execStraight_cons, execStraight_nil, execInsn, setReg_same]
+        rw [setReg_setReg_same, hfix]
+
+/-- **THEOREM (`CodeGen.emitStmt .binImm` Unconditional Soundness & Zero-Clobber — ALL `Int32` incl. `-2^31`)**.
+    `emitStmt .binImm` NEVER emits `SUB64_IMM`/`SUB32_IMM` (even for `imm = -2147483648`!) and
+    computes exact `evalBinImm op lhs imm` while preserving every other register and stack slot! -/
+theorem emitStmt_binImm_sound (f : Func) (alloc : AllocResult) (op : BinOp)
+    (dst lhs : VReg) (imm : Int32) (cnt : Nat) (st : MachState)
+    (hDstNotImm : ∀ val, getLoc alloc dst ≠ .imm val)
+    (hDstNotR10 : getLoc alloc dst ≠ .reg Reg.r10) :
+    let (insns, _) := emitStmt f alloc (.binImm op dst lhs imm) cnt #[]
+    let st' := execStraight insns.toList st
+    readLoc st' (getLoc alloc dst) = evalBinImm op (readLoc st (getLoc alloc lhs)) imm ∧
+    (∀ r', r' ≠ Reg.r0 → Loc.reg r' ≠ getLoc alloc dst → st'.regs r' = st.regs r') ∧
+    (∀ o, (∀ off, getLoc alloc dst = .stack off → Int.natAbs (o.toInt - off.toInt) ≥ 8) →
+      readLoc st' (.stack o) = readLoc st (.stack o)) := by
+  let effOp  := (binImmEffPair op imm).1
+  let effImm := (binImmEffPair op imm).2
+  have hEmitAlu := emitBinImm_alu_sound op imm
   cases hdst : getLoc alloc dst with
   | imm val => exact absurd hdst (hDstNotImm val)
   | reg dr =>
@@ -2450,7 +2602,9 @@ theorem emitStmt_binImm_sound (f : Func) (alloc : AllocResult) (op : BinOp)
           execStraight_cons, execStraight_nil, execInsn, setReg_mem]; exact hL.2.2.1
     change
       let st' := execStraight
-        ((if effOp.is32 then
+        ((if op == .sub64 && imm.toInt == -2147483648 then
+            (o2.push (.alu64Imm .add dr 1073741824)).push (.alu64Imm .add dr 1073741824)
+          else if effOp.is32 then
             let acc1 := o2.push (.alu32Imm effOp.toAluOp dr effImm)
             if effOp.toAluOp.signExtendsInAlu32 then acc1.push (.alu32Reg .mov dr dr) else acc1
           else o2.push (.alu64Imm effOp.toAluOp dr effImm))).toList st
@@ -2491,7 +2645,9 @@ theorem emitStmt_binImm_sound (f : Func) (alloc : AllocResult) (op : BinOp)
           execStraight_cons, execStraight_nil, execInsn, setReg_mem]; exact hL.2.2.1
     have hExecSt :
         execStraight
-          ((if effOp.is32 then
+          ((if op == .sub64 && imm.toInt == -2147483648 then
+              (o2.push (.alu64Imm .add Reg.r0 1073741824)).push (.alu64Imm .add Reg.r0 1073741824)
+            else if effOp.is32 then
               let acc1 := o2.push (.alu32Imm effOp.toAluOp Reg.r0 effImm)
               if effOp.toAluOp.signExtendsInAlu32 then acc1.push (.alu32Reg .mov Reg.r0 Reg.r0) else acc1
             else o2.push (.alu64Imm effOp.toAluOp Reg.r0 effImm)).push (.stx .b8 Reg.r10 Reg.r0 off)).toList st =
@@ -2504,7 +2660,9 @@ theorem emitStmt_binImm_sound (f : Func) (alloc : AllocResult) (op : BinOp)
         setReg_ne _ Reg.r0 Reg.r10 _ (by decide), ho2_r0, ho2_regs Reg.r10 (by decide), ho2_mem]
     change
       let st' := execStraight
-        ((if effOp.is32 then
+        ((if op == .sub64 && imm.toInt == -2147483648 then
+            (o2.push (.alu64Imm .add Reg.r0 1073741824)).push (.alu64Imm .add Reg.r0 1073741824)
+          else if effOp.is32 then
             let acc1 := o2.push (.alu32Imm effOp.toAluOp Reg.r0 effImm)
             if effOp.toAluOp.signExtendsInAlu32 then acc1.push (.alu32Reg .mov Reg.r0 Reg.r0) else acc1
           else o2.push (.alu64Imm effOp.toAluOp Reg.r0 effImm)).push (.stx .b8 Reg.r10 Reg.r0 off)).toList st
@@ -4706,10 +4864,11 @@ theorem neg64_v3_sound (a : UInt64) :
     (0 : UInt64) - a = (0 - a) ∧ neg64Opc = 0x87 ∧ neg64Opc ≠ stImmOpc .b4 := by
   refine ⟨rfl, rfl, by decide⟩
 
-/-- **THEOREM (`subImm` → `addImm (-imm)` Soundness — sBPF v3 SIMD-0174 Safety)**:
+/-- **THEOREM (`subImm` → `addImm (-imm)` Soundness — Pure Kernel Lean, ZERO `bv_decide`)**:
     For EVERY `imm : Int32` with `imm.toInt ≠ -2147483648` (so `-imm` fits in `Int32`),
     subtracting `imm` equals adding `Int32.ofInt (-imm.toInt)` in BOTH 64-bit AND 32-bit
-    arithmetic — avoiding sBPF v3's reversed `SUB_IMM` (`imm - dst`) operand order! -/
+    arithmetic — ensuring version-invariant lowering across sBPF v2 and v3 (see `subImm_minInt32_sound`
+    for the `imm = -2147483648` edge case)! -/
 theorem subImm_to_addImm_sound (a : UInt64) (imm : Int32) (hneMin : imm.toInt ≠ -2147483648) :
     let negImm : Int32 := Int32.ofInt (-imm.toInt)
     evalBinImm .add64 a negImm = evalBinImm .sub64 a imm ∧
@@ -4729,29 +4888,29 @@ theorem subImm_to_addImm_sound (a : UInt64) (imm : Int32) (hneMin : imm.toInt �
       have hbmod1 : imm.toInt.bmod (2 ^ 64) = imm.toInt := Int.bmod_eq_of_le (by omega) (by omega)
       rw [hbmod1]
     rw [h1]
-    have hbv : ∀ x : Int64, (-x).toUInt64 = 0 - x.toUInt64 := by intro x; bv_decide
-    exact hbv (Int64.ofInt imm.toInt)
+    apply UInt64.eq_of_toBitVec_eq; simp
   have h32_neg : (zeroExt32 (Int32.ofInt (-imm.toInt))).toUInt32 = 0 - (zeroExt32 imm).toUInt32 := by
     have hlow : ∀ x : Int32, (signExt32 x).toUInt32 = (zeroExt32 x).toUInt32 := by
       intro x; unfold signExt32 zeroExt32
       rw [← Int32.toInt_toInt64, Int64.ofInt_toInt]
-      have hbv : ∀ y : Int32, y.toInt64.toUInt64.toUInt32 = y.toUInt32.toUInt64.toUInt32 := by intro y; bv_decide
-      exact hbv x
+      apply UInt32.eq_of_toBitVec_eq
+      change (BitVec.signExtend 64 x.toBitVec).truncate 32 = (BitVec.zeroExtend 64 x.toBitVec).truncate 32
+      ext i hi
+      simp only [BitVec.truncate_eq_setWidth, BitVec.zeroExtend, BitVec.getElem_setWidth, BitVec.getLsbD_signExtend]
+      simp [hi, show i < 64 by omega, BitVec.getLsbD_eq_getElem]
     rw [← hlow, ← hlow, h64_neg]
-    have hbv : ∀ y : UInt64, (0 - y).toUInt32 = 0 - y.toUInt32 := by intro y; bv_decide
-    exact hbv (signExt32 imm)
+    apply UInt32.eq_of_toBitVec_eq; simp
   constructor
   · simp only [evalBinImm, BinOp.is32, Bool.false_eq_true, ↓reduceIte, BinOp.toAluOp, evalAlu64, h64_neg]
-    bv_decide
+    apply UInt64.eq_of_toBitVec_eq; simp [BitVec.sub_eq_add_neg]
   · simp only [evalBinImm, BinOp.is32, ↓reduceIte, BinOp.toAluOp, evalAlu32, h32_neg]
-    congr 1; bv_decide
+    congr 1; apply UInt32.eq_of_toBitVec_eq; simp [BitVec.sub_eq_add_neg]
 
-/-- **THEOREM (`Stmt.hasSideEffect` Div/Mod Trap Preservation)**:
-    1. Every `.binOp` division/modulo (`div64`/`mod64`/`div32`/`mod32`) has `hasSideEffect = true`,
-       so `dcePass` can NEVER silently delete a potentially-trapping runtime division.
+/-- **THEOREM (`Stmt.hasSideEffect` & Production `dcePass` Div/Mod Trap Preservation)**:
+    1. Every `.binOp` division/modulo (`div64`/`mod64`/`div32`/`mod32`) has `hasSideEffect = true`.
     2. Every `.binImm` division/modulo with `imm = 0` has `hasSideEffect = true`, while any
        `.binImm` division/modulo with `hasSideEffect = false` is GUARANTEED non-trapping
-       (`imm.toUInt32 ≠ 0 ∧ signExt32 imm ≠ 0`). -/
+       (`imm.toUInt32 ≠ 0 ∧ signExt32 imm ≠ 0`). Pure kernel Lean (ZERO `bv_decide`)! -/
 theorem divMod_hasSideEffect_sound (op : BinOp) (d l r : VReg) (imm : Int32) (htrap : op.mayTrap = true) :
     Stmt.hasSideEffect (.binOp op d l r) = true ∧
     (Stmt.hasSideEffect (.binImm op d l imm) = false →
@@ -4768,8 +4927,33 @@ theorem divMod_hasSideEffect_sound (op : BinOp) (d l r : VReg) (imm : Int32) (ht
   · intro hz; apply hf
     unfold signExt32 at hz
     rw [← Int32.toInt_toInt64, Int64.ofInt_toInt] at hz
-    have hbv : ∀ x : Int32, x.toInt64.toUInt64 = 0 → x = 0 := by intro x; bv_decide
-    exact hbv imm hz
+    have h0 : (imm.toInt64.toBitVec : BitVec 64) = 0#64 := congrArg UInt64.toBitVec hz
+    have hTrunc : (imm.toInt64.toBitVec).truncate 32 = 0#32 := by rw [h0]; rfl
+    have hId : (imm.toInt64.toBitVec).truncate 32 = imm.toBitVec := by
+      change (BitVec.signExtend 64 imm.toBitVec).truncate 32 = imm.toBitVec
+      ext i hi
+      simp only [BitVec.truncate_eq_setWidth, BitVec.getElem_setWidth, BitVec.getLsbD_signExtend]
+      simp [hi, show i < 64 by omega, BitVec.getLsbD_eq_getElem]
+    rw [hId] at hTrunc
+    exact Int32.toBitVec_inj.mp hTrunc
+
+/-- **THEOREM (`dceFilterStmts_preserves_sideEffect` — Direct Production `Optimize.dcePass` Soundness)**:
+    Production `Optimize.dceFilterStmts` NEVER deletes any side-effecting statement `s`
+    (regardless of `used` liveness), and in particular NEVER deletes any potentially-trapping
+    `.binOp` division/modulo or `.binImm` division/modulo by 0! -/
+theorem dceFilterStmts_preserves_sideEffect (used : Std.HashSet VReg) (stmts : Array Stmt)
+    (s : Stmt) (hMem : s ∈ stmts.toList) (hEff : s.hasSideEffect = true) :
+    s ∈ (dceFilterStmts used stmts).toList := by
+  unfold dceFilterStmts
+  rw [Array.toList_filter, List.mem_filter]
+  exact ⟨hMem, by simp [dceKeepStmt, hEff]⟩
+
+theorem dceFilterStmts_preserves_divMod (used : Std.HashSet VReg) (stmts : Array Stmt)
+    (op : BinOp) (d l r : VReg) (htrap : op.mayTrap = true) :
+    (.binOp op d l r ∈ stmts.toList → .binOp op d l r ∈ (dceFilterStmts used stmts).toList) ∧
+    (.binImm op d l 0 ∈ stmts.toList → .binImm op d l 0 ∈ (dceFilterStmts used stmts).toList) := by
+  refine ⟨fun h => dceFilterStmts_preserves_sideEffect used stmts _ h (by simp [Stmt.hasSideEffect, htrap]),
+          fun h => dceFilterStmts_preserves_sideEffect used stmts _ h (by simp [Stmt.hasSideEffect, htrap])⟩
 
 /-- **THEOREM (`locWellFormed` Disjointness & Register Safety)**:
     A location accepted by `Validate.locWellFormed base total` satisfies:
@@ -5696,64 +5880,6 @@ theorem bbValueTrack_sound (st : MachState)
           rw [loadBytes_storeBytes_b8_nonOverlapping_stack st.mem (st.regs Reg.r10) o' off _ hDisj]
           exact hInv.2 r o' hro
 
-/-- **THEOREM (`Driver.compileEntrypoint` Bit-for-Bit Deterministic / Reproducible Builds)**:
-    Because the ENTIRE `lean-svm` pipeline (`Lower → Optimize → Validate → RegAlloc → CodeGen →
-    Peephole → ValidateSbpf → ELF`) is 100% pure (zero `IO`, zero timestamps, zero host paths,
-    zero randomness, deterministic interval tie-breaking, explicit zero-padded ELF segments),
-    ANY two compilations of the same `(env, entryName)` — even with different debug/dump
-    `CompileOptions` (`opts1`, `opts2`) — either BOTH fail identically or produce **BIT-FOR-BIT
-    IDENTICAL `elfBytes`, `insns`, `insnCount`, `textBytes`, `rodataBytes`, `stackBytes`,
-    `spillCount`, `helperCount`, and `elfSize`**! -/
-theorem compileEntrypoint_deterministic (env : Lean.Environment) (entryName : Lean.Name)
-    (opts1 opts2 : CompileOptions) (r1 r2 : CompileResult)
-    (h1 : compileEntrypoint env entryName opts1 = .ok r1)
-    (h2 : compileEntrypoint env entryName opts2 = .ok r2) :
-    r1.elfBytes = r2.elfBytes ∧
-    r1.insns = r2.insns ∧
-    r1.insnCount = r2.insnCount ∧
-    r1.textBytes = r2.textBytes ∧
-    r1.rodataBytes = r2.rodataBytes ∧
-    r1.stackBytes = r2.stackBytes ∧
-    r1.spillCount = r2.spillCount ∧
-    r1.helperCount = r2.helperCount ∧
-    r1.elfSize = r2.elfSize := by
-  unfold compileEntrypoint at h1 h2
-  dsimp only [bind, Except.bind, pure, Except.pure] at h1 h2
-  cases hLow : lowerEntrypoint env entryName with
-  | error e => rw [hLow] at h1; cases h1
-  | ok prog =>
-    rw [hLow] at h1 h2
-    dsimp only at h1 h2
-    cases hCfg : validateProgramCFG
-        (removeDeadHelpers { entry := optimizeFunc prog.entry, helpers := prog.helpers.map optimizeFunc, rodata := prog.rodata }) with
-    | error e => rw [hCfg] at h1; cases h1
-    | ok _ =>
-      rw [hCfg] at h1 h2
-      dsimp only at h1 h2
-      cases hValE : validateFuncAlloc
-          (removeDeadHelpers { entry := optimizeFunc prog.entry, helpers := prog.helpers.map optimizeFunc, rodata := prog.rodata }).entry
-          (allocateRegisters (removeDeadHelpers { entry := optimizeFunc prog.entry, helpers := prog.helpers.map optimizeFunc, rodata := prog.rodata }).entry) with
-      | error e => rw [hValE] at h1; cases h1
-      | ok _ =>
-        rw [hValE] at h1 h2
-        dsimp only at h1 h2
-        split at h1
-        · cases h1
-        · rename_i stH hLoop
-          rw [hLoop] at h2
-          dsimp only at h1 h2
-          cases hValS : validateSbpfProgram entryName.toString (peepholeOptimize stH.1) with
-          | error e => rw [hValS] at h1; cases h1
-          | ok _ =>
-            rw [hValS] at h1 h2
-            dsimp only at h1 h2
-            cases hElf : emitElf (peepholeOptimize stH.1) prog.rodata with
-            | error e => rw [hElf] at h1; cases h1
-            | ok pair =>
-              rw [hElf] at h1 h2
-              cases h1; cases h2
-              exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-
 /-! ## 16. Broadened `checkAllocCert` → `CodeGen` Bridge, Dominator Acyclicity, Terminators & ELF v3 -/
 
 /-- Helper factoring `checkAllocCert` live-after non-interference into a single reusable lemma
@@ -5828,9 +5954,8 @@ theorem checkAllocCert_bridges_emitStmt_binImm (f : Func) (alloc : AllocResult)
   have hdstProps := stmtDstValid_sound _ _ _ _ dst hdstV rfl
   have hDstNotImm : ∀ val, getLoc alloc dst ≠ .imm val := hdstProps.2.2.2.1 (fun _ _ h => by cases h)
   have hDstNotR10 : getLoc alloc dst ≠ .reg Reg.r10 := hdstProps.2.2.1
-  have hSafe : (op = .sub64 ∨ op = .sub32) → imm.toInt ≠ -2147483648 := by
-    rintro (rfl | rfl) <;> simpa [stmtImmWellFormed] using hImmWf
-  have hEmit := emitStmt_binImm_sound f alloc op dst lhs imm cnt st hDstNotImm hDstNotR10 hSafe
+  have _ := hImmWf
+  have hEmit := emitStmt_binImm_sound f alloc op dst lhs imm cnt st hDstNotImm hDstNotR10
   exact ⟨liveAfter, hEmit.1,
     checkAllocCert_preserves_live_noR5 f alloc dst liveAfter st _ (hinterfV dst rfl) hEmit.2.1 hEmit.2.2⟩
 

@@ -1165,6 +1165,37 @@ fn test_compiler_optimizations() {
         "expected ArithmeticOverflow on Nat.mul(u64::MAX, 2), got {:?}", err_mul2.err
     );
 
+    // 9. `Int32.minValue` (`-2^31`) subtraction lowering (`sub64 x, 0xFFFFFFFF80000000` & `sub32 x, 0x80000000`):
+    //    Must compile with ZERO `SUB_IMM` instructions and compute exact modular difference!
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(3, 10, 0))
+        .expect("sub64(10, -2^31) must succeed");
+    assert_eq!(
+        u64::from_le_bytes(svm.get_account(&out_addr).unwrap().data[0..8].try_into().unwrap()),
+        10u64.wrapping_sub(0xFFFF_FFFF_8000_0000u64),
+        "sub64(10, -2^31) must equal 10 + 2^31"
+    );
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(3, 0xFFFF_FFFF_8000_0000u64, 0))
+        .expect("sub64(-2^31, -2^31) must succeed");
+    assert_eq!(
+        u64::from_le_bytes(svm.get_account(&out_addr).unwrap().data[0..8].try_into().unwrap()),
+        0,
+        "sub64(-2^31, -2^31) must equal 0"
+    );
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(4, 10, 0))
+        .expect("sub32(10, -2^31) must succeed");
+    assert_eq!(
+        u64::from_le_bytes(svm.get_account(&out_addr).unwrap().data[0..8].try_into().unwrap()),
+        (10u32.wrapping_sub(0x8000_0000u32)) as u64,
+        "sub32(10, -2^31) must equal 0x8000000A (zero-extended!)"
+    );
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(4, 0x8000_0000u64, 0))
+        .expect("sub32(0x80000000, -2^31) must succeed");
+    assert_eq!(
+        u64::from_le_bytes(svm.get_account(&out_addr).unwrap().data[0..8].try_into().unwrap()),
+        0,
+        "sub32(0x80000000, -2^31) must equal 0"
+    );
+
     println!(
         "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat.add/mul + Nat.sub + total div/mod0 + shift32 + validator!)",
         so.len(), meta.compute_units_consumed

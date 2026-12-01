@@ -2820,16 +2820,20 @@ private theorem emitStmt_noStore_of_nonMem (f : Func) (alloc : AllocResult) (s :
         · exact hPush _ _ hl rfl
       have hAlu : ∀ (eo : BinOp) (ei : Int32) (a : Array Insn),
           (∀ i ∈ a.toList, insnIsStore i = false) →
-          ∀ i ∈ (if eo.is32 then
+          ∀ i ∈ (if op == .sub64 && imm.toInt == -2147483648 then
+            (a.push (.alu64Imm .add dr 1073741824)).push (.alu64Imm .add dr 1073741824)
+          else if eo.is32 then
             let acc1 := a.push (.alu32Imm eo.toAluOp dr ei)
             if eo.toAluOp.signExtendsInAlu32 then acc1.push (.alu32Reg .mov dr dr) else acc1
           else a.push (.alu64Imm eo.toAluOp dr ei)).toList, insnIsStore i = false := by
         intro eo ei a ha
         split
+        · exact hPush _ _ (hPush _ _ ha rfl) rfl
         · split
-          · exact hPush _ _ (hPush _ _ ha rfl) rfl
+          · split
+            · exact hPush _ _ (hPush _ _ ha rfl) rfl
+            · exact hPush _ _ ha rfl
           · exact hPush _ _ ha rfl
-        · exact hPush _ _ ha rfl
       exact hAlu _ _ _ h2
     | stack _ => simp [isRegOrImmLoc, hloc] at hns
     | imm _ => exact hNil
@@ -3006,21 +3010,29 @@ private theorem emitStmt_append_straight (f : Func) (alloc : AllocResult) (s : S
   | binImm op d l imm =>
     unfold emitStmt; dsimp only
     have hAluImm : ∀ (eo : BinOp) (ei : Int32) (dr : Reg) (a b : Array Insn),
-        (if eo.is32 then
+        (if op == .sub64 && imm.toInt == -2147483648 then
+          ((a ++ b).push (.alu64Imm .add dr 1073741824)).push (.alu64Imm .add dr 1073741824)
+        else if eo.is32 then
           let acc1 := (a ++ b).push (.alu32Imm eo.toAluOp dr ei)
           if eo.toAluOp.signExtendsInAlu32 then acc1.push (.alu32Reg .mov dr dr) else acc1
         else (a ++ b).push (.alu64Imm eo.toAluOp dr ei)) =
-        a ++ (if eo.is32 then
+        a ++ (if op == .sub64 && imm.toInt == -2147483648 then
+          (b.push (.alu64Imm .add dr 1073741824)).push (.alu64Imm .add dr 1073741824)
+        else if eo.is32 then
           let acc1 := b.push (.alu32Imm eo.toAluOp dr ei)
           if eo.toAluOp.signExtendsInAlu32 then acc1.push (.alu32Reg .mov dr dr) else acc1
         else b.push (.alu64Imm eo.toAluOp dr ei)) := by
       intro eo ei dr a b
-      cases eo.is32 with
-      | false => exact array_push_append a b _
-      | true =>
-        cases eo.toAluOp.signExtendsInAlu32 with
+      cases (op == .sub64 && imm.toInt == -2147483648) with
+      | true => simp only [↓reduceIte, array_push_append]
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        cases eo.is32 with
         | false => exact array_push_append a b _
-        | true => simp only [↓reduceIte, array_push_append]
+        | true =>
+          cases eo.toAluOp.signExtendsInAlu32 with
+          | false => exact array_push_append a b _
+          | true => simp only [↓reduceIte, array_push_append]
     cases getLoc alloc d with
     | reg dr =>
       have ⟨h1, h2⟩ := hLoadApp l dr acc
@@ -3382,9 +3394,7 @@ theorem evalIRStmt_refines_emitStmt (f : Func) (alloc : AllocResult)
     injection hStep with hStep
     have hdstProps := stmtDstValid_sound base total alloc (.binImm op d l imm) d hDstV rfl
     have hNotImm : ∀ v, getLoc alloc d ≠ .imm v := hdstProps.2.2.2.1 (fun _ _ h => by cases h)
-    have hSafe : (op = .sub64 ∨ op = .sub32) → imm.toInt ≠ -2147483648 := by
-      rintro (rfl | rfl) <;> simpa [stmtImmWellFormed] using hImmWf
-    have hE := emitStmt_binImm_sound f alloc op d l imm cnt mst hNotImm hdstProps.2.2.1 hSafe
+    have hE := emitStmt_binImm_sound f alloc op d l imm cnt mst hNotImm hdstProps.2.2.1
     have hL := hUseVal l (by simp [Stmt.usedRegs])
     exact finishDefNoR5 d (evalBinImm op (irst.vregs l) imm) rfl hStep.symm rfl
       (by rw [hL]; exact hE.1) hE.2.1

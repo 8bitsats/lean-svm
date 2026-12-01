@@ -1575,32 +1575,34 @@ theorem emitStmt_nonMem_preserves_mem_outside_spill (f : Func) (alloc : AllocRes
     have hEmitAlu : ∀ (dr : Reg) (eo : BinOp) (ei : Int32) (acc : Array Insn) (st0 : MachState),
         dr ≠ Reg.r10 → (execStraight acc.toList st0).mem = st0.mem →
         (execStraight acc.toList st0).regs Reg.r10 = st0.regs Reg.r10 →
-        let out := if eo.is32 then
-          let a1 := acc.push (.alu32Imm eo.toAluOp dr ei)
-          if eo.toAluOp.signExtendsInAlu32 then a1.push (.alu32Reg .mov dr dr) else a1
-        else acc.push (.alu64Imm eo.toAluOp dr ei)
+        let out :=
+          if op == .sub64 && imm.toInt == -2147483648 then
+            (acc.push (.alu64Imm .add dr 1073741824)).push (.alu64Imm .add dr 1073741824)
+          else if eo.is32 then
+            let a1 := acc.push (.alu32Imm eo.toAluOp dr ei)
+            if eo.toAluOp.signExtendsInAlu32 then a1.push (.alu32Reg .mov dr dr) else a1
+          else acc.push (.alu64Imm eo.toAluOp dr ei)
         (execStraight out.toList st0).mem = st0.mem ∧
         (execStraight out.toList st0).regs Reg.r10 = st0.regs Reg.r10 := by
       intro dr eo ei acc st0 hdr10 hM hR
       dsimp only
       split
+      · simp only [Array.toList_push, execStraight_append, execStraight_cons, execStraight_nil, execInsn,
+          setReg_mem, setReg_ne _ dr Reg.r10 _ hdr10.symm, hM, hR, and_self]
       · split
+        · split
+          · simp only [Array.toList_push, execStraight_append, execStraight_cons, execStraight_nil, execInsn]
+            constructor
+            · exact hM
+            · rw [setReg_ne _ dr Reg.r10 _ hdr10.symm, setReg_ne _ dr Reg.r10 _ hdr10.symm, hR]
+          · simp only [Array.toList_push, execStraight_append, execStraight_cons, execStraight_nil, execInsn]
+            exact ⟨hM, by rw [setReg_ne _ dr Reg.r10 _ hdr10.symm, hR]⟩
         · simp only [Array.toList_push, execStraight_append, execStraight_cons, execStraight_nil, execInsn]
-          constructor
-          · cases eo.toAluOp <;> simp [hM]
-          · cases eo.toAluOp <;> simp [setReg_ne _ dr Reg.r10 _ hdr10.symm, hR]
-        · simp only [Array.toList_push, execStraight_append, execStraight_cons, execStraight_nil, execInsn]
-          constructor
-          · cases eo.toAluOp <;> simp [hM]
-          · cases eo.toAluOp <;> simp [setReg_ne _ dr Reg.r10 _ hdr10.symm, hR]
-      · simp only [Array.toList_push, execStraight_append, execStraight_cons, execStraight_nil, execInsn]
-        constructor
-        · cases eo.toAluOp <;> simp [hM]
-        · cases eo.toAluOp <;> simp [setReg_ne _ dr Reg.r10 _ hdr10.symm, hR]
+          exact ⟨hM, by rw [setReg_ne _ dr Reg.r10 _ hdr10.symm, hR]⟩
     let effPair : BinOp × Int32 :=
       if op == .sub64 && imm.toInt != -2147483648 then
         (.add64, Int32.ofInt (-imm.toInt))
-      else if op == .sub32 && imm.toInt != -2147483648 then
+      else if op == .sub32 then
         (.add32, Int32.ofInt (-imm.toInt))
       else
         (op, op.maskShiftImm imm)
@@ -2010,9 +2012,7 @@ theorem evalIRStmt_refines_emitStmt_spill (f : Func) (alloc : AllocResult)
     injection hStep with hStep
     have hdstP := stmtDstValid_sound base total alloc (.binImm op d l imm) d hDstV rfl
     have hNI : ∀ v, getLoc alloc d ≠ .imm v := hdstP.2.2.2.1 (fun _ _ h => by cases h)
-    have hSafe : (op = .sub64 ∨ op = .sub32) → imm.toInt ≠ -2147483648 := by
-      rintro (rfl | rfl) <;> simpa [stmtImmWellFormed] using hImmWf
-    have hE := emitStmt_binImm_sound f alloc op d l imm cnt mst hNI hdstP.2.2.1 hSafe
+    have hE := emitStmt_binImm_sound f alloc op d l imm cnt mst hNI hdstP.2.2.1
     have hL := hUseVal l (by simp [Stmt.usedRegs])
     exact finishDef d (evalBinImm op (irst.vregs l) imm) rfl hStep.symm rfl
       (by rw [hL]; exact hE.1)

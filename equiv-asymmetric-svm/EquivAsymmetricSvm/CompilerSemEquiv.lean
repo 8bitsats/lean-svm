@@ -181,6 +181,47 @@ theorem leanSvm_evalAlu32SBPF_eq_svm_aluEval_v3 (op : LeanSVM.SBPF.AluOp) (isImm
           AluOp.signExtendsInAlu32, Svm.lo32, Svm.zx32, u32_and31_eq_mod32, u32_toUInt64_toUInt32_id,
           pure, Except.pure, Bool.false_eq_true, ↓reduceIte]
 
+/-- **Theorem 2b (`leanSvm_evalAluChecked_eq_svm_aluEval_v3`)**:
+    Unconditional (no non-zero divisor precondition!) trap-exact agreement between `Proofs.evalAlu64Checked`
+    / `Proofs.evalAlu32SBPFChecked` and `Svm.aluEval .v3` across ALL 12 `AluOp`s (including `.sub`
+    and `DivideByZero` traps)! -/
+theorem leanSvm_evalAluChecked_eq_svm_aluEval_v3 (op : LeanSVM.SBPF.AluOp) (isImm : Bool) (a b : UInt64) :
+    (Svm.aluEval .v3 .w64 (toSvmAluOp op) isImm a b =
+      match LeanSVM.Compiler.Proofs.evalAlu64Checked op a b with
+      | .ok v => .ok v
+      | .error .divideByZero => .error .divideByZero) ∧
+    (Svm.aluEval .v3 .w32 (toSvmAluOp op) isImm a b =
+      match LeanSVM.Compiler.Proofs.evalAlu32SBPFChecked op a b with
+      | .ok v => .ok v
+      | .error .divideByZero => .error .divideByZero) := by
+  constructor
+  · by_cases hDiv0 : (op = .div ∨ op = .mod) ∧ b = 0
+    · rcases hDiv0 with ⟨rfl | rfl, rfl⟩ <;>
+        (simp [Svm.aluEval, toSvmAluOp, LeanSVM.Compiler.Proofs.evalAlu64Checked]; rfl)
+    · have hNz : (op = .div ∨ op = .mod) → b ≠ 0 := fun h h0 => hDiv0 ⟨h, h0⟩
+      rw [leanSvm_evalAlu64_eq_svm_aluEval_v3 op isImm a b hNz]
+      cases op with
+      | div =>
+        have hF : (b == 0) = false := beq_false_of_ne (hNz (Or.inl rfl))
+        simp [LeanSVM.Compiler.Proofs.evalAlu64Checked, hF]
+      | mod =>
+        have hF : (b == 0) = false := beq_false_of_ne (hNz (Or.inr rfl))
+        simp [LeanSVM.Compiler.Proofs.evalAlu64Checked, hF]
+      | _ => rfl
+  · by_cases hDiv0 : (op = .div ∨ op = .mod) ∧ b.toUInt32 = 0
+    · rcases hDiv0 with ⟨rfl | rfl, h0⟩ <;>
+        (simp [Svm.aluEval, toSvmAluOp, Svm.lo32, LeanSVM.Compiler.Proofs.evalAlu32SBPFChecked, h0]; rfl)
+    · have hNz : (op = .div ∨ op = .mod) → b.toUInt32 ≠ 0 := fun h h0 => hDiv0 ⟨h, h0⟩
+      rw [leanSvm_evalAlu32SBPF_eq_svm_aluEval_v3 op isImm a b hNz]
+      cases op with
+      | div =>
+        have hF : (b.toUInt32 == 0) = false := beq_false_of_ne (hNz (Or.inl rfl))
+        simp [LeanSVM.Compiler.Proofs.evalAlu32SBPFChecked, hF]
+      | mod =>
+        have hF : (b.toUInt32 == 0) = false := beq_false_of_ne (hNz (Or.inr rfl))
+        simp [LeanSVM.Compiler.Proofs.evalAlu32SBPFChecked, hF]
+      | _ => rfl
+
 /-- **Theorem 3 (`leanSvm_evalJmpCond_eq_svm_cond_eval`)**:
     ALL 11 conditional jump predicates match `Svm.Cond.eval` identically! -/
 theorem leanSvm_evalJmpCond_eq_svm_cond_eval (c : LeanSVM.SBPF.JmpCond) (a b : UInt64) :
@@ -354,15 +395,13 @@ theorem compiled_single_insn_refines_svm_exec_v3 (p : Svm.Program) (mst : MachSt
     have hDec := decode_v3_alu64Imm op ⟨d.idx.toNat, hd⟩ imm
     have hRegD := hRef.regs_eq d hd
     have hAlu := leanSvm_evalAlu64_eq_svm_aluEval_v3 op true (mst.regs d) (signExt32 imm) hNz
-    have hExecEq : execInsn (.alu64Imm op d imm) mst =
-        mst.setReg d (LeanSVM.Compiler.Proofs.evalAlu64 op (mst.regs d) (signExt32 imm)) := by
-      cases op <;> (try exact absurd rfl hNeSub) <;> rfl
+    have _ := hNeSub
     refine ⟨(m.setReg ⟨d.idx.toNat, hd⟩ (LeanSVM.Compiler.Proofs.evalAlu64 op (mst.regs d) (signExt32 imm))).advance 1, ?_, rfl, ?_⟩
     · unfold Svm.step; dsimp only
       rw [hW]; dsimp only
       rw [hVer, hRaw, hDec]; dsimp only
       simp only [Svm.exec, hVer, Svm.Operand.isImm, Svm.Operand.sx, ← hRegD, ← signExt32_eq_svm_sx32, hAlu, Svm.ExecResult.withCu]
-    · rw [hExecEq]; exact machRefines_setReg hRef d hd _ 1
+    · exact machRefines_setReg hRef d hd _ 1
   | alu32Reg op d s =>
     rcases hSafe with ⟨hd, hs, hW, hNz⟩
     have hRaw := ofWord_encodeRawWord_off0 (alu32RegOpc op) d.idx s.idx 0 hd hs
@@ -390,15 +429,13 @@ theorem compiled_single_insn_refines_svm_exec_v3 (p : Svm.Program) (mst : MachSt
       have hL := lo32_sx32_eq_self imm
       unfold Svm.lo32 at hL
       simp only [hL, u32_toUInt64_toUInt32_id]
-    have hExecEq : execInsn (.alu32Imm op d imm) mst =
-        mst.setReg d (LeanSVM.Compiler.Proofs.evalAlu32SBPF op (mst.regs d) (zeroExt32 imm)) := by
-      cases op <;> (try exact absurd rfl hNeSub) <;> rfl
+    have _ := hNeSub
     refine ⟨(m.setReg ⟨d.idx.toNat, hd⟩ (LeanSVM.Compiler.Proofs.evalAlu32SBPF op (mst.regs d) (zeroExt32 imm))).advance 1, ?_, rfl, ?_⟩
     · unfold Svm.step; dsimp only
       rw [hW]; dsimp only
       rw [hVer, hRaw, hDec]; dsimp only
       simp only [Svm.exec, hVer, Svm.Operand.isImm, Svm.Operand.sx, ← hRegD, hAlu, hEqSxZx, Svm.ExecResult.withCu]
-    · rw [hExecEq]; exact machRefines_setReg hRef d hd _ 1
+    · exact machRefines_setReg hRef d hd _ 1
   | neg64 d =>
     rcases hSafe with ⟨hd, hW⟩
     have hRaw := ofWord_encodeRawWord_src0_off0 neg64Opc d.idx 0 hd
