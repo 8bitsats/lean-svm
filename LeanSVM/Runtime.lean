@@ -452,6 +452,43 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
       else (1, mem)
   else (1, mem)
 
+/-- Solana `#[repr(C)]` 24-byte `Rent` sysvar fields (mainnet defaults: `3480`, `2.0`, `50`). -/
+structure RentSysvar where
+  /-- Rental rate in lamports per byte-year (default `3480`). -/
+  lamportsPerByteYear    : UInt64 := 3480
+  /-- Rent-exemption threshold as IEEE-754 `f64` bit pattern (default `2.0` = `0x4000000000000000`). -/
+  exemptionThresholdBits : UInt64 := 0x4000000000000000
+  /-- Percentage of collected rent burned (default `50`). -/
+  burnPercent            : UInt8  := 50
+  deriving Repr, BEq, DecidableEq
+
+/-- Serialize `RentSysvar` to Agave's exact 24-byte `#[repr(C)]` layout (little-endian `u64` +
+    `f64` bits + `u8` + **7 zeroed alignment padding bytes `17..23`** matching Agave `CloneZeroed`). -/
+def RentSysvar.toBytes (r : RentSysvar) : List UInt8 :=
+  [ r.lamportsPerByteYear.toUInt8,
+    (r.lamportsPerByteYear >>> 8).toUInt8,
+    (r.lamportsPerByteYear >>> 16).toUInt8,
+    (r.lamportsPerByteYear >>> 24).toUInt8,
+    (r.lamportsPerByteYear >>> 32).toUInt8,
+    (r.lamportsPerByteYear >>> 40).toUInt8,
+    (r.lamportsPerByteYear >>> 48).toUInt8,
+    (r.lamportsPerByteYear >>> 56).toUInt8,
+    r.exemptionThresholdBits.toUInt8,
+    (r.exemptionThresholdBits >>> 8).toUInt8,
+    (r.exemptionThresholdBits >>> 16).toUInt8,
+    (r.exemptionThresholdBits >>> 24).toUInt8,
+    (r.exemptionThresholdBits >>> 32).toUInt8,
+    (r.exemptionThresholdBits >>> 40).toUInt8,
+    (r.exemptionThresholdBits >>> 48).toUInt8,
+    (r.exemptionThresholdBits >>> 56).toUInt8,
+    r.burnPercent,
+    0, 0, 0, 0, 0, 0, 0 ]
+
+theorem RentSysvar.toBytes_length (r : RentSysvar) : r.toBytes.length = 24 := rfl
+
+/-- Agave `MAX_RETURN_DATA = 1024` bytes. -/
+def MAX_RETURN_DATA : UInt64 := 1024
+
 /-- Pure functional model of the Solana Virtual Machine state for kernel-checked proofs. -/
 structure SvmState where
   /-- Byte-addressable virtual memory (`addr -> byte`). -/
@@ -470,6 +507,12 @@ structure SvmState where
   leaderScheduleEpoch : UInt64 := 0
   /-- Mock clock Unix timestamp (signed i64 bit pattern). -/
   unixTimestamp       : UInt64 := 0
+  /-- Mock Rent sysvar (used by `sysGetRent` in pure Lean proofs). -/
+  rent                : RentSysvar := {}
+  /-- Program return data buffer set via `sysSetReturnData` (max `MAX_RETURN_DATA = 1024` bytes). -/
+  returnData          : List UInt8 := []
+  /-- Program ID that set `returnData`. -/
+  returnDataProgramId : List UInt8 := []
   /-- 32-byte executing program ID (used to verify PDA signer seeds in `sysInvokeSignedC`). -/
   callerProgramId     : List UInt8 := List.replicate 32 0
   /-- Cumulative account data bytes allocated in the current transaction (Agave 20 MiB budget). -/
@@ -1010,6 +1053,230 @@ theorem sysGetClock_spec (outPtr : UInt64) (s : SvmState) :
           SvmState.readU64_writeU64_same]
     · rw [SvmState.readU64_writeU64_same]
 
+/-- Read the Solana `#[repr(C)]` 24-byte Rent sysvar into `outPtr` via `sol_get_rent_sysvar`.
+    Writes `lamportsPerByteYear` (bytes `0..7`), `exemptionThresholdBits` (bytes `8..15`),
+    `burnPercent` (byte `16`), AND all 7 zeroed alignment padding bytes `17..23` (matching
+    Agave's `#[repr(C)]` `CloneZeroed` behavior on dirty buffers!).
+    Returns error code `1` without mutating memory when `outPtr == 0`. -/
+@[noinline] def sysGetRent (outPtr : Ptr) (s : SvmState) : SvmStep UInt64 :=
+  if outPtr == 0 then
+    .ok 1 s
+  else
+    .ok 0 (s.writeBytes outPtr s.rent.toBytes)
+
+private theorem u64_reconstruct_le_bytes (v : UInt64) :
+    ((v.toUInt8.toUInt32 ||| ((v >>> 8).toUInt8.toUInt32 <<< 8) |||
+      ((v >>> 16).toUInt8.toUInt32 <<< 16) ||| ((v >>> 24).toUInt8.toUInt32 <<< 24)).toUInt64 |||
+     ((((v >>> 32).toUInt8.toUInt32 ||| ((v >>> 40).toUInt8.toUInt32 <<< 8) |||
+       ((v >>> 48).toUInt8.toUInt32 <<< 16) ||| ((v >>> 56).toUInt8.toUInt32 <<< 24)).toUInt64) <<< 32)) = v := by
+  apply UInt64.toNat_inj.mp
+  apply Nat.eq_of_testBit_eq
+  intro i
+  have hlt : v.toNat < 2 ^ 64 := v.toBitVec.isLt
+  have hb8  : (8  : UInt32).toNat % 32 = 8  := rfl
+  have hb16 : (16 : UInt32).toNat % 32 = 16 := rfl
+  have hb24 : (24 : UInt32).toNat % 32 = 24 := rfl
+  have hw8  : (8  : UInt64).toNat % 64 = 8  := rfl
+  have hw16 : (16 : UInt64).toNat % 64 = 16 := rfl
+  have hw24 : (24 : UInt64).toNat % 64 = 24 := rfl
+  have hw32 : (32 : UInt64).toNat % 64 = 32 := rfl
+  have hw40 : (40 : UInt64).toNat % 64 = 40 := rfl
+  have hw48 : (48 : UInt64).toNat % 64 = 48 := rfl
+  have hw56 : (56 : UInt64).toNat % 64 = 56 := rfl
+  simp only [UInt64.toNat_or, UInt64.toNat_shiftLeft, UInt32.toNat_toUInt64,
+    UInt32.toNat_or, UInt32.toNat_shiftLeft, UInt8.toNat_toUInt32,
+    UInt64.toNat_toUInt8, UInt64.toNat_shiftRight,
+    hb8, hb16, hb24, hw8, hw16, hw24, hw32, hw40, hw48, hw56,
+    Nat.testBit_or, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, Nat.testBit_shiftRight]
+  by_cases h64 : i < 64
+  · by_cases h32 : i < 32
+    · by_cases h16 : i < 16
+      · by_cases h8 : i < 8
+        · simp [h64, h32, h8, show ¬(8 ≤ i) by omega, show ¬(16 ≤ i) by omega,
+            show ¬(24 ≤ i) by omega, show ¬(32 ≤ i) by omega]
+        · simp [h64, h32, h8, show 8 ≤ i by omega, show i - 8 < 8 by omega,
+            show ¬(16 ≤ i) by omega, show ¬(24 ≤ i) by omega, show ¬(32 ≤ i) by omega,
+            show 8 + (i - 8) = i by omega]
+      · by_cases h24 : i < 24
+        · simp [h64, h32, show ¬(i < 8) by omega, show ¬(i - 8 < 8) by omega,
+            show 16 ≤ i by omega, show i - 16 < 8 by omega, show ¬(24 ≤ i) by omega,
+            show ¬(32 ≤ i) by omega, show 16 + (i - 16) = i by omega]
+        · simp [h64, h32, show ¬(i < 8) by omega, show ¬(i - 8 < 8) by omega,
+            show ¬(i - 16 < 8) by omega, show 24 ≤ i by omega, show i - 24 < 8 by omega,
+            show ¬(32 ≤ i) by omega, show 24 + (i - 24) = i by omega]
+    · by_cases h48 : i < 48
+      · by_cases h40 : i < 40
+        · simp [h64, h32, show 32 ≤ i by omega, show i - 32 < 32 by omega, show i - 32 < 8 by omega,
+            show ¬(i < 8) by omega, show ¬(8 ≤ i - 32) by omega,
+            show ¬(16 ≤ i - 32) by omega, show ¬(24 ≤ i - 32) by omega,
+            show 32 + (i - 32) = i by omega]
+        · simp [h64, h32, show 32 ≤ i by omega, show i - 32 < 32 by omega, show ¬(i < 8) by omega,
+            show ¬(i - 32 < 8) by omega, show 8 ≤ i - 32 by omega, show i - 32 - 8 < 8 by omega,
+            show ¬(16 ≤ i - 32) by omega, show ¬(24 ≤ i - 32) by omega,
+            show 40 + (i - 32 - 8) = i by omega]
+      · by_cases h56 : i < 56
+        · simp [h64, h32, show 32 ≤ i by omega, show i - 32 < 32 by omega, show ¬(i < 8) by omega,
+            show ¬(i - 32 < 8) by omega, show ¬(i - 32 - 8 < 8) by omega,
+            show 16 ≤ i - 32 by omega, show i - 32 - 16 < 8 by omega,
+            show ¬(24 ≤ i - 32) by omega, show 48 + (i - 32 - 16) = i by omega]
+        · simp [h64, h32, show 32 ≤ i by omega, show i - 32 < 32 by omega, show ¬(i < 8) by omega,
+            show ¬(i - 32 < 8) by omega, show ¬(i - 32 - 8 < 8) by omega,
+            show ¬(i - 32 - 16 < 8) by omega, show 24 ≤ i - 32 by omega,
+            show i - 32 - 24 < 8 by omega, show 56 + (i - 32 - 24) = i by omega]
+  · have hge : 64 ≤ i := Nat.le_of_not_lt h64
+    have hV : v.toNat.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hlt (Nat.pow_le_pow_right (by decide) hge))
+    simp [h64, hV, show ¬(i < 8) by omega, show ¬(i < 32) by omega]
+
+private theorem readBytes_getElem_eq (s : SvmState) (addr : UInt64) (n : Nat) :
+    ∀ (k : Nat) (hk : k < n),
+      (s.readBytes addr n)[k]'(by
+        have hlen : (s.readBytes addr n).length = n := by
+          clear hk; induction n generalizing addr with
+          | zero => rfl
+          | succ m ih => simp [SvmState.readBytes, ih]
+        omega) = s.readU8 (addr + UInt64.ofNat k) := by
+  induction n generalizing addr with
+  | zero => intro k hk; omega
+  | succ m ih =>
+    intro k hk
+    cases k with
+    | zero =>
+      simp [SvmState.readBytes, show UInt64.ofNat 0 = 0 from rfl]
+    | succ j =>
+      simp only [SvmState.readBytes, List.getElem_cons_succ]
+      rw [ih (addr + 1) j (Nat.lt_of_succ_lt_succ hk)]
+      congr 1
+      rw [UInt64.add_assoc]; congr 1
+      apply UInt64.toNat_inj.mp
+      have hOf : ∀ t : Nat, (UInt64.ofNat t).toNat = t % 2 ^ 64 := fun _ => rfl
+      simp only [UInt64.toNat_add, hOf]
+      rw [show (1 : UInt64).toNat = 1 from rfl, Nat.add_mod, Nat.mod_mod, ← Nat.add_mod, Nat.add_comm]
+
+/-- **THEOREM (`sysGetRent_spec` — Null-Safety, Exact 24-Byte Layout, Zeroed Padding `17..23` & Frame)**:
+    Pure kernel Lean (ZERO `bv_decide`)!
+    1. `sysGetRent 0 s = .ok 1 s` (returns error without mutating memory).
+    2. For valid non-wrapping `outPtr ≠ 0` (`outPtr.toNat + 24 ≤ 2^64`), `sysGetRent outPtr s`
+       returns `.ok 0 s'` with:
+       - `s'.readBytes outPtr 24 = s.rent.toBytes`,
+       - `s'.readU64 outPtr = s.rent.lamportsPerByteYear`,
+       - `s'.readU64 (outPtr + 8) = s.rent.exemptionThresholdBits`,
+       - `s'.readU8 (outPtr + 16) = s.rent.burnPercent`,
+       - **every trailing alignment padding byte `17 ≤ k < 24` is zeroed (`0x00`)**, and
+       - every byte outside `[outPtr, outPtr + 24)` is preserved unchanged! -/
+theorem sysGetRent_spec (outPtr : Ptr) (s : SvmState) :
+    (outPtr = 0 → sysGetRent outPtr s = .ok 1 s) ∧
+    (outPtr ≠ 0 → outPtr.toNat + 24 ≤ 2 ^ 64 →
+      ∃ s', sysGetRent outPtr s = .ok 0 s' ∧
+        s'.readBytes outPtr 24 = s.rent.toBytes ∧
+        s'.readU64 outPtr = s.rent.lamportsPerByteYear ∧
+        s'.readU64 (outPtr + 8) = s.rent.exemptionThresholdBits ∧
+        s'.readU8 (outPtr + 16) = s.rent.burnPercent ∧
+        (∀ k : Nat, 17 ≤ k → k < 24 → s'.readU8 (outPtr + UInt64.ofNat k) = 0) ∧
+        (∀ x : UInt64, (x.toNat < outPtr.toNat ∨ outPtr.toNat + 24 ≤ x.toNat) → s'.mem x = s.mem x)) := by
+  constructor
+  · intro h0; subst h0; rfl
+  · intro hne hnoWrap
+    have hbeq : (outPtr == 0) = false := beq_false_of_ne hne
+    unfold sysGetRent; rw [hbeq]; simp only [Bool.false_eq_true, ↓reduceIte]
+    let s' := s.writeBytes outPtr s.rent.toBytes
+    have hBytes : s'.readBytes outPtr 24 = s.rent.toBytes := by
+      have hnw : outPtr.toNat + s.rent.toBytes.length ≤ 2 ^ 64 := by
+        rw [RentSysvar.toBytes_length]; exact hnoWrap
+      have hrb := SvmState.readBytes_writeBytes_same s outPtr s.rent.toBytes hnw
+      rwa [RentSysvar.toBytes_length] at hrb
+    have hByteAt : ∀ (k : Nat) (hk : k < 24),
+        s'.readU8 (outPtr + UInt64.ofNat k) = s.rent.toBytes[k]'(by rw [RentSysvar.toBytes_length]; exact hk) := by
+      intro k hk
+      rw [← readBytes_getElem_eq s' outPtr 24 k hk]
+      simp [hBytes]
+    have hAddAssoc : ∀ (a b : Nat), (outPtr + UInt64.ofNat a) + UInt64.ofNat b = outPtr + UInt64.ofNat (a + b) := by
+      intro a b
+      rw [UInt64.add_assoc]; congr 1
+      apply UInt64.toNat_inj.mp
+      have hOf : ∀ t : Nat, (UInt64.ofNat t).toNat = t % 2 ^ 64 := fun _ => rfl
+      simp only [UInt64.toNat_add, hOf, ← Nat.add_mod]
+    have hMemAt : ∀ (k : Nat) (hk : k < 24),
+        s'.mem (outPtr + UInt64.ofNat k) = s.rent.toBytes[k]'(by rw [RentSysvar.toBytes_length]; exact hk) :=
+      hByteAt
+    refine ⟨s', rfl, hBytes, ?_, ?_, ?_, ?_, ?_⟩
+    · unfold SvmState.readU64 SvmState.readU32
+      have h0 : outPtr = outPtr + UInt64.ofNat 0 := by simp [UInt64.ofNat]
+      have hMem0 : s'.mem outPtr = s.rent.toBytes[0]'(by rw [RentSysvar.toBytes_length]; decide) := by
+        rw [h0]; exact hMemAt 0 (by decide)
+      have h1 : outPtr + 1 = outPtr + UInt64.ofNat 1 := rfl
+      have h2 : outPtr + 2 = outPtr + UInt64.ofNat 2 := rfl
+      have h3 : outPtr + 3 = outPtr + UInt64.ofNat 3 := rfl
+      have h4 : outPtr + 4 = outPtr + UInt64.ofNat 4 := rfl
+      have h5 : outPtr + 4 + 1 = outPtr + UInt64.ofNat 5 := hAddAssoc 4 1
+      have h6 : outPtr + 4 + 2 = outPtr + UInt64.ofNat 6 := hAddAssoc 4 2
+      have h7 : outPtr + 4 + 3 = outPtr + UInt64.ofNat 7 := hAddAssoc 4 3
+      rw [h1, h2, h3, h5, h6, h7, h4]
+      rw [hMem0, hMemAt 1 (by decide), hMemAt 2 (by decide), hMemAt 3 (by decide),
+          hMemAt 4 (by decide), hMemAt 5 (by decide), hMemAt 6 (by decide), hMemAt 7 (by decide)]
+      exact u64_reconstruct_le_bytes s.rent.lamportsPerByteYear
+    · unfold SvmState.readU64 SvmState.readU32
+      have h8  : outPtr + 8 = outPtr + UInt64.ofNat 8 := rfl
+      have h9  : outPtr + 8 + 1 = outPtr + UInt64.ofNat 9 := hAddAssoc 8 1
+      have h10 : outPtr + 8 + 2 = outPtr + UInt64.ofNat 10 := hAddAssoc 8 2
+      have h11 : outPtr + 8 + 3 = outPtr + UInt64.ofNat 11 := hAddAssoc 8 3
+      have h12 : outPtr + 8 + 4 = outPtr + UInt64.ofNat 12 := hAddAssoc 8 4
+      have h13 : outPtr + 8 + 4 + 1 = outPtr + UInt64.ofNat 13 := by rw [h12]; exact hAddAssoc 12 1
+      have h14 : outPtr + 8 + 4 + 2 = outPtr + UInt64.ofNat 14 := by rw [h12]; exact hAddAssoc 12 2
+      have h15 : outPtr + 8 + 4 + 3 = outPtr + UInt64.ofNat 15 := by rw [h12]; exact hAddAssoc 12 3
+      rw [h9, h10, h11, h13, h14, h15, h12, h8]
+      rw [hMemAt 8 (by decide), hMemAt 9 (by decide), hMemAt 10 (by decide), hMemAt 11 (by decide),
+          hMemAt 12 (by decide), hMemAt 13 (by decide), hMemAt 14 (by decide), hMemAt 15 (by decide)]
+      exact u64_reconstruct_le_bytes s.rent.exemptionThresholdBits
+    · exact hByteAt 16 (by decide)
+    · intro k hlo hhi
+      rw [hByteAt k hhi]
+      have hCases : k = 17 ∨ k = 18 ∨ k = 19 ∨ k = 20 ∨ k = 21 ∨ k = 22 ∨ k = 23 := by omega
+      rcases hCases with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+    · intro x hout
+      exact SvmState.writeBytes_mem_outside s outPtr s.rent.toBytes x
+        (by rw [RentSysvar.toBytes_length]; exact hnoWrap)
+        (by rw [RentSysvar.toBytes_length]; exact hout)
+
+/-- Set program return data (`bytesPtr[0..len)`) via `sol_set_return_data`.
+    Matches Agave `sol_set_return_data`: traps/errors when `len > 1024` (`MAX_RETURN_DATA`) or
+    when `len ≠ 0 && bytesPtr == 0`; otherwise copies `len` bytes from `s.mem` into `s.returnData`
+    (recording `returnDataProgramId := s.callerProgramId`) without modifying `s.mem`. -/
+@[noinline] def sysSetReturnData (bytesPtr len : UInt64) (s : SvmState) : SvmStep Unit :=
+  if len > MAX_RETURN_DATA || (len != 0 && bytesPtr == 0) then
+    .err Err.invalidInstructionData s
+  else
+    .ok () { s with
+      returnData := s.readBytes bytesPtr len.toNat
+      returnDataProgramId := s.callerProgramId
+    }
+
+/-- **THEOREM (`sysSetReturnData_spec` — `MAX_RETURN_DATA = 1024` Bound, Exact Payload & Memory Frame)**:
+    Pure kernel Lean (ZERO `bv_decide`)!
+    1. `len > 1024` ALWAYS traps with `.err Err.invalidInstructionData s`.
+    2. For `len ≤ 1024` and `(len = 0 ∨ bytesPtr ≠ 0)`, `sysSetReturnData bytesPtr len s`
+       returns `.ok () s'` with `s'.returnData = s.readBytes bytesPtr len.toNat`,
+       `s'.returnDataProgramId = s.callerProgramId`, and `s'.mem = s.mem`! -/
+theorem sysSetReturnData_spec (bytesPtr len : UInt64) (s : SvmState) :
+    (len > MAX_RETURN_DATA → sysSetReturnData bytesPtr len s = .err Err.invalidInstructionData s) ∧
+    (len ≤ MAX_RETURN_DATA → (len = 0 ∨ bytesPtr ≠ 0) →
+      ∃ s', sysSetReturnData bytesPtr len s = .ok () s' ∧
+        s'.returnData = s.readBytes bytesPtr len.toNat ∧
+        s'.returnDataProgramId = s.callerProgramId ∧
+        s'.mem = s.mem) := by
+  constructor
+  · intro hGt
+    unfold sysSetReturnData
+    have hT : decide (len > MAX_RETURN_DATA) = true := decide_eq_true hGt
+    simp [hT]
+  · intro hLe hPtr
+    unfold sysSetReturnData
+    have hF1 : decide (len > MAX_RETURN_DATA) = false := decide_eq_false (UInt64.not_lt.mpr hLe)
+    have hF2 : (len != 0 && bytesPtr == 0) = false := by
+      rcases hPtr with rfl | hNe
+      · rfl
+      · simp [beq_false_of_ne hNe]
+    simp [hF1, hF2]
+
 /-- Cross-program invocation via `sol_invoke_signed_c`.
     Decodes `SolInstruction` and all `infosLen` `SolAccountInfo` structs from `s.mem`,
     enforces Agave's CPI privilege-escalation guard (`cpiPrivilegesValid`),
@@ -1324,5 +1591,7 @@ theorem sysInvokeSignedC_pda_seeds_and_privilege_escalation :
 @[inline] def memset (dst val len : UInt64) : SolanaM Unit := sysMemset dst val len
 @[inline] def sha256 (valsPtr valsLen resultPtr : UInt64) : SolanaM UInt64 := sysSha256 valsPtr valsLen resultPtr
 @[inline] def getClock (outPtr : UInt64) : SolanaM UInt64 := sysGetClock outPtr
+@[inline] def getRent (outPtr : Ptr) : SolanaM UInt64 := sysGetRent outPtr
+@[inline] def setReturnData (bytesPtr len : UInt64) : SolanaM Unit := sysSetReturnData bytesPtr len
 
 end LeanSVM

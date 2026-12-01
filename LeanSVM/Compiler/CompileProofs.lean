@@ -41,6 +41,9 @@ structure SvmMeta where
   epoch               : UInt64 := 0
   leaderScheduleEpoch : UInt64 := 0
   unixTimestamp       : UInt64 := 0
+  rent                : RentSysvar := {}
+  returnData          : List UInt8 := []
+  returnDataProgramId : List UInt8 := []
   callerProgramId     : List UInt8 := List.replicate 32 0
   txDataAllocated     : UInt64 := 0
   cpiHandler          : (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8) := defaultCpiHandler
@@ -53,6 +56,9 @@ def _root_.LeanSVM.SvmState.toMeta (s : SvmState) : SvmMeta where
   epoch               := s.epoch
   leaderScheduleEpoch := s.leaderScheduleEpoch
   unixTimestamp       := s.unixTimestamp
+  rent                := s.rent
+  returnData          := s.returnData
+  returnDataProgramId := s.returnDataProgramId
   callerProgramId     := s.callerProgramId
   txDataAllocated     := s.txDataAllocated
   cpiHandler          := s.cpiHandler
@@ -66,6 +72,9 @@ def _root_.LeanSVM.SvmState.ofMemMeta (mem : UInt64 → UInt8) (md : SvmMeta) : 
   epoch               := md.epoch
   leaderScheduleEpoch := md.leaderScheduleEpoch
   unixTimestamp       := md.unixTimestamp
+  rent                := md.rent
+  returnData          := md.returnData
+  returnDataProgramId := md.returnDataProgramId
   callerProgramId     := md.callerProgramId
   txDataAllocated     := md.txDataAllocated
   cpiHandler          := md.cpiHandler
@@ -122,6 +131,14 @@ def solanaSyscallSem : IRSyscallSem SvmMeta where
     | "sol_get_clock_sysvar" =>
       match sysGetClock args.1 s with
       | .ok rc s' => some (rc, s'.mem, s'.toMeta)
+      | .err _ _  => none
+    | "sol_get_rent_sysvar" =>
+      match sysGetRent args.1 s with
+      | .ok rc s' => some (rc, s'.mem, s'.toMeta)
+      | .err _ _  => none
+    | "sol_set_return_data" =>
+      match sysSetReturnData args.1 args.2.1 s with
+      | .ok () s' => some (0, s'.mem, s'.toMeta)
       | .err _ _  => none
     | "sol_invoke_signed_c" =>
       match sysInvokeSignedC args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2 s with

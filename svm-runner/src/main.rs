@@ -1196,8 +1196,65 @@ fn test_compiler_optimizations() {
         "sub32(0x80000000, -2^31) must equal 0"
     );
 
+    // 10. `sol_get_rent_sysvar`: pre-filled `0xAA` 24-byte stack buffer must be overwritten with
+    //     exact `#[repr(C)]` 24-byte Rent struct INCLUDING all 7 zeroed alignment padding bytes!
+    let rent_sysvar_id: Address = address!("SysvarRent111111111111111111111111111111111");
+    let rent_sysvar_bytes = svm
+        .get_account(&rent_sysvar_id)
+        .expect("SysvarRent account must exist in LiteSVM")
+        .data;
+    assert_eq!(rent_sysvar_bytes.len(), 17, "SysvarRent account data is 17 serialized bytes");
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(5, 0, 0))
+        .expect("sol_get_rent_sysvar must succeed");
+    let rent_data = svm.get_account(&out_addr).unwrap().data;
+    assert_eq!(
+        &rent_data[0..17],
+        &rent_sysvar_bytes[0..17],
+        "sol_get_rent_sysvar bytes [0..17] (lamports_per_byte, exemption_threshold, burn_percent) must match SysvarRent bit-for-bit!"
+    );
+    assert_eq!(
+        u64::from_le_bytes(rent_data[0..8].try_into().unwrap()),
+        u64::from_le_bytes(rent_sysvar_bytes[0..8].try_into().unwrap()),
+        "Rent.lamports_per_byte mismatch"
+    );
+    assert_eq!(
+        rent_data[16],
+        50,
+        "Rent.burn_percent must equal 50"
+    );
+    assert_eq!(
+        &rent_data[17..24],
+        &[0u8; 7],
+        "Rent trailing 7 alignment padding bytes [17..24] must be zeroed over dirty 0xAA buffer!"
+    );
+
+    // 11. `sol_set_return_data`: verify exact 8-byte payload in tx metadata and `len > 1024` trap!
+    let ret_payload: u64 = 0x1122_3344_5566_7788;
+    let ret_meta = send_ix(&mut svm, &payer, &[], mk_nat_ix(6, ret_payload, 8))
+        .expect("sol_set_return_data(8 bytes) must succeed");
+    assert_eq!(
+        ret_meta.return_data.program_id,
+        program_id,
+        "return_data.program_id must equal executing program_id"
+    );
+    assert_eq!(
+        ret_meta.return_data.data,
+        ret_payload.to_le_bytes().to_vec(),
+        "return_data.data must match 8-byte payload bit-for-bit"
+    );
+    // Empty return data (len = 0) must succeed with empty vec
+    let ret_empty = send_ix(&mut svm, &payer, &[], mk_nat_ix(6, ret_payload, 0))
+        .expect("sol_set_return_data(0 bytes) must succeed");
+    assert!(
+        ret_empty.return_data.data.is_empty(),
+        "return_data.data must be empty when len = 0"
+    );
+    // Exceeding MAX_RETURN_DATA (1024) MUST trap on LiteSVM/Agave!
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(6, ret_payload, 1025))
+        .expect_err("sol_set_return_data(len=1025 > MAX_RETURN_DATA) must trap!");
+
     println!(
-        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat.add/mul + Nat.sub + total div/mod0 + shift32 + validator!)",
+        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat.add/mul + Nat.sub + total div/mod0 + shift32 + rent + return_data + validator!)",
         so.len(), meta.compute_units_consumed
     );
 }

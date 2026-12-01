@@ -112,6 +112,21 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     else if tag == 4 then
       -- `sub32` with `Int32.minValue` (`0x80000000`): lowered as `add32 -2^31; mov32` (0 `SUB32_IMM`!)
       AccountView.writeDataU64 outAcc 0 (x.toUInt32 - (0x80000000 : UInt32)).toUInt64
+    else if tag == 5 then
+      -- `sol_get_rent_sysvar`: pre-fill 24-byte stack buffer with `0xAA` and verify `getRent`
+      -- writes the full `#[repr(C)]` 24-byte `Rent` struct including all 7 zeroed padding bytes!
+      let rentBuf ← stackAlloc 24
+      memset rentBuf 0xAA 24
+      let rcRent ← getRent rentBuf
+      SolanaM.require (rcRent == 0) Err.unsupportedSysvar
+      AccountView.writeDataU64 outAcc 0  (← loadU64 rentBuf 0)
+      AccountView.writeDataU64 outAcc 8  (← loadU64 rentBuf 8)
+      AccountView.writeDataU64 outAcc 16 (← loadU64 rentBuf 16)
+    else if tag == 6 then
+      -- `sol_set_return_data`: write `x` (8 bytes) into stack buffer and publish `y` bytes of return data.
+      let retBuf ← stackAlloc 8
+      storeU64 retBuf 0 x
+      setReturnData retBuf y
     else
       SolanaM.fail Err.invalidInstructionData
   else
