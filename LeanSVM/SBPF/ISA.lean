@@ -154,7 +154,7 @@ def aluBaseOpc : AluOp → UInt8
   | .mov  => 0xb0
   | .arsh => 0xc0
 
-private def jmpBaseOpc : JmpCond → UInt8
+def jmpBaseOpc : JmpCond → UInt8
   | .eq  => 0x10
   | .gt  => 0x20
   | .ge  => 0x30
@@ -166,6 +166,9 @@ private def jmpBaseOpc : JmpCond → UInt8
   | .le  => 0xb0
   | .slt => 0xc0
   | .sle => 0xd0
+
+def jmp64RegOpc (c : JmpCond) : UInt8 := jmpBaseOpc c ||| 0x0d
+def jmp64ImmOpc (c : JmpCond) : UInt8 := jmpBaseOpc c ||| 0x05
 
 /-! ### Exact Solana sBPF v3 Opcode Tables (SIMD-0178 + SIMD-0189 + SIMD-0377) -/
 

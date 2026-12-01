@@ -1,13 +1,21 @@
 /-
   LeanSVM.Compiler.Certify
-  Certified end-to-end compilation driver wiring `LeanSVM.Compiler.Driver` directly to the
-  formally verified whole-program translation validator `ProgramRefinement.validateProgramRefinement`.
+  Certified end-to-end compilation driver wiring `LeanSVM.Compiler.ProgramRefinement.validateProgramRefinement`
+  directly to the **actually emitted** sBPF v3 ELF64 `.so` artifact!
 
-  Downstream projects (e.g., `percolator-lean`) can call `compileEntrypointCertified` or run
-  `lake exe lean-svm build <Mod> <Decl> -o <out.so> --certify` (or `lake exe lean-svm certify`)
-  to enforce `validateProgramRefinement = true` at compile time and obtain the exact certified
-  `(optProg, entryCert, helperCerts, prePeepholeInsns, prePeepholeElf)` artifacts for
-  `EquivAsymmetricSvm.checkProgramBytesLoaded` + `Svm.Elf.load` + `Svm.verify`.
+  Key soundness invariant:
+  Unlike `Driver.compileEntrypoint` (which applies `SBPF.peepholeOptimize` after
+  `validateProgramRefinement` for maximum CU/size optimization), `compileEntrypointCertified`
+  (and `lake exe lean-svm build ... --certify` / `lake exe lean-svm certify`) **skips the
+  unverified whole-pass `SBPF.peepholeOptimize` rewrite** so the shipped `elfBytes` and `insns`
+  ARE bit-for-bit identical to the certified `prePeepholeInsns` / `prePeepholeElf` covered by
+  `validateProgramRefinement` and `EquivAsymmetricSvm.checkProgramBytesLoaded`!
+
+  Explicit TCB boundaries for `compileEntrypointCertified`:
+  - **Certified (removed from TCB)**: `RegAlloc`, `CodeGen` (`validateProgramRefinement = true`
+    + `validateSbpfProgram` + `EquivAsymmetricSvm.checkProgramBytesLoaded`).
+  - **Remaining TCB**: LCNF lowering (`Lower.lean`), whole-pass SSA optimization (`Optimize.lean`),
+    and ELF64 serializer (`SBPF.emitElf` — verified externally via `Svm.Elf.load` + `Svm.verify`).
 -/
 import Lean
 import LeanSVM.Compiler.Driver
@@ -61,7 +69,9 @@ def compileEntrypointCertified (env : Environment) (entryName : Name) (opts : Co
   if !refinementValid then
     throw s!"[lean-svm] Whole-program refinement validation failed for {entryName} (validateProgramRefinement = false)"
 
-  -- Stage 3b: Pre-peephole sBPF v3 CodeGen (directly covered by `StaticProgramEquiv`)
+  -- Stage 3b: Certified sBPF v3 CodeGen (directly covered by `validateProgramRefinement` & `StaticProgramEquiv`)
+  -- NOTE: Intentionally skips unverified whole-pass `SBPF.peepholeOptimize` so the shipped `.so`
+  -- is bit-for-bit identical to the certified instruction stream (`elfBytes = prePeepholeElf`).
   let mut allInsns := generateFuncCodeWithAlloc optProg.entry entryCert.alloc
   let mut maxStack := entryCert.alloc.totalStackBytes
   let mut totalSpills := entryCert.alloc.spillCount
@@ -69,19 +79,15 @@ def compileEntrypointCertified (env : Environment) (entryName : Name) (opts : Co
     allInsns := allInsns ++ generateFuncCodeWithAlloc hf hc.alloc
     maxStack := max maxStack hc.alloc.totalStackBytes
     totalSpills := totalSpills + hc.alloc.spillCount
-  let (prePeepholeElf, _) ← SBPF.emitElf allInsns optProg.rodata
-
-  -- Stage 4: Peephole Optimization + sBPF v3 Legality Verification + Shipping ELF64 `.so`
-  let insns := SBPF.peepholeOptimize allInsns
-  validateSbpfProgram entryName.toString insns
+  validateSbpfProgram entryName.toString allInsns
   let helperCount := optProg.helpers.size
-  let asmDump := if opts.dumpAsm then SBPF.formatProgram insns else ""
-  let (elfBytes, assembled) ← SBPF.emitElf insns optProg.rodata
+  let asmDump := if opts.dumpAsm then SBPF.formatProgram allInsns else ""
+  let (elfBytes, assembled) ← SBPF.emitElf allInsns optProg.rodata
 
   return {
     entryName        := entryName.toString
     elfBytes         := elfBytes
-    insns            := insns
+    insns            := allInsns
     insnCount        := assembled.insnCount
     textBytes        := assembled.bytes.size
     rodataBytes      := optProg.rodata.size
@@ -97,13 +103,13 @@ def compileEntrypointCertified (env : Environment) (entryName : Name) (opts : Co
     entryCert        := entryCert
     helperCerts      := helperCerts
     prePeepholeInsns := allInsns
-    prePeepholeElf   := prePeepholeElf
+    prePeepholeElf   := elfBytes
     refinementValid  := refinementValid
   }
 
 def CertifiedCompileResult.formatCertStats (r : CertifiedCompileResult) : String :=
   r.toCompileResult.formatStats ++
-  s!"\n  refinement   : CERTIFIED (validateProgramRefinement = {r.refinementValid}, pre-peephole ELF = {r.prePeepholeElf.size} B)"
+  s!"\n  refinement   : CERTIFIED (validateProgramRefinement = {r.refinementValid}, shipped ELF = certified pre-peephole ELF = {r.elfBytes.size} B, 0 unverified peephole rewrites)"
 
 end LeanSVM.Compiler
 

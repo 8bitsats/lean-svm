@@ -545,16 +545,26 @@ def nonLabelCount : List LeanSVM.SBPF.Insn → Nat
   | .label _ :: rest => nonLabelCount rest
   | _ :: rest => 1 + nonLabelCount rest
 
+/-- PC-indexed straight-line sequence safety contract: starting at `pc`, each instruction `i` in
+    `insns` is `SafeStraightInsn` ONLY at its exact loaded PC (`m.pc = pc`), advancing by
+    `i.slotCount` for each subsequent instruction. (Non-vacuous: see
+    `execStraight_refines_svmStepN_v3_nonvacuous` below!) -/
+def SafeStraightSeqLoaded (p : Svm.Program) : Nat → List LeanSVM.SBPF.Insn → Prop
+  | _, [] => True
+  | pc, i :: rest =>
+    (∀ (mst : MachState) (m : Svm.Machine),
+      m.pc = pc → MachRefinesSvm p mst m → SafeStraightInsn p mst m i) ∧
+    SafeStraightSeqLoaded p (pc + i.slotCount) rest
+
 /-- **Theorem 5 (`execStraight_refines_svmStepN_v3`)**:
-    ANY straight-line sequence `insns : List LeanSVM.SBPF.Insn` emitted by `LeanSVM.Compiler.CodeGen`
-    (including `emitConst64`, `loadVReg`, `storeVReg`, and EVERY non-call `emitStmt` proven in
-    `LeanSVM.Compiler.Proofs`!) executes under **`asymmetric-research/lean-svm`'s `Svm.step`**
-    to the **EXACT SAME register & memory post-state** as `LeanSVM.Compiler.Proofs.execStraight`! -/
+    ANY straight-line sequence `insns : List LeanSVM.SBPF.Insn` loaded at `m.pc` (satisfying
+    non-vacuous PC-indexed `SafeStraightSeqLoaded p m.pc insns`) executes under
+    **`asymmetric-research/lean-svm`'s `Svm.step`** to the **EXACT SAME register & memory
+    post-state** as `LeanSVM.Compiler.Proofs.execStraight`! -/
 theorem execStraight_refines_svmStepN_v3 (p : Svm.Program) (insns : List LeanSVM.SBPF.Insn) :
     ∀ (mst : MachState) (m : Svm.Machine) (cu : Nat),
       MachRefinesSvm p mst m →
-      (∀ (mst' : MachState) (m' : Svm.Machine) (i : LeanSVM.SBPF.Insn),
-        i ∈ insns → MachRefinesSvm p mst' m' → SafeStraightInsn p mst' m' i) →
+      SafeStraightSeqLoaded p m.pc insns →
       ∃ m',
         svmStepN p (nonLabelCount insns) { toMachine := m, cu := cu + nonLabelCount insns } =
           some { toMachine := m', cu := cu } ∧
@@ -565,19 +575,21 @@ theorem execStraight_refines_svmStepN_v3 (p : Svm.Program) (insns : List LeanSVM
     exact ⟨m, rfl, hRef⟩
   | cons i rest ih =>
     intro mst m cu hRef hSafeAll
+    rcases hSafeAll with ⟨hSafeHead, hSafeRest⟩
     by_cases hLbl : ∃ lbl, i = .label lbl
     · rcases hLbl with ⟨lbl, rfl⟩
-      exact ih mst m cu hRef (fun mst' m' j hj => hSafeAll mst' m' j (List.mem_cons_of_mem _ hj))
+      simp only [LeanSVM.SBPF.Insn.slotCount, Nat.add_zero] at hSafeRest
+      exact ih mst m cu hRef hSafeRest
     · have hNonLbl : ∀ lbl, i ≠ .label lbl := fun lbl h => hLbl ⟨lbl, h⟩
-      have hSafeI := hSafeAll mst m i (List.mem_cons_self ..) hRef
+      have hSafeI := hSafeHead mst m rfl hRef
       have hCnt : nonLabelCount (i :: rest) = nonLabelCount rest + 1 := by
         cases i with
         | label lbl => exact absurd rfl (hNonLbl lbl)
         | _ => simp [nonLabelCount]; omega
       rcases compiled_single_insn_refines_svm_exec_v3 p mst m (cu + nonLabelCount rest) i hNonLbl hRef hSafeI with
-        ⟨m1, hStep1, _, hRef1⟩
-      rcases ih (execInsn i mst) m1 cu hRef1
-        (fun mst' m' j hj => hSafeAll mst' m' j (List.mem_cons_of_mem _ hj)) with
+        ⟨m1, hStep1, hPc1, hRef1⟩
+      rw [← hPc1] at hSafeRest
+      rcases ih (execInsn i mst) m1 cu hRef1 hSafeRest with
         ⟨m2, hStepRest, hRef2⟩
       refine ⟨m2, ?_, hRef2⟩
       rw [hCnt]
@@ -883,14 +895,13 @@ theorem svm_step_syscall_preserves_run {σ : Type} (p : Svm.Program) (h : Svm.Sy
 /-- **Theorem 12 (`emitConst64_refines_svm_run_v3`)**:
     Composes `LeanSVM.Compiler.Proofs.emitConst64_sound` directly with `execStraight_refines_svmStepN_v3`
     and `svmStepN_preserves_svm_run`: ANY constant materialized by `LeanSVM.Compiler.emitConst64`
-    produces the **exact register value `val` in `dst`** under `asymmetric-research/lean-svm`'s `Svm.run`! -/
+    loaded at `m.pc` produces the **exact register value `val` in `dst`** under
+    `asymmetric-research/lean-svm`'s `Svm.run`! -/
 theorem emitConst64_refines_svm_run_v3 {σ : Type} (p : Svm.Program) (h : Svm.SyscallHandler σ)
     (dst : LeanSVM.SBPF.Reg) (val : UInt64)
     (mst : MachState) (m : Svm.Machine) (cu : Nat) (env : σ)
     (hRef : MachRefinesSvm p mst m)
-    (hSafeAll : ∀ (mst' : MachState) (m' : Svm.Machine) (i : LeanSVM.SBPF.Insn),
-      i ∈ (LeanSVM.Compiler.emitConst64 dst val #[]).toList →
-      MachRefinesSvm p mst' m' → SafeStraightInsn p mst' m' i) :
+    (hSafeAll : SafeStraightSeqLoaded p m.pc (LeanSVM.Compiler.emitConst64 dst val #[]).toList) :
     let insns := (LeanSVM.Compiler.emitConst64 dst val #[]).toList
     ∃ m',
       Svm.run p h { toMachine := m, cu := cu + nonLabelCount insns } env =
@@ -900,5 +911,61 @@ theorem emitConst64_refines_svm_run_v3 {σ : Type} (p : Svm.Program) (h : Svm.Sy
   rcases execStraight_refines_svmStepN_v3 p insns mst m cu hRef hSafeAll with ⟨m', hSteps, hRef'⟩
   rw [LeanSVM.Compiler.Proofs.emitConst64_sound dst val mst] at hRef'
   exact ⟨m', svmStepN_preserves_svm_run p h (nonLabelCount insns) _ _ env hSteps, hRef'⟩
+
+/-- Helper: an empty `Svm.Memory` translates no non-zero-width access (`translate = none`). -/
+theorem emptyMem_translate_none (cfg : Svm.MemCfg) (vaddr : UInt64) (len : Nat) (hPos : 0 < len) (wr : Bool) :
+    ({ rodata := .empty, stack := .empty, heap := .empty, input := #[] } : Svm.Memory).translate cfg vaddr len wr = none := by
+  unfold Svm.Memory.translate
+  dsimp only
+  have hSz0 : ByteArray.empty.size = 0 := rfl
+  have hNotLe : ¬(len ≤ 0) := by omega
+  split
+  · simp [hSz0, hNotLe]
+  · simp [hNotLe]
+  · simp [hSz0, hNotLe]
+  · simp [hSz0, hNotLe]
+  · simp
+  · simp [hNotLe]
+
+/-- **Non-Vacuity Witness (`execStraight_refines_svmStepN_v3_nonvacuous`)**:
+    Concretely exhibits a real sBPF v3 `Svm.Program`, `MachState`, `Svm.Machine`, and non-empty
+    emitted instruction sequence `[.alu64Imm .add Reg.r1 7, .alu64Imm .xor Reg.r1 3]` satisfying
+    EVERY hypothesis of `execStraight_refines_svmStepN_v3` (`MachRefinesSvm` and PC-indexed
+    `SafeStraightSeqLoaded`), proving mechanically that the refinement contract is non-vacuous! -/
+theorem execStraight_refines_svmStepN_v3_nonvacuous :
+    ∃ (p : Svm.Program) (mst : MachState) (m : Svm.Machine),
+      let insns : List LeanSVM.SBPF.Insn := [.alu64Imm .add Reg.r1 7, .alu64Imm .xor Reg.r1 3]
+      MachRefinesSvm p mst m ∧
+      SafeStraightSeqLoaded p m.pc insns := by
+  let p : Svm.Program := {
+    version := .v3
+    text := #[
+      encodeRawWord (alu64ImmOpc .add) Reg.r1.idx 0 0 (7 : Int32).toUInt32,
+      encodeRawWord (alu64ImmOpc .xor) Reg.r1.idx 0 0 (3 : Int32).toUInt32
+    ]
+    entryPc := 0
+    textOff := 0
+    isCalldest := fun _ => false
+    isSyscall := fun _ => false
+    vasAdjust := false
+  }
+  let mst : MachState := { regs := fun _ => 0, mem := fun _ => 0, rodataBase := 0 }
+  let emptyMem : Svm.Memory := { rodata := .empty, stack := .empty, heap := .empty, input := #[] }
+  let m : Svm.Machine := { reg := Vector.replicate 16 0, pc := 0, frames := [], mem := emptyMem }
+  refine ⟨p, mst, m, ?_, ?_⟩
+  · refine ⟨rfl, ?_, ?_⟩
+    · intro r hr
+      simp [mst, m, Svm.Machine.getReg]
+    · intro sz vaddr l hTr
+      have hPos : 0 < (toSvmMemSz sz).bytes := by cases sz <;> decide
+      have hNone := emptyMem_translate_none p.memCfg vaddr (toSvmMemSz sz).bytes hPos false
+      rw [hNone] at hTr; cases hTr
+  · refine ⟨?_, ?_, trivial⟩
+    · intro _ m0 hPc0 _
+      refine ⟨by decide, by decide, ?_, fun h => by rcases h with h | h <;> cases h⟩
+      rw [hPc0]; rfl
+    · intro _ m1 hPc1 _
+      refine ⟨by decide, by decide, ?_, fun h => by rcases h with h | h <;> cases h⟩
+      rw [hPc1]; rfl
 
 end EquivAsymmetricSvm

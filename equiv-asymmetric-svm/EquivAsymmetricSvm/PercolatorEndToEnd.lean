@@ -1,26 +1,27 @@
 /-
   EquivAsymmetricSvm.PercolatorEndToEnd
-  CONCRETE ZERO-HYPOTHESIS KERNEL-VERIFIED END-TO-END PROOF ON COMPILED sBPF v3 ELF BYTECODE
-  + PERCOLATOR ROUND 4 STATIC-ELF BOUNTY TRANSFER!
-
   Part 1 (`vault_elf_verified_end_to_end`):
-    Compiles a realistic multi-function Solana vault-transfer program (`vaultTransferProg` —
+    Concrete kernel-verified end-to-end **partial-correctness** proof (`Svm.run = .exit`) for a
+    multi-function program in the deep-embedded `SolanaProg` DSL (`vaultTransferProg` —
     exercising 64-bit account `load`/`store`, `require` auth + overdraft checks, internal
     `callLocal` helper `"add_helper"` with 4096B call frames, bounded `whileLoop` back-edge,
-    and sBPF v3 static `syscall` `"sol_log_compute_units_"`) through the REAL `lean-svm`
-    compiler (`compileSolanaProg` → certified allocation & liveness → sBPF v3 assembly →
-    `SBPF.emitElf` → `Svm.Elf.load` → `Loaded.toProgram` → `Svm.verify = .ok ()`), verifies
-    EVERY SINGLE CHECK IN THE LEAN KERNEL (0 `sorry`, 0 `native_decide`, strictly
-    `[propext, Classical.choice, Quot.sound]`, ZERO trust in `RegAlloc` or `CodeGen`!), and
-    proves that ANY halting execution of the emitted ELF bytecode under
-    `asymmetric-research/lean-svm`'s `Svm.run` is mathematically forced to enforce
-    authorization, reject overdrafts, match `Svm.Conformance.observe`, and conserve
-    `balA + balB` directly in `asymmetric-research/lean-svm`'s `Svm.Memory`!
+    and sBPF v3 static `syscall` `"sol_log_compute_units_"`) compiled via `compileSolanaProg` →
+    certified allocation & liveness → pre-peephole sBPF v3 assembly → `SBPF.emitElf` →
+    `Svm.Elf.load` → `Loaded.toProgram` → `Svm.verify = .ok ()`, verified in the Lean kernel
+    (0 `sorry`, 0 `native_decide`/`bv_decide`, strictly `[propext, Classical.choice, Quot.sound]`),
+    under `WellFormedSvmMem` (`vasAdjust = false`, `input.size ≤ 1`, valid input region bounds).
+    (Note: `SolanaProg` is the deep-embedded DSL in `CompileProofs.lean`, distinct from the
+    production meta-level LCNF lowering pass `Lower.lean`.)
 
   Part 2 (`percolator_round4_static_elf_bounty_transfer`):
-    Instantiates the static-ELF end-to-end chain (`StaticProgramEquiv` + `BountyEndToEndTransfer`)
-    for Percolator Round 4 invariants across both single-tx `Svm.run` / `Svm.Conformance.observe`
-    and multi-tx `Svm.SlotBank` traces (`BankTrace`).
+    Paired convenience lemma combining two **independent** conditional transfer results:
+    - Part A (`solanaProg_static_elf_preserves_bounty_inv`): single-tx partial correctness
+      (`Svm.run = .exit`) for any `SolanaProg` passing `validateProgramRefinement` +
+      `checkProgramBytesLoaded`, assuming `hSolanaImplementsSpec` (`WellFormedSvmMem`,
+      `TraceSpillSafe`, and abstraction `Abs`).
+    - Part B (`round4_compiled_bounty_inductive_impossibility`): multi-tx `Svm.SlotBank`
+      induction taking `hBankOkPres` as a hypothesis (Part A and Part B are independent
+      conjuncts; `Svm.SlotBank` does not yet link `Svm.executeTxn` to `Svm.run`).
 -/
 import EquivAsymmetricSvm.StaticProgramEquiv
 import Svm.Spec.Runtime.ProgramLoad
@@ -1912,19 +1913,21 @@ theorem vault_elf_verified_end_to_end
         rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt (by omega)
       omega
 
-/-! ### 7. Percolator Round 4 End-to-End Static-ELF Bounty Transfer Theorem -/
+/-! ### 7. Paired Single-Tx Static-ELF & Conditional Multi-Tx `SlotBank` Transfer Lemma -/
 
-/-- **PERCOLATOR ROUND 4 END-TO-END STATIC-ELF BOUNTY TRANSFER (`percolator_round4_static_elf_bounty_transfer`)**:
-    Combines:
-    1. **Single-transaction static-ELF refinement (`solanaProg_static_elf_preserves_bounty_inv`)**:
-       Any well-formed `SolanaProg` compiled to a verified sBPF v3 ELF passing
-       `validateProgramRefinement = true` and `checkProgramBytesLoaded = true` (as concretely
-       verified 8/8 & 227/227 functions on ALL real `percolator-lean` binaries!) preserves
-       any `SolanaM` bounty invariant `Inv` directly under `Svm.run` AND matches
-       `Svm.Conformance.observe` with ZERO `hIrImplementsSpec` and ZERO `cuCost` assumptions.
-    2. **Multi-transaction `Svm.SlotBank` inductive impossibility (`round4_compiled_bounty_inductive_impossibility`)**:
-       Arbitrary attacker-chosen multi-transaction sequences (`BankTrace b0 txs bN`) preserve
-       the protocol-level `BankInv` across successful, reverted, and non-program transactions! -/
+/-- **Paired Conditional Transfer (`percolator_round4_static_elf_bounty_transfer`)**:
+    Convenience conjunction of two **independent** conditional transfer lemmas (note: Part A and
+    Part B share no variables and do NOT link `Svm.run` to `Svm.executeTxn` inside `Svm.SlotBank`):
+    1. **Part A (`solanaProg_static_elf_preserves_bounty_inv`) — Single-tx partial correctness**:
+       Any well-formed `SolanaProg` compiled to a verified pre-peephole sBPF v3 ELF passing
+       `validateProgramRefinement = true` and `checkProgramBytesLoaded = true` preserves any
+       `SvmState` invariant `Inv` on halting (`Svm.run = .exit`) executions and matches
+       `Svm.Conformance.observe`, under the explicit `hSolanaImplementsSpec` assumptions
+       (`WellFormedSvmMem` with `vasAdjust = false` / `input.size ≤ 1`, `TraceSpillSafe`, and `Abs`).
+    2. **Part B (`round4_compiled_bounty_inductive_impossibility`) — Conditional multi-tx `SlotBank` induction**:
+       Assuming `hBankOkPres` (preservation across successful `Svm.executeTxn` + `commit`) and
+       `hDep`, arbitrary finite `BankTrace b0 txs bN` preserves `BankInv` (discharging failed
+       transactions via `Svm.SlotBank.failed_txn_preserves_program`). -/
 theorem percolator_round4_static_elf_bounty_transfer
     (p : Svm.Program) (h : Svm.SyscallHandler SvmMeta) (sp : SolanaProg)
     (rodataBase : UInt64) (entryCert : FuncCert) (helperCerts : List FuncCert)

@@ -764,21 +764,7 @@ def hardwareIntrinsicRuntimeArity? : Name → Option Nat
   | ``LeanSVM.sysLog64 | ``LeanSVM.sysInvokeSignedC => some 5
   | _ => none
 
-/-- Lower a `LetValue.const` call if it is a recognized Lean primitive or LeanSVM hardware intrinsic.
-    Handles Lean LCNF `._redArg` arity-reduced variants safely (only lowering when all runtime
-    arguments remain intact, and failing loudly instead of falling through to closure errors if
-    LCNF dropped a runtime parameter from a hardware intrinsic).
-    Returns `some val` if handled, or `none` if it should be inlined as a user/library declaration. -/
-def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Option Val) := do
-  -- Filter out leading erased/type args where Lean polymorphic functions pass type args
-  let nonErased := vals.filter (fun v => match v with | .erased => false | _ => true)
-  let (baseName, isRedArg) := stripRedArg declName
-
-  if isRedArg then
-    if let some expectedArity := hardwareIntrinsicRuntimeArity? baseName then
-      if nonErased.size < expectedArity then
-        throw s!"hardware intrinsic '{baseName}' was arity-reduced to '{declName}' by Lean LCNF with dropped runtime parameter(s) (expected {expectedArity}, got {nonErased.size}); ensure its pure Lean model uses all runtime parameters"
-
+private def tryLowerPrimitiveBody (baseName : Name) (vals nonErased : Array Val) : LowerM (Option Val) := do
   match baseName with
   -- === LeanSVM Hardware Memory Intrinsics ===
   | ``LeanSVM.rawLoadU8 =>
@@ -820,6 +806,8 @@ def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Option Val)
 
   -- === Stack Buffer Allocation (Zero Heap!) ===
   | ``LeanSVM.rawStackAlloc =>
+    if !(← get).activeRecLoops.isEmpty then
+      throw "LeanSVM.stackAlloc cannot be called inside a tail-recursive loop (a static r10-relative slot would alias across iterations, diverging from Runtime.rawStackAlloc; hoist stackAlloc outside the loop or outline the helper)"
     let sizeVal := vals.getD 0 .erased
     let sizeNat ← match valToConstNat? sizeVal with
       | some n => pure n
@@ -1085,6 +1073,23 @@ def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Option Val)
   | ``LeanSVM.SvmState.mk => return some .erased
 
   | _ => return none
+
+/-- Lower a `LetValue.const` call if it is a recognized Lean primitive or LeanSVM hardware intrinsic.
+    Handles Lean LCNF `._redArg` arity-reduced variants safely (only lowering when all runtime
+    arguments remain intact, and failing loudly instead of falling through to closure errors if
+    LCNF dropped a runtime parameter from a hardware intrinsic).
+    Returns `some val` if handled, or `none` if it should be inlined as a user/library declaration. -/
+def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Option Val) := do
+  -- Filter out leading erased/type args where Lean polymorphic functions pass type args
+  let nonErased := vals.filter (fun v => match v with | .erased => false | _ => true)
+  let (baseName, isRedArg) := stripRedArg declName
+
+  if isRedArg then
+    if let some expectedArity := hardwareIntrinsicRuntimeArity? baseName then
+      if nonErased.size < expectedArity then
+        throw s!"hardware intrinsic '{baseName}' was arity-reduced to '{declName}' by Lean LCNF with dropped runtime parameter(s) (expected {expectedArity}, got {nonErased.size}); ensure its pure Lean model uses all runtime parameters"
+
+  tryLowerPrimitiveBody baseName vals nonErased
 
 private def isScalarType (ty : Expr) : Bool :=
   match (peelForallTy ty).consumeMData.getAppFn with

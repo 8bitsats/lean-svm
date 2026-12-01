@@ -798,13 +798,11 @@ theorem tryLowerPrimitive_redArg_rejects_dropped_param
   unfold tryLowerPrimitive
   rw [hS]
   dsimp only
+  rw [ite_eq_left_iff.mpr (fun h => absurd rfl h), hArity]
+  dsimp only
   split
-  · rw [hArity]
-    dsimp only
-    split
-    · exact ⟨_, lowerM_bind_throw _ _ st⟩
-    · rename_i hge; exact absurd hShort hge
-  · rename_i hF; exact absurd rfl hF
+  · exact ⟨_, lowerM_bind_throw _ _ st⟩
+  · rename_i hge; exact absurd hShort hge
 
 /-! ## 3. Primitive & Arithmetic Lowering Semantic Equivalence (`Lower.lean` ≡ Lean 4 Scalars) -/
 

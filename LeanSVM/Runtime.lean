@@ -301,7 +301,11 @@ def cpiTotalDataIncrease (proposedMem : UInt64 → UInt8) : List CpiAccountInfo 
         signer, writable, System-owned, and all-zero account data (`memAllZero`).
     - **SPL Token** (`Tokenkeg...`) & **SPL Token-2022** (`TokenzQd...`):
       `TransferChecked` (op 12), `MintTo` (op 7), `Burn` (op 8), `InitializeAccount3` (op 18)
-      (enforcing authority signer privilege on `TransferChecked`/`MintTo`/`Burn`).
+      (enforcing writable/authority-signer privileges and overflow/underflow checks).
+      **Explicit model abstractions**: does NOT model SPL Token account-owner / mint-match /
+      decimals-match / frozen-state / delegate / Token-2022 extension (`TransferFee`,
+      `TransferHook`, `ConfidentialTransfer`, etc.) validation, and `cpiSignedBySeedsLoop`
+      checks SHA-256 PDA derivation without ed25519 off-curve decompression.
     Returns `(1, mem)` for unknown programs or failed precondition checks.
     Note: Universal proofs over `∀ s : SvmState` quantify over arbitrary `s.cpiHandler`, so
     proving unsound "CPI leaves writable accounts unchanged" theorems is impossible! -/
@@ -680,7 +684,10 @@ end SolanaM
 
 /-- Allocate `size` bytes (8-byte aligned) on the sBPF stack frame (`r10 - offset`).
     Compile-time constant `size` folds into a single `mov64 r, r10; add64 r, -off` pair.
-    Zero heap usage! -/
+    Zero heap usage!
+    NOTE: Models each call as a fresh disjoint frame-local buffer (`s.stackSp - aligned`);
+    `Lower.lean` enforces consistency by rejecting `rawStackAlloc` inside inlined tail-recursive loops
+    (while outlined helpers receive a fresh sBPF call frame per call). -/
 @[noinline] def rawStackAlloc (size : UInt64) (s : SvmState) : SvmStep Ptr :=
   let aligned := (size + 7) &&& 0xFFFFFFFFFFFFFFF8
   let nextSp := s.stackSp - aligned
@@ -700,15 +707,32 @@ end SolanaM
 @[noinline] def sysLogComputeUnits (s : SvmState) : SvmStep Unit :=
   .ok () s
 
-/-- Copy `len` bytes from `src` to `dst` via `sol_memcpy_(dst, src, len)`. -/
+/-- Copy `len` bytes from `src` to `dst` via `sol_memcpy_(dst, src, len)`.
+    Matches Agave `sol_memcpy_` (`SyscallError::CopyOverlapping`): traps/errors whenever
+    `len ≠ 0` and `[dst, dst + len)` overlaps `[src, src + len)`! -/
 @[noinline] def sysMemcpy (dst src len : UInt64) (s : SvmState) : SvmStep Unit :=
-  let rec loop (i : Nat) (st : SvmState) : SvmState :=
-    match i with
-    | 0 => st
-    | n + 1 =>
-      let off := (len.toNat - (n + 1)).toUInt64
-      loop n (st.writeU8 (dst + off) (st.readU8 (src + off)))
-  .ok () (loop len.toNat s)
+  if len != 0 && !(dst.toNat + len.toNat ≤ src.toNat || src.toNat + len.toNat ≤ dst.toNat) then
+    .err Err.invalidInstructionData s
+  else
+    let rec loop (i : Nat) (st : SvmState) : SvmState :=
+      match i with
+      | 0 => st
+      | n + 1 =>
+        let off := (len.toNat - (n + 1)).toUInt64
+        loop n (st.writeU8 (dst + off) (st.readU8 (src + off)))
+    .ok () (loop len.toNat s)
+
+/-- Overlapping ranges ALWAYS trap in `sysMemcpy`, matching Agave `sol_memcpy_` (`CopyOverlapping`). -/
+theorem sysMemcpy_overlap_traps (dst src len : UInt64) (s : SvmState)
+    (hLen : len ≠ 0)
+    (hOv1 : src.toNat < dst.toNat + len.toNat)
+    (hOv2 : dst.toNat < src.toNat + len.toNat) :
+    sysMemcpy dst src len s = .err Err.invalidInstructionData s := by
+  unfold sysMemcpy
+  have hBne : (len != 0) = true := bne_iff_ne.mpr hLen
+  have h1 : ¬(dst.toNat + len.toNat ≤ src.toNat) := by omega
+  have h2 : ¬(src.toNat + len.toNat ≤ dst.toNat) := by omega
+  simp [hBne, h1, h2]
 
 /-- Fill `len` bytes at `dst` with `val` via `sol_memset_(dst, val, len)`. -/
 @[noinline] def sysMemset (dst val len : UInt64) (s : SvmState) : SvmStep Unit :=

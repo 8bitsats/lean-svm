@@ -4838,10 +4838,12 @@ theorem removeDeadHelpers_sound (prog : Program) :
 /-! ## 14. sBPF v3 Opcode Soundness, Div/Mod Trap Safety & Certified Translation Validation -/
 
 /-- All distinct sBPF v3 opcode encodings emitted by `ISA.assemble` (SIMD-0178 + SIMD-0189 + SIMD-0377),
-    with static syscalls (`0x85 src=0`) and internal calls (`0x85 src=1`) sharing `CALL_IMM (0x85)`. -/
+    including all 11 `jccReg` and 11 `jccImm` conditional jumps, with static syscalls (`0x85 src=0`)
+    and internal calls (`0x85 src=1`) sharing `CALL_IMM (0x85)`. -/
 def allEmittedOpcodes : List UInt8 :=
   let aluOps : List AluOp := [.add, .sub, .mul, .div, .or, .and, .lsh, .rsh, .mod, .xor, .mov, .arsh]
   let memSizes : List MemSize := [.b1, .b2, .b4, .b8]
+  let jmpConds : List JmpCond := [.eq, .gt, .ge, .set, .ne, .sgt, .sge, .lt, .le, .slt, .sle]
   (aluOps.map alu64RegOpc) ++
   (aluOps.map alu64ImmOpc) ++
   (aluOps.map alu32RegOpc) ++
@@ -4849,6 +4851,8 @@ def allEmittedOpcodes : List UInt8 :=
   (memSizes.map ldxOpc) ++
   (memSizes.map stxOpc) ++
   (memSizes.map stImmOpc) ++
+  (jmpConds.map jmp64RegOpc) ++
+  (jmpConds.map jmp64ImmOpc) ++
   [neg64Opc, 0x05, 0x85, 0x18, 0x95]
 
 /-- **THEOREM (sBPF v3 Opcode Disjointness — Zero Collisions)**:
@@ -4954,6 +4958,14 @@ theorem dceFilterStmts_preserves_divMod (used : Std.HashSet VReg) (stmts : Array
     (.binImm op d l 0 ∈ stmts.toList → .binImm op d l 0 ∈ (dceFilterStmts used stmts).toList) := by
   refine ⟨fun h => dceFilterStmts_preserves_sideEffect used stmts _ h (by simp [Stmt.hasSideEffect, htrap]),
           fun h => dceFilterStmts_preserves_sideEffect used stmts _ h (by simp [Stmt.hasSideEffect, htrap])⟩
+
+/-- Production `Optimize.dceFilterStmts` NEVER deletes any arbitrary-pointer `.load` statement
+    (which may trap with `AccessViolation` on sBPF hardware). -/
+theorem dceFilterStmts_preserves_load (used : Std.HashSet VReg) (stmts : Array Stmt)
+    (sz : MemSize) (d base : VReg) (off : Int16)
+    (hMem : .load sz d base off ∈ stmts.toList) :
+    .load sz d base off ∈ (dceFilterStmts used stmts).toList :=
+  dceFilterStmts_preserves_sideEffect used stmts _ hMem rfl
 
 /-- **THEOREM (`locWellFormed` Disjointness & Register Safety)**:
     A location accepted by `Validate.locWellFormed base total` satisfies:

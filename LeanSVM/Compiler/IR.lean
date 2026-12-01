@@ -233,6 +233,7 @@ def Stmt.defReg? : Stmt → Option VReg
 def Stmt.hasSideEffect : Stmt → Bool
   | .binOp op _ _ _   => op.mayTrap
   | .binImm op _ _ im => op.mayTrap && im == 0
+  | .load ..          => true -- arbitrary-pointer load may trap with sBPF AccessViolation
   | .store ..         => true
   | .storeImm ..      => true
   | .storeStack ..    => true

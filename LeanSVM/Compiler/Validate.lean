@@ -83,14 +83,15 @@ def locPreservedAcrossCall : Loc → Bool
   | .stack _ => true
   | .imm _   => true
 
-/-- True iff `Stmt` has verifier-legal shift immediates (note: `CodeGen` lowers ALL `.sub64`/`.sub32`
-    immediates, including `-2^31`, to `ADD_IMM` without ever emitting `SUB_IMM`). -/
+/-- True iff `Stmt` has verifier-legal shift and non-zero division/modulo immediates (note: `CodeGen`
+    lowers ALL `.sub64`/`.sub32` immediates, including `-2^31`, to `ADD_IMM` without ever emitting `SUB_IMM`). -/
 def stmtImmWellFormed : Stmt → Bool
   | .binImm op _ _ imm =>
     match op with
-    | .lsh64 | .rsh64 | .arsh64 => 0 ≤ imm.toInt && imm.toInt < 64
-    | .lsh32 | .rsh32           => 0 ≤ imm.toInt && imm.toInt < 32
-    | _                         => true
+    | .lsh64 | .rsh64 | .arsh64         => 0 ≤ imm.toInt && imm.toInt < 64
+    | .lsh32 | .rsh32                   => 0 ≤ imm.toInt && imm.toInt < 32
+    | .div64 | .mod64 | .div32 | .mod32 => imm.toInt ≠ 0
+    | _                                 => true
   | _ => true
 
 /-- Pure lookup of a block by `BlockId` in a block list. -/
@@ -446,8 +447,9 @@ def checkSbpfInsn (labels : Std.HashSet String) : Insn → Bool
   | .stImm sz base off _ =>
     isValidSbpfReg base && stackAccessLegal base sz off
   | .ja tgt => labels.contains tgt
-  | .jccReg _ d s tgt => isValidSbpfReg d && isValidSbpfReg s && labels.contains tgt
-  | .jccImm _ d _ tgt => isValidSbpfReg d && labels.contains tgt
+  -- Agave `solana-sbpf` & `Svm.verifyInstr`: `r10` is ONLY allowed as `dst` on stores (and SIMD-0166 `add64 r10, imm`), NEVER on `jcc`!
+  | .jccReg _ d s tgt => isWritableSbpfReg d && isValidSbpfReg s && labels.contains tgt
+  | .jccImm _ d _ tgt => isWritableSbpfReg d && labels.contains tgt
   | .callLocal tgt => labels.contains tgt
   | .callSyscall _ => true
   | .exit => true

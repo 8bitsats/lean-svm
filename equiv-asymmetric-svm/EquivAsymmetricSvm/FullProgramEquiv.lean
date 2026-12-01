@@ -160,33 +160,33 @@ def StmtLoadedFull (p : Svm.Program) (f : Func) (alloc : AllocResult)
       | .stack _ | .imm _ => Reg.r0
     let prePc := stmtPc + totalSlotCount o2.toList
     let post := (storeVReg alloc d targetReg #[]).toList
-    SafeStraightSeqLoaded p o2.toList ∧
+    SafeStraightSeqLoaded p stmtPc o2.toList ∧
     ∃ donePc : Nat,
       CmpDiamondLoaded p op targetReg lr rr prePc donePc ∧
-      SafeStraightSeqLoaded p post ∧
+      SafeStraightSeqLoaded p donePc post ∧
       nextPc = donePc + totalSlotCount post
   | .syscall dst? sym args =>
     let argMoves := (emitParallelLocMoves (callArgMoveArray alloc args.toList) Reg.r0 Reg.r5 #[]).toList
     let callPc := stmtPc + totalSlotCount argMoves
     let post := (match dst? with | some d => storeVReg alloc d Reg.r0 #[] | none => #[]).toList
-    SafeStraightSeqLoaded p argMoves ∧
+    SafeStraightSeqLoaded p stmtPc argMoves ∧
     p.text[callPc]? = some (encodeRawWord 0x85 0 0 0 (LeanSVM.SBPF.hashSyscallName sym)) ∧
-    SafeStraightSeqLoaded p post ∧
+    SafeStraightSeqLoaded p (callPc + 1) post ∧
     nextPc = callPc + 1 + totalSlotCount post
   | .call dst? fnLabel args =>
     let argMoves := (emitParallelLocMoves (callArgMoveArray alloc args.toList) Reg.r0 Reg.r5 #[]).toList
     let callPc := stmtPc + totalSlotCount argMoves
     let post := (match dst? with | some d => storeVReg alloc d Reg.r0 #[] | none => #[]).toList
-    SafeStraightSeqLoaded p argMoves ∧
+    SafeStraightSeqLoaded p stmtPc argMoves ∧
     (∃ delta : Int32,
       p.text[callPc]? = some (encodeRawWord 0x85 0 1 0 delta.toUInt32) ∧
       (callPc : Int) + delta.toInt + 1 = (funcEntryPc fnLabel : Int) ∧
       funcEntryPc fnLabel < p.text.size) ∧
-    SafeStraightSeqLoaded p post ∧
+    SafeStraightSeqLoaded p (callPc + 1) post ∧
     nextPc = callPc + 1 + totalSlotCount post
   | _ =>
     let insns := (emitStmt f alloc s 0 #[]).1.toList
-    SafeStraightSeqLoaded p insns ∧
+    SafeStraightSeqLoaded p stmtPc insns ∧
     nextPc = stmtPc + totalSlotCount insns
 
 /-- Statement-list layout chained from `startPc` to `endPc`. -/
@@ -201,7 +201,7 @@ def StmtListLoadedFull (p : Svm.Program) (f : Func) (alloc : AllocResult)
 def EdgeLoadedFull (p : Svm.Program) (alloc : AllocResult)
     (params args : Array VReg) (edgePc targetBlockPc : Nat) : Prop :=
   let moves := (emitParallelLocMoves (edgeMoveArray alloc params.toList args.toList) Reg.r0 Reg.r5 #[]).toList
-  SafeStraightSeqLoaded p moves ∧
+  SafeStraightSeqLoaded p edgePc moves ∧
   JumpEdgeLoaded p (edgePc + totalSlotCount moves) targetBlockPc
 
 /-- Conditional branch dispatch supporting BOTH direct (`cond → tEdgePc, ¬cond → eEdgePc`) and
@@ -240,25 +240,25 @@ def TermLoadedFull (p : Svm.Program) (f : Func) (alloc : AllocResult)
   | .ret v =>
     let (vr, o1) := loadVReg alloc v Reg.r0 #[]
     let retInsns := (if vr == Reg.r0 then o1 else o1.push (.alu64Reg .mov Reg.r0 vr)).toList
-    SafeStraightSeqLoaded p retInsns ∧
+    SafeStraightSeqLoaded p termPc retInsns ∧
     p.text[termPc + totalSlotCount retInsns]? = some (encodeRawWord 0x95 0 0 0 0)
   | .jmp tgt args =>
     ∃ tb, findBlock? f.blocks.toList tgt = some tb ∧
       EdgeLoadedFull p alloc tb.params args termPc (blockPc tgt)
   | .br cond tBlk tArgs eBlk eArgs =>
     let (cr, o1) := loadVReg alloc cond Reg.r0 #[]
-    SafeStraightSeqLoaded p o1.toList ∧
+    SafeStraightSeqLoaded p termPc o1.toList ∧
     CondBranchLoaded p f alloc blockPc (termPc + totalSlotCount o1.toList)
       .ne cr (.inr 0) tBlk tArgs eBlk eArgs
   | .brCmpImm op l imm tBlk tArgs eBlk eArgs =>
     let (lr, o1) := loadVReg alloc l Reg.r0 #[]
-    SafeStraightSeqLoaded p o1.toList ∧
+    SafeStraightSeqLoaded p termPc o1.toList ∧
     CondBranchLoaded p f alloc blockPc (termPc + totalSlotCount o1.toList)
       op.toJmpCond lr (.inr imm) tBlk tArgs eBlk eArgs
   | .brCmp op l r tBlk tArgs eBlk eArgs =>
     let (lr, o1) := loadVReg alloc l Reg.r0 #[]
     let (rr, o2) := loadVReg alloc r Reg.r5 o1
-    SafeStraightSeqLoaded p o2.toList ∧
+    SafeStraightSeqLoaded p termPc o2.toList ∧
     CondBranchLoaded p f alloc blockPc (termPc + totalSlotCount o2.toList)
       op.toJmpCond lr (.inl rr) tBlk tArgs eBlk eArgs
   | .unreach => True
@@ -273,7 +273,7 @@ def BlockLoadedFull (p : Svm.Program) (f : Func) (alloc : AllocResult)
 /-- Per-function full compiled layout (entry prologue + all blocks). -/
 structure FuncLoadedFull (p : Svm.Program) (f : Func) (alloc : AllocResult)
     (funcEntryPc : String → Nat) (blockPc : BlockId → Nat) : Prop where
-  prologue_safe : SafeStraightSeqLoaded p
+  prologue_safe : SafeStraightSeqLoaded p (funcEntryPc f.labelPrefix)
     (emitParallelLocMoves (entryPrologueMoveArray alloc f.params.toList) Reg.r0 Reg.r5 #[]).toList
   entry_to_b0 : funcEntryPc f.labelPrefix +
     totalSlotCount (emitParallelLocMoves (entryPrologueMoveArray alloc f.params.toList) Reg.r0 Reg.r5 #[]).toList =
@@ -361,7 +361,7 @@ private theorem svmStepN_cu_indep (p : Svm.Program) :
 theorem execStraight_uniform_v3 {σ : Type} (p : Svm.Program) (h : Svm.SyscallHandler σ)
     (insns : List LeanSVM.SBPF.Insn) (mst : MachState) (m : Svm.Machine) (env : σ)
     (hRef : MachRefinesSvm p mst m)
-    (hSafe : SafeStraightSeqLoaded p insns) :
+    (hSafe : SafeStraightSeqLoaded p m.pc insns) :
     ∃ m' : Svm.Machine,
       m'.pc = m.pc + totalSlotCount insns ∧
       m'.frames = m.frames ∧
@@ -666,7 +666,7 @@ theorem step_edge_moves_v3 {σ : Type} (p : Svm.Program) (h : Svm.SyscallHandler
   dsimp only
   rcases execStraight_uniform_v3 p h
       (emitParallelLocMoves (edgeMoveArray alloc params.toList args.toList) Reg.r0 Reg.r5 #[]).toList
-      mst m env hRef hEdge.1 with
+      mst m env hRef (by rw [hPc]; exact hEdge.1) with
     ⟨m1, hPc1, hFr1, hRef1, hRun1⟩
   have hPc1Eq : m1.pc = edgePc + totalSlotCount (emitParallelLocMoves (edgeMoveArray alloc params.toList args.toList) Reg.r0 Reg.r5 #[]).toList := by
     rw [hPc1, hPc]
@@ -2122,7 +2122,7 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
               intro cu hCu
               have hCuRem : cu = (cu - retCu) + retCu := by omega
               rcases execStraight_refines_svmStepN_pc_frames_v3 p retInsns mstS mS (cu - retCu)
-                  hRefMS hTermLoaded.1 with ⟨m1, hSteps1, hPc1, hFr1, hRef1⟩
+                  hRefMS (by rw [hPcTerm]; exact hTermLoaded.1) with ⟨m1, hSteps1, hPc1, hFr1, hRef1⟩
               have hRun1 : Svm.run p h { toMachine := mS, cu := cu } envS =
                   Svm.run p h { toMachine := m1, cu := cu - retCu } envS := by
                 have hE := svmStepN_preserves_svm_run p h retCu _ _ envS hSteps1
@@ -2145,7 +2145,7 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
               · exact ha (Or.inl hD)
               · exact ha (Or.inr (Or.inl hCur))
             | cons frame rest =>
-              rcases execStraight_uniform_v3 p h retInsns mstS mS envS hRefMS hTermLoaded.1 with
+              rcases execStraight_uniform_v3 p h retInsns mstS mS envS hRefMS (by rw [hPcTerm]; exact hTermLoaded.1) with
                 ⟨m1, hPc1, hFr1, hRef1, hRun1⟩
               have hWExit : p.text[m1.pc]? = some (encodeRawWord 0x95 0 0 0 0) := by
                 rw [hPc1, hPcTerm]; exact hTermLoaded.2
@@ -2210,7 +2210,7 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
             rw [hLV] at hTermLoaded; dsimp only at hTermLoaded
             have hLoadS := loadVReg_sound alloc cond Reg.r0 mstS
             rw [hLV] at hLoadS; dsimp only at hLoadS
-            rcases execStraight_uniform_v3 p h o1.toList mstS mS envS hRefMS hTermLoaded.1 with
+            rcases execStraight_uniform_v3 p h o1.toList mstS mS envS hRefMS (by rw [hPcTerm]; exact hTermLoaded.1) with
               ⟨m1, hPc1, hFr1, hRef1, hRun1⟩
             have hPc1Eq : m1.pc = blkTermPc + totalSlotCount o1.toList := by rw [hPc1, hPcTerm]
             let mst1 := execStraight o1.toList mstS
@@ -2269,7 +2269,7 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
             rw [hLV] at hTermLoaded; dsimp only at hTermLoaded
             have hLoadS := loadVReg_sound alloc l Reg.r0 mstS
             rw [hLV] at hLoadS; dsimp only at hLoadS
-            rcases execStraight_uniform_v3 p h o1.toList mstS mS envS hRefMS hTermLoaded.1 with
+            rcases execStraight_uniform_v3 p h o1.toList mstS mS envS hRefMS (by rw [hPcTerm]; exact hTermLoaded.1) with
               ⟨m1, hPc1, hFr1, hRef1, hRun1⟩
             have hPc1Eq : m1.pc = blkTermPc + totalSlotCount o1.toList := by rw [hPc1, hPcTerm]
             let mst1 := execStraight o1.toList mstS
@@ -2391,7 +2391,7 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
             have hCondMatch : evalJmpCond op.toJmpCond (mst1.regs lr) (mst1.regs rr) =
                 op.evalU64 (irstS.vregs l) (irstS.vregs r) := by
               rw [hLrVal, hRrVal]; cases op <;> rfl
-            rcases execStraight_uniform_v3 p h o2.toList mstS mS envS hRefMS hTermLoaded.1 with
+            rcases execStraight_uniform_v3 p h o2.toList mstS mS envS hRefMS (by rw [hPcTerm]; exact hTermLoaded.1) with
               ⟨m1, hPc1, hFr1, hRef1, hRun1⟩
             have hPc1Eq : m1.pc = blkTermPc + totalSlotCount o2.toList := by rw [hPc1, hPcTerm]
             rcases step_cond_branch_v3 p h f alloc (funcBlockPc f.labelPrefix)
@@ -2458,7 +2458,7 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
               intro dst? sym args hEq; rw [hEq] at hStraight; simp [isStraightIRStmt] at hStraight
             have hNotCall : ∀ dst? lbl args, s ≠ .call dst? lbl args := by
               intro dst? lbl args hEq; rw [hEq] at hStraight; simp [isStraightIRStmt] at hStraight
-            have hStmtLEq : SafeStraightSeqLoaded p (emitStmt f alloc s 0 #[]).1.toList ∧
+            have hStmtLEq : SafeStraightSeqLoaded p startPc (emitStmt f alloc s 0 #[]).1.toList ∧
                 midPc = startPc + totalSlotCount (emitStmt f alloc s 0 #[]).1.toList := by
               cases s with
               | cmp op d l r => exact absurd rfl (hNotSpecial op d l r)
@@ -2536,7 +2536,7 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
                 irstS irst1 mstS 0 hMemDisj hEv1 (hRefIRS.mono hLiveBefSub)
               let insns := (emitStmt f alloc s 0 #[]).1.toList
               let mst1 := execStraight insns mstS
-              rcases execStraight_uniform_v3 p h insns mstS mS envS hRefMS hStmtLEq.1 with
+              rcases execStraight_uniform_v3 p h insns mstS mS envS hRefMS (by rw [hPcS]; exact hStmtLEq.1) with
                 ⟨m1, hPc1, hFr1, hRefM1, hRun1⟩
               have hOuterPres1 : ∀ a, outerSp a → mst1.mem a = mstS.mem a := by
                 intro a ha
@@ -2623,12 +2623,12 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
               simp only [evalIRProgBlocks.evalIRProgStmts, TraceDirtySpills.TraceStmtsDirty, hEvCmp] at hTermGoal
               have hSafeRest : TraceSpillSafe.TraceStmtsSafe prog sys funcBounds fuel f rest irst1 envS depth dirtyS := by
                 simpa only [hEvCmp] using hSafeAfterS
-              rcases execStraight_uniform_v3 p h o2.toList mstS mS envS hRefMS hPreSafe with
+              rcases execStraight_uniform_v3 p h o2.toList mstS mS envS hRefMS (by rw [hPcS]; exact hPreSafe) with
                 ⟨mPre, hPcPre, hFrPre, hRefPre, hRunPre⟩
               rcases step_cmp_diamond_v3 p h op targetReg lr rr (startPc + totalSlotCount o2.toList) donePc
                   mstPre mPre envS hDiamond (by rw [hPcPre, hPcS]) hRefPre with
                 ⟨mMid, hPcMid, hFrMid, hRefMid, hRunDiam⟩
-              rcases execStraight_uniform_v3 p h post mstMid mMid envS hRefMid hPostSafe with
+              rcases execStraight_uniform_v3 p h post mstMid mMid envS hRefMid (by rw [hPcMid]; exact hPostSafe) with
                 ⟨m1, hPc1, hFr1, hRefM1, hRunPost⟩
               have hOuterPresCmp : ∀ a, outerSp a → mst1.mem a = mstS.mem a := by
                 intro a ha
@@ -2705,7 +2705,7 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
                 have hArgsSound := emitParallelLocMoves_refines_callArgs alloc base total dirtyS liveB args.toList
                   irstS mstS hRefIRS (by simpa using hArgsLe5)
                   (fun a ha => ⟨hUsesInB a (by simpa [Stmt.usedRegs] using ha), hUsesV a (by simpa [Stmt.usedRegs] using ha)⟩)
-                rcases execStraight_uniform_v3 p h argMoves mstS mS envS hRefMS hArgsSafe with
+                rcases execStraight_uniform_v3 p h argMoves mstS mS envS hRefMS (by rw [hPcS]; exact hArgsSafe) with
                   ⟨mArgs, hPcArgs, hFrArgs, hRefArgs, hRunArgs⟩
                 have ⟨hHash, hIsSys⟩ := hSysRef.hash_eq sym (evalCallArgs irstS args) irstS.mem envS sysRv sysMem' sysEnv' hSysCall
                 have hActiveAgree : MemAgreeOutside (fun a => dirtyS a ∨ inFrameSpill irstS.stackPtr base total a) irstS.mem mstArgs.mem := by
@@ -2765,7 +2765,8 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
                       (hRefIRS.rodata_eq.trans (hPostRo.trans hArgsSound.2.2.1).symm)
                       hPostR0 (fun u hu hud => hPostLivePres u hu (fun d' hd' => by rw [hDstC] at hd'; injection hd' with hEq; subst hEq; exact hud))
                       hdstP.1 (hdstP.2.2.2.1 (fun _ _ h => by cases h)) (hInterf d (by simp [Stmt.defReg?, hDstC]))
-                rcases execStraight_uniform_v3 p h post mstPost mPost sysEnv' hRefPost hPostSafe with
+                rcases execStraight_uniform_v3 p h post mstPost mPost sysEnv' hRefPost
+                    (by rw [hPcPost, hPcArgs, hPcS]; exact hPostSafe) with
                   ⟨m1, hPc1, hFr1, hRefM1, hRunPost⟩
                 have hOuterPresSys : ∀ a, outerSp a → mst1.mem a = mstS.mem a := by
                   intro a ha
@@ -2891,7 +2892,7 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
                   have hArgsSound := emitParallelLocMoves_refines_callArgs alloc base total dirtyS liveB args.toList
                     irstS mstS hRefIRS (by simpa using hArgsLe5)
                     (fun a ha => ⟨hUsesInB a (by simpa [Stmt.usedRegs] using ha), hUsesV a (by simpa [Stmt.usedRegs] using ha)⟩)
-                  rcases execStraight_uniform_v3 p h argMoves mstS mS envS hRefMS hArgsSafe with
+                  rcases execStraight_uniform_v3 p h argMoves mstS mS envS hRefMS (by rw [hPcS]; exact hArgsSafe) with
                     ⟨mArgs, hPcArgs, hFrArgs, hRefArgs, hRunArgs⟩
                   -- Step `callLocal` pushing `frame` and bumping `r10 += 4096`!
                   have hWCall' : p.text[mArgs.pc]? = some (encodeRawWord 0x85 0 1 0 delta.toUInt32) := by
@@ -2915,7 +2916,7 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
                   let proMoves := (emitParallelLocMoves (entryPrologueMoveArray hc.alloc hf.params.toList) Reg.r0 Reg.r5 #[]).toList
                   let mstCalleeB0 := execStraight proMoves mstCalleeEntry
                   rcases execStraight_uniform_v3 p h proMoves mstCalleeEntry mCalleeEntry envS
-                      hRefCalleeEntry hHfLoaded.prologue_safe with
+                      hRefCalleeEntry (by dsimp only [mCalleeEntry, Svm.Machine.setPc]; rw [← hHfLabel]; exact hHfLoaded.prologue_safe) with
                     ⟨mCalleeB0, hPcCB0, hFrCB0, hRefMCB0, hRunPro⟩
                   -- Establish `IRRefinesMachSpill` at callee block 0!
                   let cBase := alignedBaseStack hf.stackAllocBytes
@@ -3166,7 +3167,8 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
                         (hRefIRS.rodata_eq.trans hRetRo.symm)
                         hMR0 (fun u hu hud => hRetLivePres u hu (fun d' hd' => by rw [hDstC] at hd'; injection hd' with hEq; subst hEq; exact hud))
                         hdstP.1 (hdstP.2.2.2.1 (fun _ _ h => by cases h)) (hInterf d (by simp [Stmt.defReg?, hDstC]))
-                  rcases execStraight_uniform_v3 p h post mstRet mRet cEnv' hRefMRet hPostSafe with
+                  rcases execStraight_uniform_v3 p h post mstRet mRet cEnv' hRefMRet
+                      (by rw [hPcRet]; dsimp only [pushedFrame]; rw [hPcArgs, hPcS]; exact hPostSafe) with
                     ⟨m1, hPc1, hFr1, hRefM1, hRunPost⟩
                   have hOuterPresCall : ∀ a, outerSp a → mst1.mem a = mstS.mem a := by
                     intro a ha
@@ -3378,7 +3380,8 @@ theorem lowered_program_refines_asymmetric_svm_run {σ : Type}
   let eTotal := entryCert.alloc.totalStackBytes
   let proMoves := (emitParallelLocMoves (entryPrologueMoveArray entryCert.alloc prog.entry.params.toList) Reg.r0 Reg.r5 #[]).toList
   let mstB0 := execStraight proMoves mst0
-  rcases execStraight_uniform_v3 p h proMoves mst0 m0 env hRefM0 hLoadedProg.entry_loaded.prologue_safe with
+  rcases execStraight_uniform_v3 p h proMoves mst0 m0 env hRefM0
+      (by rw [hPc0, ← hLoadedProg.entry_pc_eq]; exact hLoadedProg.entry_loaded.prologue_safe) with
     ⟨mB0, hPcB0, hFrB0, hRefMB0, hRunPro⟩
   let initSt := initFuncIRState prog.entry [inputPtr] irMem rootSp rodataBase
   have hInitLook := initFuncIRState_lookup prog.entry [inputPtr] irMem rootSp rodataBase
@@ -3565,6 +3568,96 @@ theorem lowered_program_preserves_bounty_inv {σ : Type}
   exact ⟨(compiled_program_observable_matches_spec hRef s s' env env' st hAbs hRun).1,
          fun hInv hOk => compiled_program_preserves_bounty_invariant Inv hRef hSpecPres s s' env env' st hAbs hInv hRun hOk,
          fun hRej => compiled_program_rejects_unauthorized_in_svm hRef s s' env env' st hAbs hRej hRun⟩
+
+/-- **Non-Vacuity Witness (`lowered_program_refines_nonvacuous`)**:
+    Concretely exhibits a real compiled sBPF v3 `Program` (`entry(r1) { v1 := 0; ret v1 }`),
+    `FuncCert`, `Svm.Program`, `MachState`, and `Svm.Machine` satisfying BOTH
+    `validateProgramRefinement = true`, `ProgramLoadedFull`, AND `MachRefinesSvm`,
+    proving mechanically that the PC-indexed `ProgramLoadedFull` refinement contract
+    cannot be vacuously `False`! -/
+theorem lowered_program_refines_nonvacuous :
+    ∃ (p : Svm.Program) (prog : Program) (entryCert : FuncCert)
+      (funcEntryPc : String → Nat) (funcBlockPc : String → BlockId → Nat)
+      (mst0 : MachState) (m0 : Svm.Machine),
+      validateProgramRefinement prog entryCert [] = true ∧
+      ProgramLoadedFull p prog entryCert [] funcEntryPc funcBlockPc ∧
+      m0.pc = p.entryPc ∧
+      m0.frames = [] ∧
+      MachRefinesSvm p mst0 m0 := by
+  let blk0 : Block := { id := 0, params := #[], stmts := #[.constImm 1 0], term := .ret 1 }
+  let entryFn : Func := {
+    name := "noop_entry", labelPrefix := "noop_", isEntry := true,
+    params := #[0], blocks := #[blk0], stackAllocBytes := 0, nextVReg := 2
+  }
+  let prog : Program := { entry := entryFn, helpers := #[], rodata := {} }
+  let locs : Std.HashMap VReg Loc := (∅ : Std.HashMap VReg Loc)
+    |>.insert 0 (.reg Reg.r1)
+    |>.insert 1 (.reg Reg.r2)
+  let alloc : AllocResult := {
+    locs := locs, totalStackBytes := 0, spillCount := 0, usesScratch := false, orderedBlocks := #[blk0]
+  }
+  let entryCert : FuncCert := {
+    func := entryFn, alloc := alloc, inCert := [(0, [])], outCert := [(0, [])]
+  }
+  let p : Svm.Program := {
+    version := .v3
+    text := #[
+      encodeRawWord (alu64ImmOpc .mov) Reg.r2.idx 0 0 (0 : Int32).toUInt32,
+      encodeRawWord (alu64RegOpc .mov) Reg.r0.idx Reg.r2.idx 0 0,
+      encodeRawWord 0x95 0 0 0 0
+    ]
+    entryPc := 0, textOff := 0, isCalldest := fun _ => false, isSyscall := fun _ => false, vasAdjust := false
+  }
+  let mst0 : MachState := { regs := fun _ => 0, mem := fun _ => 0, rodataBase := 0 }
+  let emptyMem : Svm.Memory := { rodata := .empty, stack := .empty, heap := .empty, input := #[] }
+  let m0 : Svm.Machine := { reg := Vector.replicate 16 0, pc := 0, frames := [], mem := emptyMem }
+  have hLoc0 : getLoc alloc 0 = .reg Reg.r1 := by
+    simp [getLoc, alloc, locs, Std.HashMap.getD_insert]
+  have hLoc1 : getLoc alloc 1 = .reg Reg.r2 := by
+    simp [getLoc, alloc, locs]
+  have hPro : (emitParallelLocMoves (entryPrologueMoveArray alloc entryFn.params.toList) Reg.r0 Reg.r5 #[]).toList = [] := by
+    simp [entryPrologueMoveArray, entryFn, hLoc0, emitParallelLocMoves, emitParallelLocMovesLoop]
+  refine ⟨p, prog, entryCert, (fun _ => 0), (fun _ _ => 0), mst0, m0, ?_, ?_, rfl, rfl, ?_⟩
+  · simp [validateProgramRefinement, validateFuncRefinementFull, checkAllocCert, checkStmtsBackward,
+      stmtDstValid, vregLocValid, stmtRegSafety, stmtUsesScratchR5, pairwiseDisjointLocs,
+      checkBlocksCFG, checkFuncSSA, collectAllDefVRegs, checkProgramCFG, getLoc,
+      prog, entryCert, entryFn, blk0, alloc, locs,
+      Std.HashMap.getD_insert, Std.HashMap.getElem?_insert,
+      locWellFormed, isAllocatableReg, alignedBaseStack, locsConflict, listNoDup, findBlock?, lookupLive,
+      stmtImmWellFormed, Stmt.defReg?, Stmt.usedRegs, Stmt.isCallLike, Term.edges, Term.directUses,
+      blocksLookupEquiv, Reg.r1, Reg.r2, Reg.r5]
+  · refine ⟨rfl, rfl, rfl, ?_, fun _ _ h => by cases h⟩
+    refine ⟨?_, ?_, ?_⟩
+    · rw [hPro]; trivial
+    · rw [hPro]; rfl
+    · intro blk hBlk
+      have hEq : blk = blk0 := by simpa [entryCert, alloc] using hBlk
+      subst hEq
+      refine ⟨1, ?_, ?_⟩
+      · refine ⟨1, ?_, rfl⟩
+        have hEm : (emitStmt entryFn alloc (.constImm 1 0) 0 #[]).1.toList = [.alu64Imm .mov Reg.r2 0] := by
+          simp [emitStmt, hLoc1, emitConst64, fitsInt32]
+        refine ⟨?_, ?_⟩
+        · rw [hEm]
+          refine ⟨?_, trivial⟩
+          intro _ m_ hPc _
+          refine ⟨by decide, by decide, ?_, fun h => by rcases h with h | h <;> cases h⟩
+          rw [hPc]; rfl
+        · rw [hEm]; rfl
+      · dsimp only [TermLoadedFull, blk0]
+        have hLv : loadVReg alloc 1 Reg.r0 #[] = (Reg.r2, #[]) := by
+          simp [loadVReg, hLoc1]
+        rw [hLv]; dsimp only
+        refine ⟨?_, rfl⟩
+        refine ⟨?_, trivial⟩
+        intro _ m_ hPc _
+        refine ⟨by decide, by decide, ?_, fun h => by rcases h with h | h <;> cases h⟩
+        rw [hPc]; rfl
+  · refine ⟨rfl, fun r hr => by simp [mst0, m0, Svm.Machine.getReg], ?_⟩
+    intro sz vaddr l hTr
+    have hPos : 0 < (toSvmMemSz sz).bytes := by cases sz <;> decide
+    have hNone := emptyMem_translate_none p.memCfg vaddr (toSvmMemSz sz).bytes hPos false
+    rw [hNone] at hTr; cases hTr
 
 end EquivAsymmetricSvm
 

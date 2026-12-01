@@ -1,11 +1,13 @@
 /-
   EquivAsymmetricSvm.BountyEndToEndTransfer
-  End-to-end formal transfer of `LeanSVM` (`SolanaM` / `SvmState`) DeFi safety & bug-bounty
-  impossibility theorems (including `percolator-lean` Round 4: conservation, BTC/ETH multi-market
-  insurance & vault isolation, unauthorized-op rejection, and flat-price AMM non-negative EV)
-  directly onto compiled sBPF v3 `.so` binaries executed by `asymmetric-research/lean-svm`
-  (`Svm.verify`, `Svm.run`, `Svm.Conformance.observe`, `Svm.SlotBank.commit_conserves`,
-  `Svm.SlotBank.failed_txn_preserves_program`, `Svm.run_exit_keeps`).
+  Conditional invariant-transfer lemmas connecting:
+  1. Single-transaction `CompiledProgramRefines` partial correctness (`Svm.run = .exit`,
+     `Svm.Conformance.observe`) to `SvmState`-level safety/authorization invariants; and
+  2. Multi-transaction `Svm.SlotBank` induction (`Svm.SlotBank.commit_conserves`,
+     `Svm.SlotBank.failed_txn_preserves_program`, `Svm.run_exit_keeps`), which discharges the
+     failed-transaction rollback branch automatically while taking `hOkPres` (preservation across
+     successful `Svm.executeTxn` + `commit`) as an explicit hypothesis because `Svm.SlotBank`
+     does not yet wire `Svm.executeTxn` to `Svm.run` for arbitrary compiled ELFs.
 -/
 import Svm.Conformance.Observable
 import Svm.Proof.Conservation
@@ -143,10 +145,11 @@ theorem failed_bank_txn_preserves_program_inv
     For ANY committed transaction `tx` on `asymmetric-research/lean-svm`'s `Svm.SlotBank`:
     1. **Runtime Lamport Conservation** (`Svm.SlotBank.commit_conserves`):
        `next.lamportsAt a.keys + (o.signatureFee + o.priorityFee) = b.lamportsAt a.keys`.
-    2. **Program Bounty Invariant Preservation**:
-       If successful executions preserve `BankInv` (transferred from the verified `LeanSVM`
-       `SvmState` proofs via `compiled_program_preserves_bounty_invariant`), then BOTH
-       successful AND failed transactions preserve `BankInv`! -/
+    2. **Conditional Program Invariant Preservation**:
+       Given `hOkPres` as a hypothesis (that successful `Svm.executeTxn` + `commit` preserves
+       `BankInv`), this lemma discharges the failed-transaction branch via
+       `Svm.SlotBank.failed_txn_preserves_program` so BOTH successful AND failed transactions
+       preserve `BankInv`. -/
 theorem single_bank_txn_conserves_and_preserves_bounty_inv
     (program : Svm.Pubkey) (hNonSys : program ≠ Svm.Pubkey.systemProgram)
     (BankInv : Svm.SlotBank → Prop)
@@ -184,13 +187,14 @@ inductive BankTrace : Svm.SlotBank → List Svm.Txn → Svm.SlotBank → Prop
       BankTrace b (tx :: rest) b2
 
 /-- **Theorem 6 (`round4_compiled_bounty_inductive_impossibility`)**:
-    **Master Multi-Transaction Inductive Impossibility Theorem on `asymmetric-research/lean-svm`:**
-    Starting from ANY cleanly deployed initial bank state `b₀` satisfying `BankInv b₀`
-    (e.g., all 5 Round 4 bounty targets funded and properly initialized: BTC insurance,
-    ETH insurance, untouched vault portfolio, user cross position, and flat-price AMM vault),
-    across **ANY finite sequence of arbitrary attacker transactions `txs`**, `BankInv` holds at
-    the final bank state `bN` — i.e., **no attacker transaction sequence can EVER reach a
-    bounty-winning state violating `BankInv`** (`¬ BankInv bN` is provably impossible)! -/
+    **Conditional Multi-Transaction `Svm.SlotBank` Induction**:
+    Starting from any initial bank state `b₀` satisfying `BankInv b₀`, across any finite
+    sequence of transactions `txs` (`BankTrace b0 txs bN`), `BankInv bN` holds **provided**
+    `hDep` (`BankInv` depends only on `program`'s accounts) and `hOkPres` (every successful
+    committed transaction preserves `BankInv`). Failed/reverted transactions are discharged
+    unconditionally via `Svm.SlotBank.failed_txn_preserves_program`.
+    Note: Connecting single-tx `Svm.run` refinement to `hOkPres` for `Svm.executeTxn` remains
+    external to this lemma because `Svm.SlotBank` abstracts program execution. -/
 theorem round4_compiled_bounty_inductive_impossibility
     (program : Svm.Pubkey) (hNonSys : program ≠ Svm.Pubkey.systemProgram)
     (BankInv : Svm.SlotBank → Prop)

@@ -182,12 +182,12 @@ private theorem svm_step_straight_preserves_frames (p : Svm.Program)
   | ja _ | jccReg _ _ _ _ | jccImm _ _ _ _ | callLocal _ | callSyscall _ | exit =>
     exact False.elim hSafe
 
-/-- Inductive straight-line execution refinement tracking exact PC offset and call frames. -/
+/-- Inductive straight-line execution refinement tracking exact PC offset and call frames,
+    using non-vacuous PC-indexed `SafeStraightSeqLoaded p m.pc insns`. -/
 theorem execStraight_refines_svmStepN_pc_frames_v3 (p : Svm.Program) (insns : List LeanSVM.SBPF.Insn) :
     ∀ (mst : MachState) (m : Svm.Machine) (cu : Nat),
       MachRefinesSvm p mst m →
-      (∀ (mst' : MachState) (m' : Svm.Machine) (i : LeanSVM.SBPF.Insn),
-        i ∈ insns → MachRefinesSvm p mst' m' → SafeStraightInsn p mst' m' i) →
+      SafeStraightSeqLoaded p m.pc insns →
       ∃ m',
         svmStepN p (nonLabelCount insns) { toMachine := m, cu := cu + nonLabelCount insns } =
           some { toMachine := m', cu := cu } ∧
@@ -200,13 +200,15 @@ theorem execStraight_refines_svmStepN_pc_frames_v3 (p : Svm.Program) (insns : Li
     exact ⟨m, rfl, by simp [totalSlotCount], rfl, hRef⟩
   | cons i rest ih =>
     intro mst m cu hRef hSafeAll
+    rcases hSafeAll with ⟨hSafeHead, hSafeRest⟩
     by_cases hLbl : ∃ lbl, i = .label lbl
     · rcases hLbl with ⟨lbl, rfl⟩
-      rcases ih mst m cu hRef (fun mst' m' j hj => hSafeAll mst' m' j (List.mem_cons_of_mem _ hj)) with
+      simp only [Insn.slotCount, Nat.add_zero] at hSafeRest
+      rcases ih mst m cu hRef hSafeRest with
         ⟨m', hSt, hPc, hFr, hRef'⟩
       exact ⟨m', hSt, by simpa [totalSlotCount, Insn.slotCount] using hPc, hFr, hRef'⟩
     · have hNonLbl : ∀ lbl, i ≠ .label lbl := fun lbl h => hLbl ⟨lbl, h⟩
-      have hSafeI := hSafeAll mst m i (List.mem_cons_self ..) hRef
+      have hSafeI := hSafeHead mst m rfl hRef
       have hCnt : nonLabelCount (i :: rest) = nonLabelCount rest + 1 := by
         cases i with
         | label lbl => exact absurd rfl (hNonLbl lbl)
@@ -215,8 +217,8 @@ theorem execStraight_refines_svmStepN_pc_frames_v3 (p : Svm.Program) (insns : Li
         ⟨m1, hStep1, hPc1, hRef1⟩
       have hFr1 : m1.frames = m.frames :=
         svm_step_straight_preserves_frames p mst m m1 (cu + nonLabelCount rest) i hNonLbl hRef hSafeI hStep1
-      rcases ih (execInsn i mst) m1 cu hRef1
-        (fun mst' m' j hj => hSafeAll mst' m' j (List.mem_cons_of_mem _ hj)) with
+      rw [← hPc1] at hSafeRest
+      rcases ih (execInsn i mst) m1 cu hRef1 hSafeRest with
         ⟨m2, hStepRest, hPc2, hFr2, hRef2⟩
       refine ⟨m2, ?_, ?_, hFr2.trans hFr1, hRef2⟩
       · rw [hCnt]
@@ -252,17 +254,11 @@ def JumpEdgeLoaded (p : Svm.Program) (pc targetPc : Nat) : Prop :=
     p.text[pc]? = some (encodeRawWord 0x05 0 0 off 0) ∧
     Svm.jumpTarget pc off.toUInt16 = targetPc
 
-/-- A straight-line sequence `insns` loaded starting at `startPc` in `p.text` whose instructions
-    are all `SafeStraightInsn` along any refining state. -/
-def SafeStraightSeqLoaded (p : Svm.Program) (insns : List LeanSVM.SBPF.Insn) : Prop :=
-  ∀ (mst : MachState) (m : Svm.Machine) (i : LeanSVM.SBPF.Insn),
-    i ∈ insns → MachRefinesSvm p mst m → SafeStraightInsn p mst m i
-
 /-- Per-block compiled sBPF v3 code layout for `blk` at entry PC `blockPc blk.id`. -/
 structure LoweredBlockLoaded (p : Svm.Program) (f : Func) (alloc : AllocResult)
     (blockPc : BlockId → Nat) (blk : Block) : Prop where
-  /-- Body straight-line instructions emitted by `emitStmtList` are safely loaded. -/
-  body_safe : SafeStraightSeqLoaded p (emitStmtList f alloc blk.stmts.toList 0 #[]).1.toList
+  /-- Body straight-line instructions emitted by `emitStmtList` are safely loaded at `blockPc blk.id`. -/
+  body_safe : SafeStraightSeqLoaded p (blockPc blk.id) (emitStmtList f alloc blk.stmts.toList 0 #[]).1.toList
   /-- Terminator codegen (operand loads + control-flow transfer / exit) is loaded at
       `termPc = blockPc blk.id + totalSlotCount bodyInsns`. -/
   term_loaded :
@@ -272,14 +268,14 @@ structure LoweredBlockLoaded (p : Svm.Program) (f : Func) (alloc : AllocResult)
     | .ret v =>
       let (vr, o1) := loadVReg alloc v Reg.r0 #[]
       let retInsns := (if vr == Reg.r0 then o1 else o1.push (.alu64Reg .mov Reg.r0 vr)).toList
-      SafeStraightSeqLoaded p retInsns ∧
+      SafeStraightSeqLoaded p termPc retInsns ∧
       p.text[termPc + totalSlotCount retInsns]? = some (encodeRawWord 0x95 0 0 0 0)
     | .jmp tgt _ =>
       JumpEdgeLoaded p termPc (blockPc tgt)
     | .br cond tBlk _ eBlk _ =>
       let (cr, o1) := loadVReg alloc cond Reg.r0 #[]
       let brPc := termPc + totalSlotCount o1.toList
-      SafeStraightSeqLoaded p o1.toList ∧
+      SafeStraightSeqLoaded p termPc o1.toList ∧
       cr.idx.toNat < 16 ∧
       (∃ off : Int16,
         p.text[brPc]? = some (encodeRawWord (jmpImmOpc .ne) cr.idx 0 off 0) ∧
@@ -288,7 +284,7 @@ structure LoweredBlockLoaded (p : Svm.Program) (f : Func) (alloc : AllocResult)
     | .brCmpImm op l imm tBlk _ eBlk _ =>
       let (lr, o1) := loadVReg alloc l Reg.r0 #[]
       let brPc := termPc + totalSlotCount o1.toList
-      SafeStraightSeqLoaded p o1.toList ∧
+      SafeStraightSeqLoaded p termPc o1.toList ∧
       lr.idx.toNat < 16 ∧
       (∃ off : Int16,
         p.text[brPc]? = some (encodeRawWord (jmpImmOpc op.toJmpCond) lr.idx 0 off imm.toUInt32) ∧
@@ -298,7 +294,7 @@ structure LoweredBlockLoaded (p : Svm.Program) (f : Func) (alloc : AllocResult)
       let (lr, o1) := loadVReg alloc l Reg.r0 #[]
       let (rr, o2) := loadVReg alloc r Reg.r5 o1
       let brPc := termPc + totalSlotCount o2.toList
-      SafeStraightSeqLoaded p o2.toList ∧
+      SafeStraightSeqLoaded p termPc o2.toList ∧
       lr.idx.toNat < 16 ∧ rr.idx.toNat < 16 ∧
       (∃ off : Int16,
         p.text[brPc]? = some (encodeRawWord (jmpRegOpc op.toJmpCond) lr.idx rr.idx off 0) ∧
@@ -393,7 +389,8 @@ theorem execMachBlock_refines_svm_v3 {σ : Type} (p : Svm.Program) (h : Svm.Sysc
     dsimp only [bodyCu, bodyInsns]
     cases blk.term <;> dsimp only <;> omega
   have hCuRem : cu = (cu - bodyCu) + bodyCu := by omega
-  rcases execStraight_refines_svmStepN_pc_frames_v3 p bodyInsns mst m (cu - bodyCu) hRef hLoaded.body_safe with
+  rcases execStraight_refines_svmStepN_pc_frames_v3 p bodyInsns mst m (cu - bodyCu) hRef
+      (by rw [hPc]; exact hLoaded.body_safe) with
     ⟨m1, hBodySteps, hPc1, hFr1, hRef1⟩
   have hRunBody : Svm.run p h { toMachine := m, cu := cu } env =
       Svm.run p h { toMachine := m1, cu := cu - bodyCu } env := by
@@ -418,7 +415,7 @@ theorem execMachBlock_refines_svm_v3 {σ : Type} (p : Svm.Program) (h : Svm.Sysc
       unfold blockMaxCu; rw [hT]; dsimp only; rw [hload]
     have hRem1 : cu - bodyCu = (cu - bodyCu - nonLabelCount retInsns - 1 + 1) + nonLabelCount retInsns := by omega
     rcases execStraight_refines_svmStepN_pc_frames_v3 p retInsns mst1 m1
-        (cu - bodyCu - nonLabelCount retInsns - 1 + 1) hRef1 hTermLoaded.1 with
+        (cu - bodyCu - nonLabelCount retInsns - 1 + 1) hRef1 (by rw [hPc1Eq]; exact hTermLoaded.1) with
       ⟨m2, hRetSteps, hPc2, hFr2, hRef2⟩
     have hRunRet : Svm.run p h { toMachine := m1, cu := cu - bodyCu } env =
         Svm.run p h { toMachine := m2, cu := cu - bodyCu - nonLabelCount retInsns - 1 + 1 } env := by
@@ -457,7 +454,8 @@ theorem execMachBlock_refines_svm_v3 {σ : Type} (p : Svm.Program) (h : Svm.Sysc
       unfold blockMaxCu; rw [hT]; dsimp only; rw [hload]
     let cuAfterO1 := cu - bodyCu - nonLabelCount o1.toList
     have hRem1 : cu - bodyCu = cuAfterO1 + nonLabelCount o1.toList := by omega
-    rcases execStraight_refines_svmStepN_pc_frames_v3 p o1.toList mst1 m1 cuAfterO1 hRef1 hSafeO1 with
+    rcases execStraight_refines_svmStepN_pc_frames_v3 p o1.toList mst1 m1 cuAfterO1 hRef1
+        (by rw [hPc1Eq]; exact hSafeO1) with
       ⟨m2, hO1Steps, hPc2, hFr2, hRef2⟩
     have hRunO1 : Svm.run p h { toMachine := m1, cu := cu - bodyCu } env =
         Svm.run p h { toMachine := m2, cu := cuAfterO1 } env := by
@@ -513,7 +511,8 @@ theorem execMachBlock_refines_svm_v3 {σ : Type} (p : Svm.Program) (h : Svm.Sysc
       unfold blockMaxCu; rw [hT]; dsimp only; rw [hload]
     let cuAfterO1 := cu - bodyCu - nonLabelCount o1.toList
     have hRem1 : cu - bodyCu = cuAfterO1 + nonLabelCount o1.toList := by omega
-    rcases execStraight_refines_svmStepN_pc_frames_v3 p o1.toList mst1 m1 cuAfterO1 hRef1 hSafeO1 with
+    rcases execStraight_refines_svmStepN_pc_frames_v3 p o1.toList mst1 m1 cuAfterO1 hRef1
+        (by rw [hPc1Eq]; exact hSafeO1) with
       ⟨m2, hO1Steps, hPc2, hFr2, hRef2⟩
     have hRunO1 : Svm.run p h { toMachine := m1, cu := cu - bodyCu } env =
         Svm.run p h { toMachine := m2, cu := cuAfterO1 } env := by
@@ -571,7 +570,8 @@ theorem execMachBlock_refines_svm_v3 {σ : Type} (p : Svm.Program) (h : Svm.Sysc
       unfold blockMaxCu; rw [hT]; dsimp only; rw [hloadL]; dsimp only; rw [hloadR]
     let cuAfterO2 := cu - bodyCu - nonLabelCount o2.toList
     have hRem1 : cu - bodyCu = cuAfterO2 + nonLabelCount o2.toList := by omega
-    rcases execStraight_refines_svmStepN_pc_frames_v3 p o2.toList mst1 m1 cuAfterO2 hRef1 hSafeO2 with
+    rcases execStraight_refines_svmStepN_pc_frames_v3 p o2.toList mst1 m1 cuAfterO2 hRef1
+        (by rw [hPc1Eq]; exact hSafeO2) with
       ⟨m2, hO2Steps, hPc2, hFr2, hRef2⟩
     have hRunO2 : Svm.run p h { toMachine := m1, cu := cu - bodyCu } env =
         Svm.run p h { toMachine := m2, cu := cuAfterO2 } env := by
