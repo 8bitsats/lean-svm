@@ -16,11 +16,11 @@ namespace LeanSVM.SBPF
 private def alignUp (n align : Nat) : Nat :=
   if align <= 1 then n else ((n + align - 1) / align) * align
 
-private def padTo (buf : ByteArray) (targetSize : Nat) : ByteArray := Id.run do
-  let mut b := buf
-  while b.size < targetSize do
-    b := b.push 0
-  return b
+private def padTo (buf : ByteArray) (targetSize : Nat) : ByteArray :=
+  if buf.size < targetSize then
+    buf ++ ByteArray.mk (Array.replicate (targetSize - buf.size) 0)
+  else
+    buf
 
 /-- Build an ELF string table and return `(bytes, offsetOf)` helper. -/
 private structure StrTab where

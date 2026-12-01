@@ -15,4 +15,7 @@ import LeanSVM.Compiler.CodeGen
 import LeanSVM.Compiler.Validate
 import LeanSVM.Compiler.Proofs
 import LeanSVM.Compiler.LowerProofs
+import LeanSVM.Compiler.ProgramRefinement
+import LeanSVM.Compiler.CompileProofs
 import LeanSVM.Compiler.Driver
+import LeanSVM.Compiler.Certify

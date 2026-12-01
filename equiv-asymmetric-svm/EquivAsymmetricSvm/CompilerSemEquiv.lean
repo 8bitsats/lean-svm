@@ -1,6 +1,6 @@
-import Std.Tactic.BVDecide
 import LeanSVM.Compiler.Proofs
 import Svm.Spec.Sbpf.Vm
+import Svm.Proof.Basic
 import EquivAsymmetricSvm.SbpfV3EncodingEquiv
 
 /-!
@@ -59,10 +59,23 @@ theorem signExt16_eq_svm_sx16 (o : Int16) :
   have hHi : o.toInt < (2 ^ 15 : Int) := @BitVec.toInt_lt 16 o.toBitVec
   exact Int.bmod_eq_of_le_mul_two (by omega) (by omega)
 
-private theorem u64_and63_eq_mod64 (b : UInt64) : (b &&& 63) = b % 64 := by bv_decide
-private theorem u32_and31_eq_mod32 (b : UInt32) : (b &&& 31) = b % 32 := by bv_decide
+private theorem u64_and63_eq_mod64 (b : UInt64) : (b &&& 63) = b % 64 := by
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_and, UInt64.toNat_mod]
+  exact Nat.and_two_pow_sub_one_eq_mod b.toNat 6
+
+private theorem u32_and31_eq_mod32 (b : UInt32) : (b &&& 31) = b % 32 := by
+  apply UInt32.toNat_inj.mp
+  rw [UInt32.toNat_and, UInt32.toNat_mod]
+  exact Nat.and_two_pow_sub_one_eq_mod b.toNat 5
+
 private theorem lo32_sx32_eq_self (i : Int32) : Svm.lo32 (Svm.sx32 i.toUInt32) = i.toUInt32 := by
-  unfold Svm.lo32 Svm.sx32; bv_decide
+  unfold Svm.lo32 Svm.sx32
+  apply UInt32.eq_of_toBitVec_eq
+  change (BitVec.signExtend 64 i.toUInt32.toBitVec).truncate 32 = i.toUInt32.toBitVec
+  ext k hk
+  simp only [BitVec.truncate_eq_setWidth, BitVec.getElem_setWidth, BitVec.getLsbD_signExtend]
+  simp [hk, show k < 64 by omega, BitVec.getLsbD_eq_getElem]
 
 /-- **Theorem 1 (`leanSvm_evalAlu64_eq_svm_aluEval_v3`)**:
     For ALL 12 `LeanSVM.SBPF.AluOp` operations, `Svm.aluEval .v3 .w64` agrees bit-for-bit
@@ -96,7 +109,10 @@ theorem leanSvm_evalAlu64_eq_svm_aluEval_v3 (op : LeanSVM.SBPF.AluOp) (isImm : B
   | arsh =>
     simp [Svm.aluEval, toSvmAluOp, LeanSVM.Compiler.Proofs.evalAlu64, u64_and63_eq_mod64, pure, Except.pure]
 
-private theorem u32_toUInt64_toUInt32_id (x : UInt32) : x.toUInt64.toUInt32 = x := by bv_decide
+private theorem u32_toUInt64_toUInt32_id (x : UInt32) : x.toUInt64.toUInt32 = x := by
+  apply UInt32.toNat_inj.mp
+  rw [UInt64.toNat_toUInt32, UInt32.toNat_toUInt64]
+  exact Nat.mod_eq_of_lt x.toNat_lt
 
 /-- **Theorem 2 (`leanSvm_evalAlu32SBPF_eq_svm_aluEval_v3`)**:
     For ALL 12 `LeanSVM.SBPF.AluOp` operations, `Svm.aluEval .v3 .w32` agrees bit-for-bit
@@ -389,7 +405,8 @@ theorem compiled_single_insn_refines_svm_exec_v3 (p : Svm.Program) (mst : MachSt
     have hDec := decode_v3_neg64 ⟨d.idx.toNat, hd⟩
     have hRegD := hRef.regs_eq d hd
     have hNeg : Svm.negEval .w64 (mst.regs d) = 0 - mst.regs d := by
-      unfold Svm.negEval; bv_decide
+      unfold Svm.negEval
+      apply UInt64.eq_of_toBitVec_eq; simp
     refine ⟨(m.setReg ⟨d.idx.toNat, hd⟩ (0 - mst.regs d)).advance 1, ?_, rfl, ?_⟩
     · unfold Svm.step; dsimp only
       rw [hW]; dsimp only
@@ -698,6 +715,131 @@ theorem compiled_exit_topLevel_refines_svm_step_v3 (p : Svm.Program) (mst : Mach
   rw [hW]; dsimp only
   rw [hVer, hRaw, hDec]; dsimp only
   simp only [Svm.exec, hTop, Svm.ExecResult.withCu]
+
+/-- **Theorem 11b (`compiled_callLocal_refines_svm_step_v3`)**:
+    An emitted SIMD-0178 relative internal call `.callLocal` (`opc = 0x85, src = 1, imm = delta`)
+    steps in `Svm.step` (`v3`, `p.stackGaps = false`) to `target = (m.pc : Int) + delta.toInt + 1`,
+    pushing a `Svm.Frame` saving `(r6, r7, r8, r9, r10, pc := m.pc)` and bumping `r10 += 4096`! -/
+theorem compiled_callLocal_refines_svm_step_v3 (p : Svm.Program) (mst : MachState) (m : Svm.Machine)
+    (cu : Nat) (delta : Int32) (targetPc : Nat)
+    (hRef : MachRefinesSvm p mst m)
+    (hNoGaps : p.stackGaps = false)
+    (hDepth : m.frames.length + 1 < Svm.maxCallDepth)
+    (hTarget : (m.pc : Int) + delta.toInt + 1 = (targetPc : Int))
+    (hTargetInBounds : targetPc < p.text.size)
+    (hW : p.text[m.pc]? = some (encodeRawWord 0x85 0 1 0 delta.toUInt32)) :
+    let frame : Svm.Frame :=
+      { r6 := m.getReg ⟨6, by decide⟩, r7 := m.getReg ⟨7, by decide⟩,
+        r8 := m.getReg ⟨8, by decide⟩, r9 := m.getReg ⟨9, by decide⟩,
+        r10 := m.getReg ⟨10, by decide⟩, pc := m.pc }
+    let m' := ((m.setFrames (frame :: m.frames)).setReg ⟨10, by decide⟩
+      (m.getReg ⟨10, by decide⟩ + 4096)).setPc targetPc
+    Svm.step p { toMachine := m, cu := cu + 1 } = .next { toMachine := m', cu := cu } ∧
+    m'.pc = targetPc ∧
+    m'.frames = frame :: m.frames ∧
+    MachRefinesSvm p (mst.setReg Reg.r10 (mst.regs Reg.r10 + 4096)) m' := by
+  have hVer := hRef.ver_v3
+  have hBump : p.stackBump = 4096 := by
+    simp [Svm.Program.stackBump, hNoGaps, hVer, Svm.SbpfVersion.manualStackFrameBump,
+      Svm.stackFrameSize]
+  have hRaw : Svm.RawInstr.ofWord (encodeRawWord 0x85 0 1 0 delta.toUInt32) =
+      { opc := 0x85, dst := ⟨0, by decide⟩, src := ⟨1, by decide⟩, off := 0, imm := delta.toUInt32 } :=
+    ofWord_encodeRawWord_exact 0x85 0 1 0 delta.toUInt32 (by decide) (by decide)
+  have hDec := decode_v3_callLocal delta
+  have hI32 : delta.toUInt32.toInt32 = delta := by
+    apply Int32.toBitVec.inj; rfl
+  have hNotOob : ¬((targetPc : Int) < 0 ∨ (targetPc : Int) ≥ (p.text.size : Int)) := by omega
+  have hNotDepth : ¬(m.frames.length + 1 ≥ Svm.maxCallDepth) := by omega
+  refine ⟨?_, rfl, rfl, ?_⟩
+  · unfold Svm.step; dsimp only
+    rw [hW]; dsimp only
+    rw [hVer, hRaw, hDec]; dsimp only
+    simp only [Svm.exec, hVer, Svm.SbpfVersion.staticSyscalls, Svm.SbpfVersion.geV3,
+      ↓reduceIte, hI32, hTarget, hNotOob, Svm.pushFrame, hNotDepth, hBump, Pure.pure,
+      Svm.ExecResult.withCu]
+    rfl
+  · have hR10 : mst.regs Reg.r10 = m.getReg ⟨10, by decide⟩ := hRef.regs_eq Reg.r10 (by decide)
+    have hSet := machRefines_setReg hRef Reg.r10 (by decide) (mst.regs Reg.r10 + 4096) 0
+    refine ⟨hSet.ver_v3, ?_, hRef.loads_eq⟩
+    intro r hr
+    have h1 := hSet.regs_eq r hr
+    have hEqV : (m.setReg ⟨Reg.r10.idx.toNat, by decide⟩ (mst.regs Reg.r10 + 4096)).reg =
+        ({ reg := m.reg, pc := m.pc,
+           frames := { r6 := m.getReg ⟨6, by decide⟩, r7 := m.getReg ⟨7, by decide⟩,
+                       r8 := m.getReg ⟨8, by decide⟩, r9 := m.getReg ⟨9, by decide⟩,
+                       r10 := m.getReg ⟨10, by decide⟩, pc := m.pc } :: m.frames,
+           mem := m.mem : Svm.Machine }.setReg ⟨10, by decide⟩ (m.getReg ⟨10, by decide⟩ + 4096)).reg := by
+      simp only [Svm.Machine.setReg, hR10]; rfl
+    simpa only [Svm.Machine.advance, Svm.Machine.setPc, Svm.Machine.setFrames, Svm.Machine.getReg, hEqV] using h1
+
+/-- **Theorem 11c (`compiled_exit_callee_refines_svm_step_v3`)**:
+    In a callee frame (`m.frames = frame :: rest`), an emitted `.exit` (`opc = 0x95`) pops `frame`,
+    restores callee-saved registers `r6, r7, r8, r9, r10` from `frame`, preserves `r0` (return value)
+    and memory `m.mem`, and resumes caller execution at `frame.pc + 1`! -/
+theorem compiled_exit_callee_refines_svm_step_v3 (p : Svm.Program) (mst : MachState) (m : Svm.Machine)
+    (cu : Nat) (frame : Svm.Frame) (rest : List Svm.Frame)
+    (hRef : MachRefinesSvm p mst m)
+    (hFrames : m.frames = frame :: rest)
+    (hW : p.text[m.pc]? = some (encodeRawWord 0x95 0 0 0 0)) :
+    let m' := ((((((m.setReg ⟨6, by decide⟩ frame.r6).setReg ⟨7, by decide⟩ frame.r7).setReg
+      ⟨8, by decide⟩ frame.r8).setReg ⟨9, by decide⟩ frame.r9).setReg
+      ⟨10, by decide⟩ frame.r10).setFrames rest).setPc (frame.pc + 1)
+    let mstRet := ((((mst.setReg Reg.r6 frame.r6).setReg Reg.r7 frame.r7).setReg
+      Reg.r8 frame.r8).setReg Reg.r9 frame.r9).setReg Reg.r10 frame.r10
+    Svm.step p { toMachine := m, cu := cu + 1 } = .next { toMachine := m', cu := cu } ∧
+    m'.pc = frame.pc + 1 ∧
+    m'.frames = rest ∧
+    m'.getReg ⟨0, by decide⟩ = mst.regs Reg.r0 ∧
+    MachRefinesSvm p mstRet m' := by
+  have hVer := hRef.ver_v3
+  have hRaw := ofWord_encodeRawWord_dst0_src0_off0 0x95 0
+  have hDec := decode_v3_exit
+  have hSetStep : ∀ (st0 : MachState) (m0 : Svm.Machine) (r : LeanSVM.SBPF.Reg) (hr : r.idx.toNat < 16)
+      (v : UInt64), MachRefinesSvm p st0 m0 →
+      MachRefinesSvm p (st0.setReg r v) (m0.setReg ⟨r.idx.toNat, hr⟩ v) := by
+    intro st0 m0 r hr v hR
+    have h1 := machRefines_setReg hR r hr v 0
+    exact ⟨h1.ver_v3, h1.regs_eq, h1.loads_eq⟩
+  have hRef6  := hSetStep mst m Reg.r6 (by decide) frame.r6 hRef
+  have hRef7  := hSetStep _ _ Reg.r7 (by decide) frame.r7 hRef6
+  have hRef8  := hSetStep _ _ Reg.r8 (by decide) frame.r8 hRef7
+  have hRef9  := hSetStep _ _ Reg.r9 (by decide) frame.r9 hRef8
+  have hRef10 := hSetStep _ _ Reg.r10 (by decide) frame.r10 hRef9
+  have hRefFinal : MachRefinesSvm p
+      (((((mst.setReg Reg.r6 frame.r6).setReg Reg.r7 frame.r7).setReg
+        Reg.r8 frame.r8).setReg Reg.r9 frame.r9).setReg Reg.r10 frame.r10)
+      (((((((m.setReg ⟨6, by decide⟩ frame.r6).setReg ⟨7, by decide⟩ frame.r7).setReg
+        ⟨8, by decide⟩ frame.r8).setReg ⟨9, by decide⟩ frame.r9).setReg
+        ⟨10, by decide⟩ frame.r10).setFrames rest).setPc (frame.pc + 1)) :=
+    ⟨hRef10.ver_v3, hRef10.regs_eq, hRef10.loads_eq⟩
+  refine ⟨?_, rfl, rfl, ?_, hRefFinal⟩
+  · unfold Svm.step; dsimp only
+    rw [hW]; dsimp only
+    rw [hVer, hRaw, hDec]; dsimp only
+    simp only [Svm.exec, hFrames, Svm.ExecResult.withCu]
+    rfl
+  · have h0 := (hRefFinal.regs_eq Reg.r0 (by decide)).symm
+    have hM0 : (((((mst.setReg Reg.r6 frame.r6).setReg Reg.r7 frame.r7).setReg
+        Reg.r8 frame.r8).setReg Reg.r9 frame.r9).setReg Reg.r10 frame.r10).regs Reg.r0 = mst.regs Reg.r0 := by
+      simp [MachState.setReg, Reg.r0, Reg.r6, Reg.r7, Reg.r8, Reg.r9, Reg.r10]
+    exact h0.trans hM0
+
+/-- **Theorem 11d (`svm_step_syscall_preserves_run`)**:
+    Stepping a syscall instruction in `Svm.step` whose host handler `h` succeeds with `.ok s'' env'`
+    advances `Svm.run` directly to `{ s'' with cu := min s''.cu cu }` with updated environment `env'`! -/
+theorem svm_step_syscall_preserves_run {σ : Type} (p : Svm.Program) (h : Svm.SyscallHandler σ)
+    (m : Svm.Machine) (cu : Nat) (key : Svm.U32) (s'' : Svm.VmState) (env env' : σ)
+    (hStep : Svm.step p { toMachine := m, cu := cu + 1 } = .syscall key { toMachine := m.advance, cu := cu })
+    (hCall : h key { toMachine := m.advance, cu := cu } env = .ok s'' env') :
+    Svm.run p h { toMachine := m, cu := cu + 1 } env =
+      Svm.run p h { s'' with cu := min s''.cu cu } env' := by
+  have hStepFuel : ∀ (k : Nat), Svm.runFuel p h (k + 1) { toMachine := m, cu := cu + 1 } env =
+      Svm.runFuel p h k { s'' with cu := min s''.cu cu } env' := by
+    intro k; simp only [Svm.runFuel, hStep, hCall]
+  have hLhs : Svm.run p h { toMachine := m, cu := cu + 1 } env =
+      Svm.runFuel p h (cu + 1) { s'' with cu := min s''.cu cu } env' :=
+    hStepFuel (cu + 1)
+  exact hLhs.trans (Svm.runFuel_eq_run p h (cu + 1) { s'' with cu := min s''.cu cu } env' (by simp only; omega))
 
 /-! ### 5. Direct Bridge From `LeanSVM.Compiler.Proofs` to `Svm.run` (`v3`) -/
 

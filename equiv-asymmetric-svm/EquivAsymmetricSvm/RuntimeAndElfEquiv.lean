@@ -8,7 +8,6 @@
   3. Bit-exact memory load/store equivalence (`LeanSVM.memReadU32`, `LeanSVM.memReadU64`,
      `LeanSVM.memWriteU8` ↔ `Svm.Memory.load` / `Svm.Memory.store`).
 -/
-import Std.Tactic.BVDecide
 import LeanSVM.SBPF.ELF
 import LeanSVM.Runtime
 import Svm.Spec.Loader.Elf
@@ -338,19 +337,65 @@ theorem verifyInstr_v3_accepts_exit (p : Svm.Program) (i : Nat)
 
 /-! ### 3. Bit-Exact Memory Load & Store Equivalence (`LeanSVM.Runtime` ↔ `Svm.Memory`) -/
 
+private theorem nat_lor_shift_add_re (a b k : Nat) (ha : a < 2 ^ k) :
+    (a ||| (b <<< k)) = a + b * 2 ^ k := by
+  have hsh : b <<< k = b * 2 ^ k := Nat.shiftLeft_eq b k
+  rw [hsh]
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_or]
+  by_cases hik : i < k
+  · have hpow : 2 ^ k = 2 ^ i * 2 ^ (k - i) := by rw [← Nat.pow_add, Nat.add_sub_cancel' (Nat.le_of_lt hik)]
+    obtain ⟨m, hm⟩ : ∃ m, k - i = m + 1 := ⟨k - i - 1, by omega⟩
+    have hdiv1 : (a + b * 2 ^ k) / 2 ^ i = a / 2 ^ i + b * 2 ^ (k - i) := by
+      have hre : b * 2 ^ k = (b * 2 ^ (k - i)) * 2 ^ i := by
+        rw [hpow]; ac_rfl
+      rw [hre, Nat.add_mul_div_right _ _ (Nat.pow_pos (by omega))]
+    have hdiv2 : (b * 2 ^ k) / 2 ^ i = b * 2 ^ (k - i) := by
+      have hre : b * 2 ^ k = (b * 2 ^ (k - i)) * 2 ^ i := by
+        rw [hpow]; ac_rfl
+      rw [hre, Nat.mul_div_cancel _ (Nat.pow_pos (by omega))]
+    have hmod1 : (a / 2 ^ i + b * 2 ^ (k - i)) % 2 = (a / 2 ^ i) % 2 := by
+      rw [hm, Nat.pow_succ, ← Nat.mul_assoc, Nat.add_mul_mod_self_right]
+    have hmod2 : (b * 2 ^ (k - i)) % 2 = 0 := by
+      rw [hm, Nat.pow_succ, ← Nat.mul_assoc, Nat.mul_mod_left]
+    rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq,
+        Nat.testBit_eq_decide_div_mod_eq, hdiv1, hdiv2, hmod1, hmod2]
+    simp
+  · have hge : k ≤ i := Nat.le_of_not_lt hik
+    have hpow : 2 ^ i = 2 ^ k * 2 ^ (i - k) := by rw [← Nat.pow_add, Nat.add_sub_cancel' hge]
+    have ha0 : a.testBit i = false :=
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le ha (Nat.pow_le_pow_right (by omega) hge))
+    have hmul : (b * 2 ^ k).testBit i = b.testBit (i - k) := by
+      rw [← Nat.shiftLeft_eq, Nat.testBit_shiftLeft]; simp [hge]
+    have hdiv : (a + b * 2 ^ k) / 2 ^ i = b / 2 ^ (i - k) := by
+      rw [hpow, ← Nat.div_div_eq_div_mul, Nat.add_mul_div_right _ _ (Nat.pow_pos (by omega)),
+          Nat.div_eq_of_lt ha, Nat.zero_add]
+    rw [ha0, hmul, Bool.false_or, Nat.testBit_eq_decide_div_mod_eq,
+        Nat.testBit_eq_decide_div_mod_eq, hdiv]
+
 private theorem u8_combine4_eq_loadLE_u32 (b0 b1 b2 b3 : UInt8) :
     (b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)) =
       (UInt64.ofNat (b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat + 256 * 0))))).toUInt32 := by
   have h0 := b0.toNat_lt; have h1 := b1.toNat_lt; have h2 := b2.toNat_lt; have h3 := b3.toNat_lt
-  have hEq : (b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)) =
-      b0.toUInt32 + b1.toUInt32 * 256 + b2.toUInt32 * 65536 + b3.toUInt32 * 16777216 := by
-    bv_decide
-  rw [hEq]
+  have hSh32 : ∀ (b : UInt8) (k : UInt32), k.toNat ≤ 24 → (b.toUInt32 <<< k).toNat = b.toNat <<< k.toNat := by
+    intro b k hk
+    rw [UInt32.toNat_shiftLeft, UInt8.toNat_toUInt32, Nat.mod_eq_of_lt (show k.toNat < 32 by omega), Nat.shiftLeft_eq]
+    have hlt : b.toNat * 2 ^ k.toNat < 2 ^ 32 := by
+      have hb := b.toNat_lt
+      have hp : 2 ^ k.toNat ≤ 2 ^ 24 := Nat.pow_le_pow_right (by omega) hk
+      exact Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_right hb (Nat.pow_pos (by omega))) (by
+        have : 256 * 2 ^ 24 = 2 ^ 32 := by decide
+        omega)
+    rw [Nat.mod_eq_of_lt hlt, ← Nat.shiftLeft_eq]
   apply UInt32.toNat_inj.mp
-  simp only [UInt32.toNat_add, UInt32.toNat_mul, UInt8.toNat_toUInt32, UInt64.toNat_toUInt32]
-  change (((b0.toNat + b1.toNat * 256 % 4294967296) % 4294967296 + b2.toNat * 65536 % 4294967296) %
-          4294967296 + b3.toNat * 16777216 % 4294967296) % 4294967296 =
-    (b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat + 256 * 0)))) % 18446744073709551616 % 4294967296
+  simp only [UInt32.toNat_or, UInt8.toNat_toUInt32, UInt64.toNat_toUInt32]
+  rw [hSh32 b1 8 (by decide), hSh32 b2 16 (by decide), hSh32 b3 24 (by decide)]
+  change (((b0.toNat ||| (b1.toNat <<< 8)) ||| (b2.toNat <<< 16)) ||| (b3.toNat <<< 24)) =
+    (b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat + 256 * 0)))) % 2 ^ 64 % 2 ^ 32
+  rw [nat_lor_shift_add_re _ _ 8 (by omega)]
+  rw [nat_lor_shift_add_re _ _ 16 (by omega)]
+  rw [nat_lor_shift_add_re _ _ 24 (by omega)]
   omega
 
 private theorem u8_combine8_eq_loadLE64 (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) :
@@ -361,26 +406,24 @@ private theorem u8_combine8_eq_loadLE64 (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) :
       (b4.toNat + 256 * (b5.toNat + 256 * (b6.toNat + 256 * (b7.toNat + 256 * 0)))))))) := by
   have h0 := b0.toNat_lt; have h1 := b1.toNat_lt; have h2 := b2.toNat_lt; have h3 := b3.toNat_lt
   have h4 := b4.toNat_lt; have h5 := b5.toNat_lt; have h6 := b6.toNat_lt; have h7 := b7.toNat_lt
-  have hBv :
-    ((b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)).toUInt64 |||
-     ((b4.toUInt32 ||| (b5.toUInt32 <<< 8) ||| (b6.toUInt32 <<< 16) ||| (b7.toUInt32 <<< 24)).toUInt64 <<< 32)) =
-    b0.toUInt64 + b1.toUInt64 * 256 + b2.toUInt64 * 65536 + b3.toUInt64 * 16777216 +
-    b4.toUInt64 * 4294967296 + b5.toUInt64 * 1099511627776 +
-    b6.toUInt64 * 281474976710656 + b7.toUInt64 * 72057594037927936 := by
-    bv_decide
-  rw [hBv]
+  have hlo := congrArg UInt32.toNat (u8_combine4_eq_loadLE_u32 b0 b1 b2 b3)
+  have hhi := congrArg UInt32.toNat (u8_combine4_eq_loadLE_u32 b4 b5 b6 b7)
+  simp only [UInt64.toNat_toUInt32] at hlo hhi
   apply UInt64.toNat_inj.mp
-  simp only [UInt64.toNat_add, UInt64.toNat_mul, UInt8.toNat_toUInt64, UInt64.toNat_ofNat]
-  change (((((((b0.toNat + b1.toNat * 256 % 18446744073709551616) % 18446744073709551616 +
-    b2.toNat * 65536 % 18446744073709551616) % 18446744073709551616 +
-    b3.toNat * 16777216 % 18446744073709551616) % 18446744073709551616 +
-    b4.toNat * 4294967296 % 18446744073709551616) % 18446744073709551616 +
-    b5.toNat * 1099511627776 % 18446744073709551616) % 18446744073709551616 +
-    b6.toNat * 281474976710656 % 18446744073709551616) % 18446744073709551616 +
-    b7.toNat * 72057594037927936 % 18446744073709551616) % 18446744073709551616 =
+  rw [UInt64.toNat_or, UInt64.toNat_shiftLeft, UInt32.toNat_toUInt64, UInt32.toNat_toUInt64]
+  rw [hlo, hhi]
+  have hloLt : b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat + 256 * 0))) < 2 ^ 32 := by omega
+  have hhiLt : b4.toNat + 256 * (b5.toNat + 256 * (b6.toNat + 256 * (b7.toNat + 256 * 0))) < 2 ^ 32 := by omega
+  change ((b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat + 256 * 0)))) % 2 ^ 64 % 2 ^ 32) |||
+    (((b4.toNat + 256 * (b5.toNat + 256 * (b6.toNat + 256 * (b7.toNat + 256 * 0)))) % 2 ^ 64 % 2 ^ 32) <<< 32 % 2 ^ 64) =
     (b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat + 256 *
-      (b4.toNat + 256 * (b5.toNat + 256 * (b6.toNat + 256 * (b7.toNat + 256 * 0)))))))) %
-      18446744073709551616
+      (b4.toNat + 256 * (b5.toNat + 256 * (b6.toNat + 256 * (b7.toNat + 256 * 0)))))))) % 2 ^ 64
+  have hloEq : (b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat + 256 * 0)))) % 2 ^ 64 % 2 ^ 32 =
+      b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat + 256 * 0))) := by omega
+  have hhiEq : (b4.toNat + 256 * (b5.toNat + 256 * (b6.toNat + 256 * (b7.toNat + 256 * 0)))) % 2 ^ 64 % 2 ^ 32 =
+      b4.toNat + 256 * (b5.toNat + 256 * (b6.toNat + 256 * (b7.toNat + 256 * 0))) := by omega
+  rw [hloEq, hhiEq, Nat.shiftLeft_eq, Nat.mod_eq_of_lt (by omega : _ < 2 ^ 64), ← Nat.shiftLeft_eq,
+      nat_lor_shift_add_re _ _ 32 hloLt]
   omega
 
 /-- **Theorem 7 (`leanSvm_memReadU32_eq_svm_load`)**:
@@ -414,13 +457,13 @@ theorem leanSvm_memReadU64_eq_svm_load (mem : UInt64 → UInt8) (m : Svm.Memory)
   have h3 : mem (addr + 3) = (m.bytes l.region).get! (l.off + 3) := hBytes 3 (by omega)
   have h4 : mem (addr + 4) = (m.bytes l.region).get! (l.off + 4) := hBytes 4 (by omega)
   have h5 : mem (addr + 4 + 1) = (m.bytes l.region).get! (l.off + 5) := by
-    have hA : addr + 4 + 1 = addr + 5 := by bv_decide
+    have hA : addr + 4 + 1 = addr + 5 := by rw [UInt64.add_assoc]; rfl
     rw [hA]; exact hBytes 5 (by omega)
   have h6 : mem (addr + 4 + 2) = (m.bytes l.region).get! (l.off + 6) := by
-    have hA : addr + 4 + 2 = addr + 6 := by bv_decide
+    have hA : addr + 4 + 2 = addr + 6 := by rw [UInt64.add_assoc]; rfl
     rw [hA]; exact hBytes 6 (by omega)
   have h7 : mem (addr + 4 + 3) = (m.bytes l.region).get! (l.off + 7) := by
-    have hA : addr + 4 + 3 = addr + 7 := by bv_decide
+    have hA : addr + 4 + 3 = addr + 7 := by rw [UInt64.add_assoc]; rfl
     rw [hA]; exact hBytes 7 (by omega)
   unfold LeanSVM.memReadU64 LeanSVM.memReadU32 Svm.Memory.load Svm.loadLE64
   simp only [Svm.loadLE, Nat.add_assoc]

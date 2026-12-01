@@ -8,7 +8,6 @@
 
   Zero external dependencies, 0 `sorry`, 0 custom axioms.
 -/
-import Std.Tactic.BVDecide
 import LeanSVM.Compiler.IR
 import LeanSVM.Compiler.Lower
 import LeanSVM.Compiler.Validate
@@ -843,6 +842,18 @@ private theorem findBlock_of_ids_eq (blocks : Array Block)
         exact ih (k + 1) (by omega) (by omega) (by omega)
   simpa using hAux 0 (Nat.zero_le _) (Nat.zero_le _)
 
+private theorem u64_and63_eq_mod64_lp (b : UInt64) : (b &&& 63) = b % 64 := by
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_and, UInt64.toNat_mod]
+  change b.toNat &&& (2 ^ 6 - 1) = b.toNat % 2 ^ 6
+  exact Nat.and_two_pow_sub_one_eq_mod b.toNat 6
+
+private theorem u32_and31_eq_mod32_lp (b : UInt32) : (b &&& 31) = b % 32 := by
+  apply UInt32.toNat_inj.mp
+  rw [UInt32.toNat_and, UInt32.toNat_mod]
+  change b.toNat &&& (2 ^ 5 - 1) = b.toNat % 2 ^ 5
+  exact Nat.and_two_pow_sub_one_eq_mod b.toNat 5
+
 private theorem evalBinOp_u64_exact (a b : UInt64) :
     evalBinOp .add64 a b = a + b ∧
     evalBinOp .sub64 a b = a - b ∧
@@ -853,10 +864,14 @@ private theorem evalBinOp_u64_exact (a b : UInt64) :
     evalBinOp .lsh64 a b = a <<< b ∧
     evalBinOp .rsh64 a b = a >>> b := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
-  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]
-    bv_decide
-  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]
-    bv_decide
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte, u64_and63_eq_mod64_lp]
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_shiftLeft, UInt64.toNat_shiftLeft, UInt64.toNat_mod]
+    simp only [UInt64.toNat_ofNat, Nat.mod_eq_of_lt (show 64 < 2 ^ 64 by decide), Nat.mod_mod]
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte, u64_and63_eq_mod64_lp]
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_shiftRight, UInt64.toNat_shiftRight, UInt64.toNat_mod]
+    simp only [UInt64.toNat_ofNat, Nat.mod_eq_of_lt (show 64 < 2 ^ 64 by decide), Nat.mod_mod]
 
 private theorem evalBinOp_u32_exact (a b : UInt32) :
     evalBinOp .add32 a.toUInt64 b.toUInt64 = (a + b).toUInt64 ∧
@@ -867,31 +882,80 @@ private theorem evalBinOp_u32_exact (a b : UInt32) :
     evalBinOp .xor32 a.toUInt64 b.toUInt64 = (a ^^^ b).toUInt64 ∧
     evalBinOp .lsh32 a.toUInt64 b.toUInt64 = (a <<< b).toUInt64 ∧
     evalBinOp .rsh32 a.toUInt64 b.toUInt64 = (a >>> b).toUInt64 := by
-  have hId : ∀ x : UInt32, x.toUInt64.toUInt32 = x := by intro x; bv_decide
+  have hId : ∀ x : UInt32, x.toUInt64.toUInt32 = x := fun x => by
+    apply UInt32.toNat_inj.mp
+    rw [UInt64.toNat_toUInt32, UInt32.toNat_toUInt64]
+    exact Nat.mod_eq_of_lt x.toNat_lt
   refine ⟨by simp [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu32, hId],
           by simp [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu32, hId],
           by simp [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu32, hId],
           by simp [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu32, hId],
           by simp [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu32, hId],
           by simp [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu32, hId], ?_, ?_⟩
-  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu32, ↓reduceIte, hId]; bv_decide
-  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu32, ↓reduceIte, hId]; bv_decide
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu32, ↓reduceIte, hId, u32_and31_eq_mod32_lp]
+    congr 1; apply UInt32.toNat_inj.mp
+    rw [UInt32.toNat_shiftLeft, UInt32.toNat_shiftLeft, UInt32.toNat_mod]
+    simp only [UInt32.toNat_ofNat, Nat.mod_eq_of_lt (show 32 < 2 ^ 32 by decide), Nat.mod_mod]
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu32, ↓reduceIte, hId, u32_and31_eq_mod32_lp]
+    congr 1; apply UInt32.toNat_inj.mp
+    rw [UInt32.toNat_shiftRight, UInt32.toNat_shiftRight, UInt32.toNat_mod]
+    simp only [UInt32.toNat_ofNat, Nat.mod_eq_of_lt (show 32 < 2 ^ 32 by decide), Nat.mod_mod]
 
 private theorem masked_u16_ops_exact (a b : UInt16) :
     (evalBinOp .add64 a.toUInt64 b.toUInt64 &&& 0xFFFF) = (a + b).toUInt64 ∧
     (evalBinOp .sub64 a.toUInt64 b.toUInt64 &&& 0xFFFF) = (a - b).toUInt64 ∧
     (evalBinOp .mul64 a.toUInt64 b.toUInt64 &&& 0xFFFF) = (a * b).toUInt64 := by
-  refine ⟨by simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]; bv_decide,
-          by simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]; bv_decide,
-          by simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]; bv_decide⟩
+  have ha := a.toNat_lt; have hb := b.toNat_lt
+  have hMask : ∀ x : UInt64, (x &&& 0xFFFF).toNat = x.toNat % 65536 := fun x => by
+    rw [UInt64.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod x.toNat 16
+  refine ⟨?_, ?_, ?_⟩
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]
+    apply UInt64.toNat_inj.mp
+    rw [hMask, UInt64.toNat_add, UInt16.toNat_toUInt64, UInt16.toNat_toUInt64,
+        UInt16.toNat_toUInt64, UInt16.toNat_add]
+    change (a.toNat + b.toNat) % 2 ^ 64 % 65536 = (a.toNat + b.toNat) % 65536
+    omega
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]
+    apply UInt64.toNat_inj.mp
+    rw [hMask, UInt64.toNat_sub, UInt16.toNat_toUInt64, UInt16.toNat_toUInt64,
+        UInt16.toNat_toUInt64, UInt16.toNat_sub]
+    change (2 ^ 64 - b.toNat + a.toNat) % 2 ^ 64 % 65536 = (65536 - b.toNat + a.toNat) % 65536
+    omega
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]
+    apply UInt64.toNat_inj.mp
+    rw [hMask, UInt64.toNat_mul, UInt16.toNat_toUInt64, UInt16.toNat_toUInt64,
+        UInt16.toNat_toUInt64, UInt16.toNat_mul]
+    have hlt : a.toNat * b.toNat < 2 ^ 64 := Nat.lt_trans (Nat.mul_lt_mul_of_lt_of_lt ha hb) (by decide)
+    change (a.toNat * b.toNat) % 2 ^ 64 % 65536 = (a.toNat * b.toNat) % 65536
+    rw [Nat.mod_eq_of_lt hlt]
 
 private theorem masked_u8_ops_exact (a b : UInt8) :
     (evalBinOp .add64 a.toUInt64 b.toUInt64 &&& 0xFF) = (a + b).toUInt64 ∧
     (evalBinOp .sub64 a.toUInt64 b.toUInt64 &&& 0xFF) = (a - b).toUInt64 ∧
     (evalBinOp .mul64 a.toUInt64 b.toUInt64 &&& 0xFF) = (a * b).toUInt64 := by
-  refine ⟨by simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]; bv_decide,
-          by simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]; bv_decide,
-          by simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]; bv_decide⟩
+  have ha := a.toNat_lt; have hb := b.toNat_lt
+  have hMask : ∀ x : UInt64, (x &&& 0xFF).toNat = x.toNat % 256 := fun x => by
+    rw [UInt64.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod x.toNat 8
+  refine ⟨?_, ?_, ?_⟩
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]
+    apply UInt64.toNat_inj.mp
+    rw [hMask, UInt64.toNat_add, UInt8.toNat_toUInt64, UInt8.toNat_toUInt64,
+        UInt8.toNat_toUInt64, UInt8.toNat_add]
+    change (a.toNat + b.toNat) % 2 ^ 64 % 256 = (a.toNat + b.toNat) % 256
+    omega
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]
+    apply UInt64.toNat_inj.mp
+    rw [hMask, UInt64.toNat_sub, UInt8.toNat_toUInt64, UInt8.toNat_toUInt64,
+        UInt8.toNat_toUInt64, UInt8.toNat_sub]
+    change (2 ^ 64 - b.toNat + a.toNat) % 2 ^ 64 % 256 = (256 - b.toNat + a.toNat) % 256
+    omega
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte]
+    apply UInt64.toNat_inj.mp
+    rw [hMask, UInt64.toNat_mul, UInt8.toNat_toUInt64, UInt8.toNat_toUInt64,
+        UInt8.toNat_toUInt64, UInt8.toNat_mul]
+    have hlt : a.toNat * b.toNat < 2 ^ 64 := Nat.lt_trans (Nat.mul_lt_mul_of_lt_of_lt ha hb) (by decide)
+    change (a.toNat * b.toNat) % 2 ^ 64 % 256 = (a.toNat * b.toNat) % 256
+    rw [Nat.mod_eq_of_lt hlt]
 
 /-- **THEOREM (`lowerBinScalar_sound`)**:
     Directly on production `Lower.lowerBinScalar`:
@@ -1412,14 +1476,37 @@ theorem lowerSaturatingSub_sound :
       simp [st2, st1, h1, h2]
 
 private theorem u64_and_ffff_ffff_eq (x : UInt64) : (x &&& 0xFFFFFFFF) = x.toUInt32.toUInt64 := by
-  bv_decide
-private theorem u32_div_zero_eq (a : UInt32) : a / 0 = 0 := by bv_decide
-private theorem u32_mod_zero_eq (a : UInt32) : a % 0 = a := by bv_decide
-private theorem u64_div_zero_eq (a : UInt64) : a / 0 = 0 := by bv_decide
-private theorem u64_mod_zero_eq (a : UInt64) : a % 0 = a := by bv_decide
-private theorem u64_toUInt32_mask (x : UInt64) : (x &&& 0xFFFFFFFF).toUInt32 = x.toUInt32 := by bv_decide
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_and, UInt32.toNat_toUInt64, UInt64.toNat_toUInt32]
+  exact Nat.and_two_pow_sub_one_eq_mod x.toNat 32
+
+private theorem u32_div_zero_eq (a : UInt32) : a / 0 = 0 := by
+  apply UInt32.toNat_inj.mp; simp
+
+private theorem u32_mod_zero_eq (a : UInt32) : a % 0 = a := by
+  apply UInt32.toNat_inj.mp; simp
+
+private theorem u64_div_zero_eq (a : UInt64) : a / 0 = 0 := by
+  apply UInt64.toNat_inj.mp; simp
+
+private theorem u64_mod_zero_eq (a : UInt64) : a % 0 = a := by
+  apply UInt64.toNat_inj.mp; simp
+
+private theorem u64_toUInt32_mask (x : UInt64) : (x &&& 0xFFFFFFFF).toUInt32 = x.toUInt32 := by
+  rw [u64_and_ffff_ffff_eq]
+  apply UInt32.toNat_inj.mp
+  rw [UInt64.toNat_toUInt32, UInt32.toNat_toUInt64]
+  exact Nat.mod_eq_of_lt x.toUInt32.toNat_lt
+
 private theorem u64_toUInt32_eq_zero_iff (x : UInt64) : ((x &&& 0xFFFFFFFF) == 0) = (x.toUInt32 == 0) := by
-  bv_decide
+  rw [u64_and_ffff_ffff_eq]
+  by_cases h : x.toUInt32 = 0
+  · simp [h]
+  · have h64 : x.toUInt32.toUInt64 ≠ 0 := fun h0 => h (by
+      apply UInt32.toNat_inj.mp
+      have := congrArg UInt64.toNat h0
+      simpa [UInt32.toNat_toUInt64] using this)
+    rw [beq_false_of_ne h64, beq_false_of_ne h]
 
 /-- **THEOREM (`lowerDivModScalar_64_sound`)**:
     Directly on production `Lower.lowerDivModScalar` for `.div64` and `.mod64`:

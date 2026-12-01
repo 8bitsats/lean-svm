@@ -1,4 +1,3 @@
-import Std.Tactic.BVDecide
 import LeanSVM.SBPF.ISA
 import Svm.Spec.Sbpf.Decode
 import Svm.Spec.Sbpf.Murmur3
@@ -151,6 +150,125 @@ private theorem ofWord_eq_of_fields (w : UInt64) (opc dst src : UInt8) (off : In
   · apply Fin.ext; dsimp only; rw [hDst]; exact UInt8.toNat_toUInt64 dst
   · apply Fin.ext; dsimp only; rw [hSrc]; exact UInt8.toNat_toUInt64 src
 
+private theorem nat_lor_shift_eq_add (a b k : Nat) (ha : a < 2 ^ k) :
+    (a ||| (b <<< k)) = a + b * 2 ^ k := by
+  have hsh : b <<< k = b * 2 ^ k := Nat.shiftLeft_eq b k
+  rw [hsh]
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_or]
+  by_cases hik : i < k
+  · have hpow : 2 ^ k = 2 ^ i * 2 ^ (k - i) := by rw [← Nat.pow_add, Nat.add_sub_cancel' (Nat.le_of_lt hik)]
+    obtain ⟨m, hm⟩ : ∃ m, k - i = m + 1 := ⟨k - i - 1, by omega⟩
+    have hdiv1 : (a + b * 2 ^ k) / 2 ^ i = a / 2 ^ i + b * 2 ^ (k - i) := by
+      have hre : b * 2 ^ k = (b * 2 ^ (k - i)) * 2 ^ i := by
+        rw [hpow]; ac_rfl
+      rw [hre, Nat.add_mul_div_right _ _ (Nat.pow_pos (by omega))]
+    have hdiv2 : (b * 2 ^ k) / 2 ^ i = b * 2 ^ (k - i) := by
+      have hre : b * 2 ^ k = (b * 2 ^ (k - i)) * 2 ^ i := by
+        rw [hpow]; ac_rfl
+      rw [hre, Nat.mul_div_cancel _ (Nat.pow_pos (by omega))]
+    have hmod1 : (a / 2 ^ i + b * 2 ^ (k - i)) % 2 = (a / 2 ^ i) % 2 := by
+      rw [hm, Nat.pow_succ, ← Nat.mul_assoc, Nat.add_mul_mod_self_right]
+    have hmod2 : (b * 2 ^ (k - i)) % 2 = 0 := by
+      rw [hm, Nat.pow_succ, ← Nat.mul_assoc, Nat.mul_mod_left]
+    rw [Nat.testBit_eq_decide_div_mod_eq, Nat.testBit_eq_decide_div_mod_eq,
+        Nat.testBit_eq_decide_div_mod_eq, hdiv1, hdiv2, hmod1, hmod2]
+    simp
+  · have hge : k ≤ i := Nat.le_of_not_lt hik
+    have hpow : 2 ^ i = 2 ^ k * 2 ^ (i - k) := by rw [← Nat.pow_add, Nat.add_sub_cancel' hge]
+    have ha0 : a.testBit i = false :=
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le ha (Nat.pow_le_pow_right (by omega) hge))
+    have hmul : (b * 2 ^ k).testBit i = b.testBit (i - k) := by
+      rw [← Nat.shiftLeft_eq, Nat.testBit_shiftLeft]; simp [hge]
+    have hdiv : (a + b * 2 ^ k) / 2 ^ i = b / 2 ^ (i - k) := by
+      rw [hpow, ← Nat.div_div_eq_div_mul, Nat.add_mul_div_right _ _ (Nat.pow_pos (by omega)),
+          Nat.div_eq_of_lt ha, Nat.zero_add]
+    rw [ha0, hmul, Bool.false_or, Nat.testBit_eq_decide_div_mod_eq,
+        Nat.testBit_eq_decide_div_mod_eq, hdiv]
+
+private theorem encodeRawWord_toNat (opc dst src : UInt8) (off : Int16) (imm : UInt32)
+    (hd : dst.toNat < 16) (hs : src.toNat < 16) :
+    (encodeRawWord opc dst src off imm).toNat =
+      opc.toNat + 256 * (dst.toNat + 16 * src.toNat) +
+      65536 * off.toUInt16.toNat + 4294967296 * imm.toNat := by
+  have hopc := opc.toNat_lt
+  have hoff := off.toUInt16.toNat_lt
+  have himm := imm.toNat_lt
+  have hregs : (((src &&& 0x0F) <<< 4) ||| (dst &&& 0x0F) : UInt8).toNat =
+      dst.toNat + 16 * src.toNat := by
+    have hs1 : (src &&& 0x0F).toNat = src.toNat := by
+      rw [UInt8.toNat_and]; change src.toNat &&& (2 ^ 4 - 1) = src.toNat
+      rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt hs]
+    have hd1 : (dst &&& 0x0F).toNat = dst.toNat := by
+      rw [UInt8.toNat_and]; change dst.toNat &&& (2 ^ 4 - 1) = dst.toNat
+      rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt hd]
+    rw [UInt8.toNat_or, UInt8.toNat_shiftLeft, hs1, hd1]
+    have h4 : ((4 : UInt8).toNat % 8) = 4 := rfl
+    rw [h4, Nat.shiftLeft_eq]
+    have hlt256 : src.toNat * 2 ^ 4 < 256 := by omega
+    rw [Nat.mod_eq_of_lt hlt256, Nat.or_comm, ← Nat.shiftLeft_eq, nat_lor_shift_eq_add _ _ 4 hd]
+    omega
+  have hSh : ∀ (b : UInt8) (k : UInt64), k.toNat ≤ 56 → (b.toUInt64 <<< k).toNat = b.toNat <<< k.toNat := by
+    intro b k hk
+    rw [UInt64.toNat_shiftLeft, UInt8.toNat_toUInt64, Nat.mod_eq_of_lt (show k.toNat < 64 by omega), Nat.shiftLeft_eq]
+    have hlt : b.toNat * 2 ^ k.toNat < 2 ^ 64 := by
+      have hb := b.toNat_lt
+      have hp : 2 ^ k.toNat ≤ 2 ^ 56 := Nat.pow_le_pow_right (by omega) hk
+      exact Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_right hb (Nat.pow_pos (by omega))) (by
+        have : 256 * 2 ^ 56 = 2 ^ 64 := by decide
+        omega)
+    rw [Nat.mod_eq_of_lt hlt, ← Nat.shiftLeft_eq]
+  have hB16_0 : (off.toUInt16 &&& 0xFF).toUInt8.toNat = off.toUInt16.toNat % 256 := by
+    rw [UInt16.toNat_toUInt8, UInt16.toNat_and]
+    change (off.toUInt16.toNat &&& (2 ^ 8 - 1)) % 256 = _
+    rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod]
+  have hB16_1 : ((off.toUInt16 >>> 8) &&& 0xFF).toUInt8.toNat = off.toUInt16.toNat / 256 := by
+    rw [UInt16.toNat_toUInt8, UInt16.toNat_and, UInt16.toNat_shiftRight]
+    have h8 : (8 : UInt16).toNat % 16 = 8 := rfl
+    rw [h8, Nat.shiftRight_eq_div_pow]
+    change ((off.toUInt16.toNat / 256) &&& (2 ^ 8 - 1)) % 256 = _
+    rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+  have hB32_0 : (imm &&& 0xFF).toUInt8.toNat = imm.toNat % 256 := by
+    rw [UInt32.toNat_toUInt8, UInt32.toNat_and]
+    change (imm.toNat &&& (2 ^ 8 - 1)) % 256 = _
+    rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod]
+  have hB32_1 : ((imm >>> 8) &&& 0xFF).toUInt8.toNat = (imm.toNat / 256) % 256 := by
+    rw [UInt32.toNat_toUInt8, UInt32.toNat_and, UInt32.toNat_shiftRight]
+    have h8 : (8 : UInt32).toNat % 32 = 8 := rfl
+    rw [h8, Nat.shiftRight_eq_div_pow]
+    change ((imm.toNat / 256) &&& (2 ^ 8 - 1)) % 256 = _
+    rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod]
+  have hB32_2 : ((imm >>> 16) &&& 0xFF).toUInt8.toNat = (imm.toNat / 65536) % 256 := by
+    rw [UInt32.toNat_toUInt8, UInt32.toNat_and, UInt32.toNat_shiftRight]
+    have h16 : (16 : UInt32).toNat % 32 = 16 := rfl
+    rw [h16, Nat.shiftRight_eq_div_pow]
+    change ((imm.toNat / 65536) &&& (2 ^ 8 - 1)) % 256 = _
+    rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_mod]
+  have hB32_3 : ((imm >>> 24) &&& 0xFF).toUInt8.toNat = imm.toNat / 16777216 := by
+    rw [UInt32.toNat_toUInt8, UInt32.toNat_and, UInt32.toNat_shiftRight]
+    have h24 : (24 : UInt32).toNat % 32 = 24 := rfl
+    rw [h24, Nat.shiftRight_eq_div_pow]
+    change ((imm.toNat / 16777216) &&& (2 ^ 8 - 1)) % 256 = _
+    rw [Nat.and_two_pow_sub_one_eq_mod, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+  unfold encodeRawWord
+  dsimp only
+  simp only [UInt64.toNat_or, UInt8.toNat_toUInt64]
+  rw [hSh _ 8 (by decide), hSh _ 16 (by decide), hSh _ 24 (by decide),
+      hSh _ 32 (by decide), hSh _ 40 (by decide), hSh _ 48 (by decide), hSh _ 56 (by decide)]
+  rw [hregs, hB16_0, hB16_1, hB32_0, hB32_1, hB32_2, hB32_3]
+  change (((((((opc.toNat ||| ((dst.toNat + 16 * src.toNat) <<< 8)) ||| ((off.toUInt16.toNat % 256) <<< 16)) |||
+    ((off.toUInt16.toNat / 256) <<< 24)) ||| ((imm.toNat % 256) <<< 32)) ||| (((imm.toNat / 256) % 256) <<< 40)) |||
+    (((imm.toNat / 65536) % 256) <<< 48)) ||| ((imm.toNat / 16777216) <<< 56)) = _
+  rw [nat_lor_shift_eq_add _ _ 8 (by omega)]
+  rw [nat_lor_shift_eq_add _ _ 16 (by omega)]
+  rw [nat_lor_shift_eq_add _ _ 24 (by omega)]
+  rw [nat_lor_shift_eq_add _ _ 32 (by omega)]
+  rw [nat_lor_shift_eq_add _ _ 40 (by omega)]
+  rw [nat_lor_shift_eq_add _ _ 48 (by omega)]
+  rw [nat_lor_shift_eq_add _ _ 56 (by omega)]
+  omega
+
 /-- **Theorem 2 (`ofWord_encodeRawWord_exact`)**:
     `asymmetric-research/lean-svm`'s `Svm.RawInstr.ofWord` recovers EVERY field
     (`opc`, `dst`, `src`, `off`, `imm`) from `encodeRawWord` bit-for-bit! -/
@@ -162,14 +280,29 @@ theorem ofWord_encodeRawWord_exact (opc dst src : UInt8) (off : Int16) (imm : UI
         src := ⟨src.toNat, hs⟩
         off := off.toUInt16
         imm := imm } := by
-  have hd16 : dst < 16 := hd
-  have hs16 : src < 16 := hs
+  have hw := encodeRawWord_toNat opc dst src off imm hd hs
+  have hopc := opc.toNat_lt
+  have hoff := off.toUInt16.toNat_lt
+  have himm := imm.toNat_lt
+  have hRsh : ∀ (w k : UInt64), k.toNat < 64 → (w >>> k).toNat = w.toNat / 2 ^ k.toNat := by
+    intro w k hk
+    rw [UInt64.toNat_shiftRight, Nat.mod_eq_of_lt hk, Nat.shiftRight_eq_div_pow]
   exact ofWord_eq_of_fields (encodeRawWord opc dst src off imm) opc dst src off imm hd hs
-    (by unfold encodeRawWord; bv_decide)
-    (by unfold encodeRawWord; bv_decide)
-    (by unfold encodeRawWord; bv_decide)
-    (by unfold encodeRawWord; bv_decide)
-    (by unfold encodeRawWord; bv_decide)
+    (by apply UInt8.toNat_inj.mp; rw [UInt64.toNat_toUInt8, hw]; omega)
+    (by apply UInt64.toNat_inj.mp
+        rw [UInt64.toNat_and, UInt8.toNat_toUInt64, hRsh _ 8 (by decide), hw]
+        change (_ / 256) &&& (2 ^ 4 - 1) = _
+        rw [Nat.and_two_pow_sub_one_eq_mod]; omega)
+    (by apply UInt64.toNat_inj.mp
+        rw [UInt64.toNat_and, UInt8.toNat_toUInt64, hRsh _ 12 (by decide), hw]
+        change (_ / 4096) &&& (2 ^ 4 - 1) = _
+        rw [Nat.and_two_pow_sub_one_eq_mod]; omega)
+    (by apply UInt16.toNat_inj.mp
+        rw [UInt64.toNat_toUInt16, hRsh _ 16 (by decide), hw]
+        change (_ / 65536) % 65536 = _; omega)
+    (by apply UInt32.toNat_inj.mp
+        rw [UInt64.toNat_toUInt32, hRsh _ 32 (by decide), hw]
+        change (_ / 4294967296) % 4294967296 = _; omega)
 
 /-- Direct corollary from `pushRawInsn` bytes → `Svm.RawInstr.ofWord`. -/
 theorem ofWord_pushRawInsn_exact (buf : ByteArray) (opc dst src : UInt8) (off : Int16) (imm : UInt32)
@@ -281,7 +414,18 @@ theorem decode_v3_lddw (dst : Svm.Reg) (imm : UInt64) :
     (Svm.zx32 imm.toUInt32 ||| (Svm.zx32 (imm >>> 32).toUInt32 <<< 32)) = imm := by
   refine ⟨rfl, ?_⟩
   unfold Svm.zx32
-  bv_decide
+  apply UInt64.toNat_inj.mp
+  have himm := imm.toNat_lt
+  rw [UInt64.toNat_or, UInt64.toNat_shiftLeft, UInt32.toNat_toUInt64, UInt32.toNat_toUInt64,
+      UInt64.toNat_toUInt32, UInt64.toNat_toUInt32, UInt64.toNat_shiftRight]
+  have h32 : (32 : UInt64).toNat % 64 = 32 := rfl
+  rw [h32, Nat.shiftRight_eq_div_pow]
+  have hdivLt : imm.toNat / 2 ^ 32 < 2 ^ 32 := by omega
+  rw [Nat.mod_eq_of_lt hdivLt, Nat.shiftLeft_eq]
+  have hmulLt : (imm.toNat / 2 ^ 32) * 2 ^ 32 < 2 ^ 64 := by omega
+  rw [Nat.mod_eq_of_lt hmulLt, ← Nat.shiftLeft_eq,
+      nat_lor_shift_eq_add _ _ 32 (Nat.mod_lt _ (by decide))]
+  omega
 
 /-- All 4 `ldx` memory load widths (`b1/b2/b4/b8`) decode identically under `Svm.decode .v3`. -/
 theorem decode_v3_ldx (sz : LeanSVM.SBPF.MemSize) (dst src : Svm.Reg) (off : Int16) :
