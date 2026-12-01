@@ -53,6 +53,54 @@ def memZeroBytes (mem : UInt64 → UInt8) (dst : UInt64) : Nat → (UInt64 → U
   | 0 => mem
   | k + 1 => memZeroBytes (memWriteU8 mem dst 0) (dst + 1) k
 
+/-- Read `n` consecutive bytes starting at `addr` from a raw byte map `mem`. -/
+def memReadBytes (mem : UInt64 → UInt8) (addr : UInt64) : Nat → List UInt8
+  | 0 => []
+  | k + 1 => mem addr :: memReadBytes mem (addr + 1) k
+
+/-- Returns `true` iff all 32 bytes at `ptr` are zero (canonical Solana System Program ID `1111...1111`). -/
+def memIsZero32 (mem : UInt64 → UInt8) (ptr : UInt64) : Bool :=
+  (memReadU64 mem ptr ||| memReadU64 mem (ptr + 8) |||
+   memReadU64 mem (ptr + 16) ||| memReadU64 mem (ptr + 24)) == 0
+
+/-- Returns `true` iff the 32-byte pubkeys at `a` and `b` are byte-for-byte identical. -/
+def memEq32 (mem : UInt64 → UInt8) (a b : UInt64) : Bool :=
+  memReadU64 mem a == memReadU64 mem b &&
+  memReadU64 mem (a + 8) == memReadU64 mem (b + 8) &&
+  memReadU64 mem (a + 16) == memReadU64 mem (b + 16) &&
+  memReadU64 mem (a + 24) == memReadU64 mem (b + 24)
+
+/-- Returns `true` iff all `n` bytes starting at `ptr` are zero (Agave `is_zeroed`). -/
+def memAllZero (mem : UInt64 → UInt8) (ptr : UInt64) : Nat → Bool
+  | 0 => true
+  | k + 1 => mem ptr == 0 && memAllZero mem (ptr + 1) k
+
+/-- Agave `MAX_PERMITTED_DATA_INCREASE` (10 KiB per realloc / CPI allocate). -/
+abbrev MAX_PERMITTED_DATA_INCREASE : UInt64 := 10240
+
+/-- Agave `MAX_PERMITTED_ACCOUNTS_DATA_ALLOCATIONS_PER_TRANSACTION` (20 MiB per tx). -/
+abbrev MAX_TX_DATA_ALLOC : UInt64 := 20971520
+
+/-- Agave `MAX_SIGNERS` (max PDA signer-seed groups in `sol_invoke_signed_c`). -/
+abbrev MAX_CPI_SIGNERS : UInt64 := 16
+
+/-- Agave `MAX_SEEDS` (max individual seeds per PDA signer group). -/
+abbrev MAX_PDA_SEEDS : UInt64 := 16
+
+/-- Agave `MAX_SEED_LEN` (max byte length of one PDA seed). -/
+abbrev MAX_PDA_SEED_LEN : UInt64 := 32
+
+/-- ASCII bytes of `"ProgramDerivedAddress"` (21 bytes). -/
+def pdaMarkerBytes : List UInt8 :=
+  [80, 114, 111, 103, 114, 97, 109, 68, 101, 114, 105, 118, 101, 100, 65, 100, 100, 114, 101, 115, 115]
+
+/-- Decoded 16-byte `SolAccountMeta` struct (`[pubkey_ptr:u64, is_writable:u8, is_signer:u8, pad:6]`). -/
+structure CpiAccountMeta where
+  pubkeyPtr  : UInt64
+  isWritable : Bool
+  isSigner   : Bool
+  deriving Repr, BEq
+
 /-- Decoded 56-byte `SolAccountInfo` struct passed to `sol_invoke_signed_c`. -/
 structure CpiAccountInfo where
   infoPtr     : UInt64
@@ -67,15 +115,27 @@ structure CpiAccountInfo where
 
 /-- Decoded CPI call passed to `sol_invoke_signed_c(ixPtr, infosPtr, infosLen, seedsPtr, seedsLen)`. -/
 structure CpiInvocation where
-  progKeyPtr : UInt64
-  metasPtr   : UInt64
-  metasLen   : UInt64
-  dataPtr    : UInt64
-  dataLen    : UInt64
-  infos      : List CpiAccountInfo
-  seedsPtr   : UInt64
-  seedsLen   : UInt64
+  progKeyPtr      : UInt64
+  metasPtr        : UInt64
+  metasLen        : UInt64
+  dataPtr         : UInt64
+  dataLen         : UInt64
+  infos           : List CpiAccountInfo
+  seedsPtr        : UInt64
+  seedsLen        : UInt64
+  callerProgramId : List UInt8 := List.replicate 32 0
+  txDataAllocated : UInt64 := 0
   deriving Repr, BEq
+
+/-- Decode `n` consecutive 16-byte `SolAccountMeta` entries starting at `metasPtr`. -/
+def decodeCpiMetas (mem : UInt64 → UInt8) (metasPtr : UInt64) : Nat → List CpiAccountMeta
+  | 0 => []
+  | k + 1 =>
+    let m : CpiAccountMeta :=
+      { pubkeyPtr  := memReadU64 mem metasPtr
+        isWritable := mem (metasPtr + 8) != 0
+        isSigner   := mem (metasPtr + 9) != 0 }
+    m :: decodeCpiMetas mem (metasPtr + 16) k
 
 /-- Decode `n` consecutive 56-byte `SolAccountInfo` entries starting at `infosPtr`. -/
 def decodeCpiInfos (mem : UInt64 → UInt8) (infosPtr : UInt64) : Nat → List CpiAccountInfo
@@ -94,15 +154,103 @@ def decodeCpiInfos (mem : UInt64 → UInt8) (infosPtr : UInt64) : Nat → List C
 
 /-- Decode a 40-byte `SolInstruction` + `infosLen` `SolAccountInfo` array from `mem`. -/
 def decodeCpiInvocation (mem : UInt64 → UInt8)
-    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) : CpiInvocation :=
-  { progKeyPtr := memReadU64 mem ixPtr
-    metasPtr   := memReadU64 mem (ixPtr + 8)
-    metasLen   := memReadU64 mem (ixPtr + 16)
-    dataPtr    := memReadU64 mem (ixPtr + 24)
-    dataLen    := memReadU64 mem (ixPtr + 32)
-    infos      := decodeCpiInfos mem infosPtr infosLen.toNat
-    seedsPtr   := seedsPtr
-    seedsLen   := seedsLen }
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64)
+    (callerProgramId : List UInt8 := List.replicate 32 0)
+    (txDataAllocated : UInt64 := 0) : CpiInvocation :=
+  { progKeyPtr      := memReadU64 mem ixPtr
+    metasPtr        := memReadU64 mem (ixPtr + 8)
+    metasLen        := memReadU64 mem (ixPtr + 16)
+    dataPtr         := memReadU64 mem (ixPtr + 24)
+    dataLen         := memReadU64 mem (ixPtr + 32)
+    infos           := decodeCpiInfos mem infosPtr infosLen.toNat
+    seedsPtr        := seedsPtr
+    seedsLen        := seedsLen
+    callerProgramId := callerProgramId
+    txDataAllocated := txDataAllocated }
+
+/-- Decode one PDA signer seed slice array (`numSeeds` × 16-byte `SolSignerSeedC [addr, len]`),
+    enforcing Agave's `MAX_SEED_LEN = 32` bound on each seed. -/
+def decodeSignerSeedGroup (mem : UInt64 → UInt8) (seedsArrPtr : UInt64) : Nat → Option (List UInt8)
+  | 0 => some []
+  | k + 1 =>
+    let addr := memReadU64 mem seedsArrPtr
+    let len  := memReadU64 mem (seedsArrPtr + 8)
+    if len > MAX_PDA_SEED_LEN || (len != 0 && addr == 0) then none
+    else
+      match decodeSignerSeedGroup mem (seedsArrPtr + 16) k with
+      | none => none
+      | some rest => some (memReadBytes mem addr len.toNat ++ rest)
+
+/-- Check whether any of `n` consecutive 16-byte `SolSignerSeedsC` groups derives `keyPtr`
+    via `SHA256(seeds || callerProgramId || "ProgramDerivedAddress")` (enforcing Agave's
+    `MAX_SEEDS = 16` and `MAX_SEED_LEN = 32` bounds).
+    Note: checks exact SHA-256 PDA hash derivation without ed25519 off-curve decompression. -/
+def cpiSignedBySeedsLoop (mem : UInt64 → UInt8) (callerProgId : List UInt8)
+    (keyPtr signersPtr : UInt64) : Nat → Bool
+  | 0 => false
+  | k + 1 =>
+    let seedsArrPtr := memReadU64 mem signersPtr
+    let numSeeds    := memReadU64 mem (signersPtr + 8)
+    let matched :=
+      if numSeeds > MAX_PDA_SEEDS || (numSeeds != 0 && seedsArrPtr == 0) || callerProgId.length != 32 then
+        false
+      else
+        match decodeSignerSeedGroup mem seedsArrPtr numSeeds.toNat with
+        | none => false
+        | some seedBytes =>
+          let digest := LeanSVM.Sha256.hash (seedBytes ++ callerProgId ++ pdaMarkerBytes)
+          digest == memReadBytes mem keyPtr 32
+    matched || cpiSignedBySeedsLoop mem callerProgId keyPtr (signersPtr + 16) k
+
+/-- Returns `true` iff `keyPtr` is validly authorized by one of `seedsLen` PDA signer-seed groups. -/
+def cpiSignedBySeeds (mem : UInt64 → UInt8) (callerProgId : List UInt8)
+    (keyPtr seedsPtr seedsLen : UInt64) : Bool :=
+  if seedsLen == 0 || seedsLen > MAX_CPI_SIGNERS || seedsPtr == 0 then false
+  else cpiSignedBySeedsLoop mem callerProgId keyPtr seedsPtr seedsLen.toNat
+
+/-- Agave `sol_invoke_signed_c` privilege-escalation guard:
+    - Enforces `seedsLen <= 16` and non-null `seedsPtr` when `seedsLen > 0`.
+    - When `inv.metasPtr != 0`, validates every `SolAccountMeta` against `inv.infos`:
+      no read-only account may be escalated to writable, and no non-signer account may be
+      escalated to signer unless authorized by `inv.seedsPtr`/`inv.seedsLen` for `inv.callerProgramId`. -/
+def cpiPrivilegesValid (mem : UInt64 → UInt8) (inv : CpiInvocation) : Bool :=
+  if inv.seedsLen > MAX_CPI_SIGNERS || (inv.seedsLen != 0 && inv.seedsPtr == 0) then false
+  else if inv.metasPtr == 0 then true
+  else if inv.metasLen > 255 then false
+  else
+    let metas := decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat
+    metas.all fun m =>
+      match inv.infos.find? (fun info => memEq32 mem info.keyPtr m.pubkeyPtr) with
+      | none => false
+      | some info =>
+        (!m.isWritable || info.isWritable) &&
+        (!m.isSigner || info.isSigner ||
+          cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen)
+
+/-- Effective callee signer privilege for `inv.infos[idx]`:
+    requires caller `info.isSigner` OR valid PDA signer seeds, AND (when `inv.metasPtr != 0`)
+    a matching `SolAccountMeta` at `idx` with `isSigner = true`. -/
+def cpiCalleeIsSigner (mem : UInt64 → UInt8) (inv : CpiInvocation) (idx : Nat)
+    (info : CpiAccountInfo) : Bool :=
+  let auth := info.isSigner ||
+    cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen
+  if inv.metasPtr == 0 then auth
+  else
+    match (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
+    | some m => m.isSigner && memEq32 mem info.keyPtr m.pubkeyPtr && auth
+    | none   => false
+
+/-- Effective callee writable privilege for `inv.infos[idx]`:
+    requires caller `info.isWritable`, AND (when `inv.metasPtr != 0`)
+    a matching `SolAccountMeta` at `idx` with `isWritable = true`. -/
+def cpiCalleeIsWritable (mem : UInt64 → UInt8) (inv : CpiInvocation) (idx : Nat)
+    (info : CpiAccountInfo) : Bool :=
+  if !info.isWritable then false
+  else if inv.metasPtr == 0 then true
+  else
+    match (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
+    | some m => m.isWritable && memEq32 mem info.keyPtr m.pubkeyPtr
+    | none   => false
 
 /-- Agave write-protection predicate for one `SolAccountInfo`: only writable accounts may have their
     `lamports` (8B), `owner` (32B), `data_len` (`infoPtr+16` & `lamportsPtr+8`), or `data`
@@ -113,7 +261,8 @@ def cpiAccountWritable (proposedMem : UInt64 → UInt8) (info : CpiAccountInfo) 
     let newLen := memReadU64 proposedMem (info.infoPtr + 16)
     let maxLen :=
       if newLen > info.dataLen then
-        if newLen ≤ info.dataLen + 10240 then newLen else info.dataLen + 10240
+        if newLen ≤ info.dataLen + MAX_PERMITTED_DATA_INCREASE then newLen
+        else info.dataLen + MAX_PERMITTED_DATA_INCREASE
       else info.dataLen
     (a - info.lamportsPtr < 8) ||
     (a - info.ownerPtr < 32) ||
@@ -125,10 +274,34 @@ def cpiAccountWritable (proposedMem : UInt64 → UInt8) (info : CpiAccountInfo) 
 def cpiAddrWritable (proposedMem : UInt64 → UInt8) (infos : List CpiAccountInfo) (a : UInt64) : Bool :=
   infos.any (cpiAccountWritable proposedMem · a)
 
+/-- Total clamped data-length growth across writable `infos` (for Agave's 20 MiB per-tx budget). -/
+def cpiTotalDataIncrease (proposedMem : UInt64 → UInt8) : List CpiAccountInfo → UInt64
+  | [] => 0
+  | info :: rest =>
+    let inc : UInt64 :=
+      if !info.isWritable then 0
+      else
+        let newLen := memReadU64 proposedMem (info.infoPtr + 16)
+        if newLen > info.dataLen then
+          let delta := newLen - info.dataLen
+          if delta ≤ MAX_PERMITTED_DATA_INCREASE then delta else MAX_PERMITTED_DATA_INCREASE
+        else 0
+    inc + cpiTotalDataIncrease proposedMem rest
+
 /-- Built-in Agave-faithful CPI handler for canonical Solana programs:
-    - **System Program** (`1111...1111`): `Transfer` (op 2), `Allocate` (op 8), `Assign` (op 1)
+    - **System Program** (`1111...1111`):
+      - `Transfer` (op 2): enforces `from` signer, both writable, `from.dataLen == 0`
+        (`InvalidArgument`), `from.owner == SystemProgram` (`ExternalAccountLamportSpend`),
+        sufficient lamports, and overflow-free destination credit.
+      - `Allocate` (op 8): enforces signer, writable, `dataLen == 0` & System-owned
+        (`AccountAlreadyInUse`), `space <= 10240`, and Agave's 20 MiB per-transaction
+        data-allocation budget (`MAX_TX_DATA_ALLOC`).
+      - `Assign` (op 1): matches Agave's exact no-op fast path (`acc.owner == newOwner`
+        returns `0` even on read-only/non-signer/non-zero accounts); otherwise enforces
+        signer, writable, System-owned, and all-zero account data (`memAllZero`).
     - **SPL Token** (`Tokenkeg...`) & **SPL Token-2022** (`TokenzQd...`):
       `TransferChecked` (op 12), `MintTo` (op 7), `Burn` (op 8), `InitializeAccount3` (op 18)
+      (enforcing authority signer privilege on `TransferChecked`/`MintTo`/`Burn`).
     Returns `(1, mem)` for unknown programs or failed precondition checks.
     Note: Universal proofs over `∀ s : SvmState` quantify over arbitrary `s.cpiHandler`, so
     proving unsound "CPI leaves writable accounts unchanged" theorems is impossible! -/
@@ -148,11 +321,15 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
     else
       let op := memReadU32 mem inv.dataPtr
       if op == 2 then
-        -- SystemProgram::Transfer(lamports: u64): [from(W), to(W)]
+        -- SystemProgram::Transfer(lamports: u64): [from(W,S), to(W)]
         if inv.dataLen < 12 then (1, mem)
         else match inv.infos with
           | src :: dst :: _ =>
-            if !src.isWritable || !dst.isWritable then (1, mem)
+            if !cpiCalleeIsSigner mem inv 0 src ||
+               !cpiCalleeIsWritable mem inv 0 src ||
+               !cpiCalleeIsWritable mem inv 1 dst ||
+               src.dataLen != 0 ||
+               !memIsZero32 mem src.ownerPtr then (1, mem)
             else
               let amt := memReadU64 mem (inv.dataPtr + 4)
               let srcLam := memReadU64 mem src.lamportsPtr
@@ -164,23 +341,36 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
                 else (0, memWriteU64 m1 dst.lamportsPtr (dstLam + amt))
           | _ => (1, mem)
       else if op == 8 then
-        -- SystemProgram::Allocate(space: u64): [acc(W)]
+        -- SystemProgram::Allocate(space: u64): [acc(W,S)]
         if inv.dataLen < 12 then (1, mem)
         else match inv.infos with
           | acc :: _ =>
             let space := memReadU64 mem (inv.dataPtr + 4)
-            if !acc.isWritable || acc.dataLen != 0 || space > 10240 then (1, mem)
+            let newTxAlloc := inv.txDataAllocated + space
+            if !cpiCalleeIsSigner mem inv 0 acc ||
+               !cpiCalleeIsWritable mem inv 0 acc ||
+               acc.dataLen != 0 ||
+               !memIsZero32 mem acc.ownerPtr ||
+               space > MAX_PERMITTED_DATA_INCREASE ||
+               newTxAlloc < inv.txDataAllocated ||
+               newTxAlloc > MAX_TX_DATA_ALLOC then (1, mem)
             else
               let m1 := memWriteU64 mem (acc.infoPtr + 16) space
               let m2 := memWriteU64 m1 (acc.lamportsPtr + 8) space
               (0, memZeroBytes m2 acc.dataPtr space.toNat)
           | _ => (1, mem)
       else if op == 1 then
-        -- SystemProgram::Assign(owner: Pubkey): [acc(W)]
+        -- SystemProgram::Assign(owner: Pubkey): [acc(W,S)] (no-op if already assigned to owner)
         if inv.dataLen < 36 then (1, mem)
         else match inv.infos with
           | acc :: _ =>
-            if !acc.isWritable then (1, mem)
+            if memEq32 mem acc.ownerPtr (inv.dataPtr + 4) then
+              -- Agave fast path: assigning to the current owner is a no-op even on read-only accounts
+              (0, mem)
+            else if !cpiCalleeIsSigner mem inv 0 acc ||
+                    !cpiCalleeIsWritable mem inv 0 acc ||
+                    !memIsZero32 mem acc.ownerPtr ||
+                    !memAllZero mem acc.dataPtr acc.dataLen.toNat then (1, mem)
             else (0, memCopyBytes mem acc.ownerPtr (inv.dataPtr + 4) 32)
           | _ => (1, mem)
       else (1, mem)
@@ -189,14 +379,17 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
     else
       let op := mem inv.dataPtr
       if op == 12 then
-        -- SPL Token / Token-2022 TransferChecked(amount: u64, decimals: u8): [src(W), mint, dst(W), auth]
+        -- SPL Token / Token-2022 TransferChecked(amount: u64, decimals: u8): [src(W), mint, dst(W), auth(S)]
         if inv.dataLen < 10 then (1, mem)
         else match inv.infos with
-          | src :: mint :: dst :: _ :: _ =>
+          | src :: mint :: dst :: auth :: _ =>
             let amt := memReadU64 mem (inv.dataPtr + 1)
             let dec := mem (inv.dataPtr + 9)
             let mintDec := mem (mint.dataPtr + 44)
-            if !src.isWritable || !dst.isWritable || mintDec != dec then (1, mem)
+            if !cpiCalleeIsWritable mem inv 0 src ||
+               !cpiCalleeIsWritable mem inv 2 dst ||
+               !cpiCalleeIsSigner mem inv 3 auth ||
+               mintDec != dec then (1, mem)
             else
               let srcAmt := memReadU64 mem (src.dataPtr + 64)
               if srcAmt < amt then (1, mem)
@@ -207,12 +400,14 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
                 else (0, memWriteU64 m1 (dst.dataPtr + 64) (dstAmt + amt))
           | _ => (1, mem)
       else if op == 7 then
-        -- SPL Token / Token-2022 MintTo(amount: u64): [mint(W), dst(W), auth]
+        -- SPL Token / Token-2022 MintTo(amount: u64): [mint(W), dst(W), auth(S)]
         if inv.dataLen < 9 then (1, mem)
         else match inv.infos with
-          | mint :: dst :: _ :: _ =>
+          | mint :: dst :: auth :: _ =>
             let amt := memReadU64 mem (inv.dataPtr + 1)
-            if !mint.isWritable || !dst.isWritable then (1, mem)
+            if !cpiCalleeIsWritable mem inv 0 mint ||
+               !cpiCalleeIsWritable mem inv 1 dst ||
+               !cpiCalleeIsSigner mem inv 2 auth then (1, mem)
             else
               let sup := memReadU64 mem (mint.dataPtr + 36)
               let dstAmt := memReadU64 mem (dst.dataPtr + 64)
@@ -222,12 +417,14 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
                 (0, memWriteU64 m1 (dst.dataPtr + 64) (dstAmt + amt))
           | _ => (1, mem)
       else if op == 8 then
-        -- SPL Token / Token-2022 Burn(amount: u64): [src(W), mint(W), auth]
+        -- SPL Token / Token-2022 Burn(amount: u64): [src(W), mint(W), auth(S)]
         if inv.dataLen < 9 then (1, mem)
         else match inv.infos with
-          | src :: mint :: _ :: _ =>
+          | src :: mint :: auth :: _ =>
             let amt := memReadU64 mem (inv.dataPtr + 1)
-            if !src.isWritable || !mint.isWritable then (1, mem)
+            if !cpiCalleeIsWritable mem inv 0 src ||
+               !cpiCalleeIsWritable mem inv 1 mint ||
+               !cpiCalleeIsSigner mem inv 2 auth then (1, mem)
             else
               let srcAmt := memReadU64 mem (src.dataPtr + 64)
               let sup := memReadU64 mem (mint.dataPtr + 36)
@@ -241,7 +438,7 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
         if inv.dataLen < 33 then (1, mem)
         else match inv.infos with
           | acc :: mint :: _ =>
-            if !acc.isWritable then (1, mem)
+            if !cpiCalleeIsWritable mem inv 0 acc then (1, mem)
             else
               let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
               let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32
@@ -269,6 +466,10 @@ structure SvmState where
   leaderScheduleEpoch : UInt64 := 0
   /-- Mock clock Unix timestamp (signed i64 bit pattern). -/
   unixTimestamp       : UInt64 := 0
+  /-- 32-byte executing program ID (used to verify PDA signer seeds in `sysInvokeSignedC`). -/
+  callerProgramId     : List UInt8 := List.replicate 32 0
+  /-- Cumulative account data bytes allocated in the current transaction (Agave 20 MiB budget). -/
+  txDataAllocated     : UInt64 := 0
   /-- Pluggable CPI callee semantics `(mem, inv) ↦ (rc, proposedMem)` constrained by
       Agave's writable-account writeback boundary in `sysInvokeSignedC`. -/
   cpiHandler : (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8) := defaultCpiHandler
@@ -787,7 +988,9 @@ theorem sysGetClock_spec (outPtr : UInt64) (s : SvmState) :
 
 /-- Cross-program invocation via `sol_invoke_signed_c`.
     Decodes `SolInstruction` and all `infosLen` `SolAccountInfo` structs from `s.mem`,
-    invokes `s.cpiHandler`, and commits memory updates strictly within Agave's
+    enforces Agave's CPI privilege-escalation guard (`cpiPrivilegesValid`),
+    invokes `s.cpiHandler`, enforces Agave's 20 MiB per-transaction data-allocation budget
+    (`MAX_TX_DATA_ALLOC`), and commits memory updates strictly within Agave's
     writable-account writeback boundary (`cpiAddrWritable`). -/
 @[noinline] def sysInvokeSignedC (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64)
     (s : SvmState) : SvmStep UInt64 :=
@@ -795,12 +998,23 @@ theorem sysGetClock_spec (outPtr : UInt64) (s : SvmState) :
     .ok 1 s
   else
     let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-    let (rc, proposedMem) := s.cpiHandler s.mem inv
-    if rc != 0 then
-      .ok rc s
+      s.callerProgramId s.txDataAllocated
+    if !cpiPrivilegesValid s.mem inv then
+      .ok 1 s
     else
-      .ok 0 { s with mem := fun a =>
-        if cpiAddrWritable proposedMem inv.infos a then proposedMem a else s.mem a }
+      let (rc, proposedMem) := s.cpiHandler s.mem inv
+      if rc != 0 then
+        .ok rc s
+      else
+        let growth := cpiTotalDataIncrease proposedMem inv.infos
+        let newTxAlloc := s.txDataAllocated + growth
+        if newTxAlloc < s.txDataAllocated || newTxAlloc > MAX_TX_DATA_ALLOC then
+          .ok 1 s
+        else
+          .ok 0 { s with
+            mem := fun a =>
+              if cpiAddrWritable proposedMem inv.infos a then proposedMem a else s.mem a,
+            txDataAllocated := newTxAlloc }
 
 /-- **THEOREM (`sysInvokeSignedC_preserves_non_writable` — Universal Agave Write-Protection Frame)**:
     For ANY `s : SvmState` (quantified over ALL possible `s.cpiHandler` callees — even adversarial
@@ -814,6 +1028,7 @@ theorem sysInvokeSignedC_preserves_non_writable
     (rc ≠ 0 → s' = s) ∧
     (∀ a : UInt64,
       let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        s.callerProgramId s.txDataAllocated
       let proposedMem := (s.cpiHandler s.mem inv).2
       cpiAddrWritable proposedMem inv.infos a = false →
       s'.mem a = s.mem a) := by
@@ -825,13 +1040,19 @@ theorem sysInvokeSignedC_preserves_non_writable
     split at hstep
     · cases hstep
       exact ⟨fun _ => rfl, fun _ _ => rfl⟩
-    · cases hstep
-      constructor
-      · intro hne; exact absurd rfl hne
-      · intro a inv proposedMem hnw
-        dsimp only at hnw ⊢
-        rw [hnw]
-        rfl
+    · split at hstep
+      · cases hstep
+        exact ⟨fun _ => rfl, fun _ _ => rfl⟩
+      · split at hstep
+        · cases hstep
+          exact ⟨fun _ => rfl, fun _ _ => rfl⟩
+        · cases hstep
+          constructor
+          · intro hne; exact absurd rfl hne
+          · intro a inv proposedMem hnw
+            dsimp only at hnw ⊢
+            rw [hnw]
+            rfl
 
 /-- **THEOREM (`sysInvokeSignedC_readonly_account_preserved`)**:
     Corollary of `sysInvokeSignedC_preserves_non_writable`: if EVERY `SolAccountInfo` in a CPI
@@ -839,7 +1060,8 @@ theorem sysInvokeSignedC_preserves_non_writable
 theorem sysInvokeSignedC_readonly_account_preserved
     (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState) (rc : UInt64)
     (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s')
-    (hro : ∀ info ∈ (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen).infos,
+    (hro : ∀ info ∈ (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      s.callerProgramId s.txDataAllocated).infos,
       info.isWritable = false) :
     ∀ a : UInt64, s'.mem a = s.mem a := by
   intro a
@@ -853,8 +1075,8 @@ theorem sysInvokeSignedC_readonly_account_preserved
 set_option maxRecDepth 20000 in
 /-- **THEOREM (`sysInvokeSignedC_spl_transfer_mutates_balances`)**:
     Closes Issue #4 directly: under `defaultCpiHandler`, an SPL Token `TransferChecked` CPI
-    of `300` tokens from `src` (balance `1000`) to `dst` (balance `50`) genuinely mutates
-    `src.data[64..72]` to `700` and `dst.data[64..72]` to `350` while preserving read-only `mint`!
+    of `300` tokens from `src` (balance `1000`) to `dst` (balance `50`) signed by `auth` genuinely
+    mutates `src.data[64..72]` to `700` and `dst.data[64..72]` to `350` while preserving read-only `mint`!
     Therefore NO unsound Lean proof can claim `sysInvokeSignedC` leaves token balances unchanged! -/
 theorem sysInvokeSignedC_spl_transfer_mutates_balances :
     let tokKeyPtr : UInt64 := 0x200000000
@@ -876,12 +1098,12 @@ theorem sysInvokeSignedC_spl_transfer_mutates_balances :
     -- Initialize account data: src amount = 1000, mint decimals = 6, dst amount = 50
     let s3 := (((s2.writeU64 (srcAcc + 88 + 64) 1000).writeU8 (mintAcc + 88 + 44) 6).writeU64
       (dstAcc + 88 + 64) 50)
-    -- Helper to write one 56B SolAccountInfo (dataLen = 165, isWritable = w)
-    let writeInfo (st : SvmState) (ip acc : UInt64) (w : UInt8) : SvmState :=
-      ((((((st.writeU64 ip (acc + 8)).writeU64 (ip + 8) (acc + 72)).writeU64 (ip + 16) 165).writeU64
-        (ip + 24) (acc + 88)).writeU64 (ip + 32) (acc + 40)).writeU8 (ip + 49) w)
-    let s4 := writeInfo (writeInfo (writeInfo (writeInfo s3 infosPtr srcAcc 1)
-      (infosPtr + 56) mintAcc 0) (infosPtr + 112) dstAcc 1) (infosPtr + 168) authAcc 0
+    -- Helper to write one 56B SolAccountInfo (dataLen = 165, isSigner = sig, isWritable = w)
+    let writeInfo (st : SvmState) (ip acc : UInt64) (sig w : UInt8) : SvmState :=
+      (((((((st.writeU64 ip (acc + 8)).writeU64 (ip + 8) (acc + 72)).writeU64 (ip + 16) 165).writeU64
+        (ip + 24) (acc + 88)).writeU64 (ip + 32) (acc + 40)).writeU8 (ip + 48) sig).writeU8 (ip + 49) w)
+    let s4 := writeInfo (writeInfo (writeInfo (writeInfo s3 infosPtr srcAcc 0 1)
+      (infosPtr + 56) mintAcc 0 0) (infosPtr + 112) dstAcc 0 1) (infosPtr + 168) authAcc 1 0
     (match sysInvokeSignedC ixPtr infosPtr 4 0 0 s4 with
     | .ok 0 s' =>
       (s'.readU64 (srcAcc + 88 + 64) == 700) &&
@@ -892,9 +1114,9 @@ theorem sysInvokeSignedC_spl_transfer_mutates_balances :
 
 set_option maxRecDepth 20000 in
 /-- **THEOREM (`sysInvokeSignedC_system_allocate_and_assign`)**:
-    Under `defaultCpiHandler`, `SystemProgram::Allocate` updates `data_len` at BOTH
-    `SolAccountInfo+16` and `AccountView+80` (zeroing newly allocated bytes), and
-    `SystemProgram::Assign` updates the 32-byte `owner` at `acc+40`! -/
+    Under `defaultCpiHandler`, a signed System-owned `SystemProgram::Allocate` updates `data_len`
+    at BOTH `SolAccountInfo+16` and `AccountView+80` (zeroing newly allocated bytes and debiting
+    `txDataAllocated`), and `SystemProgram::Assign` updates the 32-byte `owner` at `acc+40`! -/
 theorem sysInvokeSignedC_system_allocate_and_assign :
     let sysKeyPtr : UInt64 := 0x200000000 -- 32 zero bytes = System Program
     let ixPtr     : UInt64 := 0x200000040
@@ -903,13 +1125,13 @@ theorem sysInvokeSignedC_system_allocate_and_assign :
     let pdaAcc    : UInt64 := 0x400000200
     -- Write dirty byte at pdaAcc.data[0] to confirm Allocate zeroes it
     let s0 := SvmState.empty.writeU8 (pdaAcc + 88) 0xAB
-    -- Write SolAccountInfo for pdaAcc (dataLen = 0, writable = 1)
-    let s1 := (((((s0.writeU64 infosPtr (pdaAcc + 8)).writeU64 (infosPtr + 8) (pdaAcc + 72)).writeU64
+    -- Write SolAccountInfo for pdaAcc (dataLen = 0, signer = 1, writable = 1, owner = System)
+    let s1 := ((((((s0.writeU64 infosPtr (pdaAcc + 8)).writeU64 (infosPtr + 8) (pdaAcc + 72)).writeU64
       (infosPtr + 16) 0).writeU64 (infosPtr + 24) (pdaAcc + 88)).writeU64 (infosPtr + 32) (pdaAcc + 40)).writeU8
-      (infosPtr + 49) 1
-    -- Allocate(space = 64): ixData = [8u32, 64u64] (12 bytes)
+      (infosPtr + 48) 1).writeU8 (infosPtr + 49) 1
+    -- Allocate(space = 8): ixData = [8u32, 8u64] (12 bytes)
     let sAlloc := (((((s1.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 16) 1).writeU64
-      (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32 dataPtr 8).writeU64 (dataPtr + 4) 64
+      (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32 dataPtr 8).writeU64 (dataPtr + 4) 8
     (match sysInvokeSignedC ixPtr infosPtr 1 0 0 sAlloc with
     | .ok 0 sAfterAlloc =>
       -- Assign(newOwner = 0x1122334455667788 at word 0): ixData = [1u32, newOwner32] (36 bytes)
@@ -917,13 +1139,146 @@ theorem sysInvokeSignedC_system_allocate_and_assign :
         (dataPtr + 4) 0x1122334455667788)
       match sysInvokeSignedC ixPtr infosPtr 1 0 0 sAssign with
       | .ok 0 sFinal =>
-        (sAfterAlloc.readU64 (infosPtr + 16) == 64) &&
-        (sAfterAlloc.readU64 (pdaAcc + 80) == 64) &&
+        (sAfterAlloc.readU64 (infosPtr + 16) == 8) &&
+        (sAfterAlloc.readU64 (pdaAcc + 80) == 8) &&
         (sAfterAlloc.readU8 (pdaAcc + 88) == 0) &&
+        (sAfterAlloc.txDataAllocated == 8) &&
         (sFinal.readU64 (pdaAcc + 40) == 0x1122334455667788)
       | _ => false
     | _ => false) = true := by
-  rfl
+  decide +kernel
+
+set_option maxRecDepth 20000 in
+/-- **THEOREM (`sysInvokeSignedC_system_transfer_agave_preconditions`)** (Issue #9):
+    Under `defaultCpiHandler`, `SystemProgram::Transfer` rejects:
+    1. Payer with non-empty data (`dataLen = 1`, Agave `InvalidArgument`),
+    2. Payer owned by a non-System program (Agave `ExternalAccountLamportSpend`),
+    3. Unsigned payer (`isSigner = 0`, Agave `MissingRequiredSignature`),
+    and accepts a valid System-owned, empty-data, writable signer payer! -/
+theorem sysInvokeSignedC_system_transfer_agave_preconditions :
+    let sysKeyPtr : UInt64 := 0x200000000 -- 32 zero bytes = System Program
+    let ixPtr     : UInt64 := 0x200000040
+    let dataPtr   : UInt64 := 0x200000080
+    let infosPtr  : UInt64 := 0x200000100
+    let fromAcc   : UInt64 := 0x400000100
+    let toAcc     : UInt64 := 0x400000300
+    let mkState (fromDataLen : UInt64) (fromOwnerW0 : UInt64) (fromSig : UInt8) : SvmState :=
+      let s0 := (((SvmState.empty.writeU64 (fromAcc + 72) 5000).writeU64 (toAcc + 72) 100).writeU64
+        (fromAcc + 40) fromOwnerW0)
+      let s1 := ((((((s0.writeU64 infosPtr (fromAcc + 8)).writeU64 (infosPtr + 8) (fromAcc + 72)).writeU64
+        (infosPtr + 16) fromDataLen).writeU64 (infosPtr + 24) (fromAcc + 88)).writeU64
+        (infosPtr + 32) (fromAcc + 40)).writeU8 (infosPtr + 48) fromSig).writeU8 (infosPtr + 49) 1
+      let s2 := (((((s1.writeU64 (infosPtr + 56) (toAcc + 8)).writeU64 (infosPtr + 64) (toAcc + 72)).writeU64
+        (infosPtr + 72) 0).writeU64 (infosPtr + 80) (toAcc + 88)).writeU64
+        (infosPtr + 88) (toAcc + 40)).writeU8 (infosPtr + 105) 1
+      (((((s2.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 16) 2).writeU64
+        (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32 dataPtr 2).writeU64 (dataPtr + 4) 1000
+    (match sysInvokeSignedC ixPtr infosPtr 2 0 0 (mkState 1 0 1) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 2 0 0 (mkState 0 1 1) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 2 0 0 (mkState 0 0 0) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 2 0 0 (mkState 0 0 1) with
+      | .ok 0 s' => s'.readU64 (fromAcc + 72) == 4000 && s'.readU64 (toAcc + 72) == 1100
+      | _ => false) = true := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+set_option maxRecDepth 20000 in
+/-- **THEOREM (`sysInvokeSignedC_system_allocate_agave_preconditions`)** (Issue #9):
+    Under `defaultCpiHandler`, `SystemProgram::Allocate` rejects:
+    1. Non-signer (`isSigner = 0`, Agave `MissingRequiredSignature`),
+    2. Non-System owner (`owner != SystemProgram`, Agave `AccountAlreadyInUse`),
+    3. Exceeding Agave's 20 MiB per-transaction allocation budget (`MAX_TX_DATA_ALLOC`). -/
+theorem sysInvokeSignedC_system_allocate_agave_preconditions :
+    let sysKeyPtr : UInt64 := 0x200000000
+    let ixPtr     : UInt64 := 0x200000040
+    let dataPtr   : UInt64 := 0x200000080
+    let infosPtr  : UInt64 := 0x200000100
+    let acc       : UInt64 := 0x400000200
+    let mkAlloc (ownerW0 : UInt64) (sig : UInt8) (prevAlloc : UInt64) : SvmState :=
+      let s0 := { SvmState.empty.writeU64 (acc + 40) ownerW0 with txDataAllocated := prevAlloc }
+      let s1 := ((((((s0.writeU64 infosPtr (acc + 8)).writeU64 (infosPtr + 8) (acc + 72)).writeU64
+        (infosPtr + 16) 0).writeU64 (infosPtr + 24) (acc + 88)).writeU64
+        (infosPtr + 32) (acc + 40)).writeU8 (infosPtr + 48) sig).writeU8 (infosPtr + 49) 1
+      (((((s1.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 16) 1).writeU64
+        (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32 dataPtr 8).writeU64 (dataPtr + 4) 8
+    (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAlloc 0 0 0) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAlloc 7 1 0) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAlloc 0 1 (MAX_TX_DATA_ALLOC - 4)) with
+      | .ok 1 _ => true | _ => false) = true := by
+  exact ⟨rfl, rfl, rfl⟩
+
+set_option maxRecDepth 20000 in
+/-- **THEOREM (`sysInvokeSignedC_system_assign_agave_preconditions_and_noop`)** (Issue #9):
+    Under `defaultCpiHandler`, `SystemProgram::Assign`:
+    1. Rejects non-signer, non-System owner, and non-zero account data when changing owner, AND
+    2. Accepts a no-op `Assign` to the account's current owner even when read-only, unsigned,
+       non-System-owned, and holding non-zero data (matching Agave's exact `if to.get_owner() == owner` fast path)! -/
+theorem sysInvokeSignedC_system_assign_agave_preconditions_and_noop :
+    let sysKeyPtr : UInt64 := 0x200000000
+    let ixPtr     : UInt64 := 0x200000040
+    let dataPtr   : UInt64 := 0x200000080
+    let infosPtr  : UInt64 := 0x200000100
+    let acc       : UInt64 := 0x400000200
+    let mkAssign (curOwner newOwner : UInt64) (dLen : UInt64) (dByte : UInt8) (sig wr : UInt8) : SvmState :=
+      let s0 := (SvmState.empty.writeU64 (acc + 40) curOwner).writeU8 (acc + 88) dByte
+      let s1 := ((((((s0.writeU64 infosPtr (acc + 8)).writeU64 (infosPtr + 8) (acc + 72)).writeU64
+        (infosPtr + 16) dLen).writeU64 (infosPtr + 24) (acc + 88)).writeU64
+        (infosPtr + 32) (acc + 40)).writeU8 (infosPtr + 48) sig).writeU8 (infosPtr + 49) wr
+      (((((s1.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 16) 1).writeU64
+        (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 36).writeU32 dataPtr 1).writeU64 (dataPtr + 4) newOwner
+    (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAssign 0 99 4 0 0 1) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAssign 42 99 4 0 1 1) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAssign 0 99 4 0xFF 1 1) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAssign 42 42 4 0xFF 0 0) with
+      | .ok 0 s' => s'.readU64 (acc + 40) == 42 && s'.readU8 (acc + 88) == 0xFF
+      | _ => false) = true := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+set_option maxRecDepth 20000 in
+/-- **THEOREM (`sysInvokeSignedC_pda_seeds_and_privilege_escalation`)** (Issue #9):
+    Verifies full Agave CPI privilege checking via `SolAccountMeta` + `SolSignerSeedsC`:
+    1. Escalating a read-only or non-signer `SolAccountInfo` in `SolAccountMeta` without valid PDA
+       signer seeds is unconditionally rejected (`rc = 1`).
+    2. Supplying valid SHA-256 PDA signer seeds matching `s.callerProgramId` authorizes `Allocate`
+       on an account with `info.isSigner = false` (`rc = 0`, `dataLen = 8`).
+    3. Supplying wrong `callerProgramId` with the same seeds is rejected (`rc = 1`). -/
+theorem sysInvokeSignedC_pda_seeds_and_privilege_escalation :
+    let sysKeyPtr  : UInt64 := 0x200000000
+    let ixPtr      : UInt64 := 0x200000040
+    let metasPtr   : UInt64 := 0x200000080
+    let dataPtr    : UInt64 := 0x2000000C0
+    let infosPtr   : UInt64 := 0x200000100
+    let seedBuf    : UInt64 := 0x200000180
+    let seedsArr   : UInt64 := 0x2000001A0
+    let signersArr : UInt64 := 0x2000001C0
+    let pdaAcc     : UInt64 := 0x400000200
+    let progId : List UInt8 := 0x55 :: List.replicate 31 0
+    let wrongProgId : List UInt8 := 0x66 :: List.replicate 31 0
+    -- Exact 1-block SHA256([0x01] ++ progId ++ "ProgramDerivedAddress")
+    let expectedPda : List UInt8 :=
+      [111, 126, 64, 227, 53, 181, 200, 31, 164, 95, 17, 190, 212, 13, 154, 135,
+       82, 15, 245, 200, 89, 166, 217, 105, 157, 244, 148, 161, 61, 138, 49, 194]
+    let base (caller : List UInt8) (infoW : UInt8) : SvmState :=
+      let s0 := { SvmState.empty.writeBytes (pdaAcc + 8) expectedPda with callerProgramId := caller }
+      -- SolAccountInfo: isSigner = 0, isWritable = infoW
+      let s1 := ((((((s0.writeU64 infosPtr (pdaAcc + 8)).writeU64 (infosPtr + 8) (pdaAcc + 72)).writeU64
+        (infosPtr + 16) 0).writeU64 (infosPtr + 24) (pdaAcc + 88)).writeU64
+        (infosPtr + 32) (pdaAcc + 40)).writeU8 (infosPtr + 48) 0).writeU8 (infosPtr + 49) infoW
+      -- SolAccountMeta: [pubkey = pdaAcc+8, isWritable = 1, isSigner = 1]
+      let s2 := ((s1.writeU64 metasPtr (pdaAcc + 8)).writeU8 (metasPtr + 8) 1).writeU8 (metasPtr + 9) 1
+      -- SolInstruction: [sysKeyPtr, metasPtr, 1, dataPtr, 12], Allocate(8)
+      let s3 := ((((((s2.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 8) metasPtr).writeU64
+        (ixPtr + 16) 1).writeU64 (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32
+        dataPtr 8).writeU64 (dataPtr + 4) 8
+      -- SolSignerSeedsC: 1 signer group with 1 seed [0x01] (len 1)
+      ((((s3.writeU8 seedBuf 0x01).writeU64 seedsArr seedBuf).writeU64
+        (seedsArr + 8) 1).writeU64 signersArr seedsArr).writeU64 (signersArr + 8) 1
+    (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (base progId 1) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 signersArr 1 (base progId 0) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 signersArr 1 (base wrongProgId 1) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 signersArr 1 (base progId 1) with
+      | .ok 0 s' => s'.readU64 (infosPtr + 16) == 8 && s'.readU64 (pdaAcc + 80) == 8 && s'.txDataAllocated == 8
+      | _ => false) = true := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
 
 /-! ### Ergonomic `SolanaM` Wrappers -/
 
