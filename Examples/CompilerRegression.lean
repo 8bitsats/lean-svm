@@ -31,6 +31,11 @@ structure Triplet where
   y : UInt32
   flag : Bool
 
+/-- Pure `Nat` helper marked `@[noinline]` to verify that checked `Nat.add` overflow inside a
+    helper STILL traps with `Err.arithmeticOverflow` (never silently outlined as a bare scalar call!). -/
+@[noinline] def natAddHelper (x y : Nat) : Nat :=
+  x + y
+
 /-- Outlined helper with an unused parameter (LCNF emits `useRedArg._redArg`) verifying
     `._redArg` lowering and `@[noinline]` preservation across arity reduction. -/
 @[noinline] def useRedArg (_unused : UInt64) (x : UInt64) : UInt64 :=
@@ -89,6 +94,21 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
   SolanaM.require owned Err.illegalOwner
   let dlen ← AccountView.dataLen outAcc
   SolanaM.require (dlen == 256) Err.invalidAccountData
+  if ix.len == 17 then
+    -- Checked Lean `Nat.add` & `Nat.mul` regression mode (`[tag:u8, x:u64, y:u64]`):
+    -- Exact `Nat` results when `< 2^64`; traps with `Err.arithmeticOverflow` on overflow!
+    let tag ← loadU8 ix.ptr 0
+    let x ← loadU64 ix.ptr 1
+    let y ← loadU64 ix.ptr 9
+    if tag == 0 then
+      AccountView.writeDataU64 outAcc 0 (x.toNat + y.toNat).toUInt64
+    else if tag == 1 then
+      AccountView.writeDataU64 outAcc 0 (x.toNat * y.toNat).toUInt64
+    else if tag == 2 then
+      AccountView.writeDataU64 outAcc 0 (natAddHelper x.toNat y.toNat).toUInt64
+    else
+      SolanaM.fail Err.invalidInstructionData
+  else
   SolanaM.require (ix.len == 42) Err.invalidInstructionData
 
   -- 1. Sign-extension edge cases on UInt32 arithmetic (crossing bit 31!)

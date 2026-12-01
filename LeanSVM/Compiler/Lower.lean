@@ -222,7 +222,9 @@ mutual
     Soundness invariant: NEVER silently drops payload fields from a multi-slot constructor or struct! -/
 def valToReg : Val → LowerM VReg
   | .reg r => return r
-  | .natLit n => emitConst n.toUInt64
+  | .natLit n =>
+    if n < 18446744073709551616 then emitConst n.toUInt64
+    else throw s!"Nat literal {n} exceeds 64-bit register range (>= 2^64); use explicit UInt64.ofNat if modular truncation is intended"
   | .erased => emitConst 0
   | .ctorVal tag fields =>
     if valListIsAllErased fields.toList then
@@ -591,6 +593,74 @@ def lowerBinScalar (op : BinOp) (mask? : Option UInt64) (a b : Val) : LowerM Val
     return .reg masked
   | none => return .reg dst
 
+/-- Lower Lean's unbounded `Nat.add` with checked unsigned 64-bit overflow trapping:
+    - Constant path: folds `x + y` at compile time when `< 2^64`, or emits immediate
+      `Err.arithmeticOverflow` exit when `x + y ≥ 2^64`.
+    - Dynamic path: computes `sum = ra + rb`; if `sum < ra` (iff `ra.toNat + rb.toNat ≥ 2^64`),
+      exits with `Err.arithmeticOverflow` instead of silently wrapping modulo `2^64`!
+    Guarantees every successful execution matches unbounded Lean `Nat.add` bit-for-bit. -/
+def lowerNatAdd (a b : Val) : LowerM Val := do
+  match a, b with
+  | .natLit x, .natLit y =>
+    if x + y < 18446744073709551616 then
+      return .natLit (x + y)
+    else
+      let errReg ← emitConst Err.arithmeticOverflow
+      setTerm (.ret errReg)
+      let deadBlk ← newBlock #[]
+      switchBlock deadBlk
+      return .reg errReg
+  | _, _ =>
+    let ra ← valToReg a
+    let rb ← valToReg b
+    let sum ← freshVReg
+    emit (.binOp .add64 sum ra rb)
+    let ovfBlk ← newBlock #[]
+    let okBlk ← newBlock #[]
+    setTerm (.brCmp .ult sum ra ovfBlk #[] okBlk #[])
+    switchBlock ovfBlk
+    let errReg ← emitConst Err.arithmeticOverflow
+    setTerm (.ret errReg)
+    switchBlock okBlk
+    return .reg sum
+
+/-- Lower Lean's unbounded `Nat.mul` with checked unsigned 64-bit overflow trapping:
+    - Constant path: folds `x * y` at compile time when `< 2^64`, or emits immediate
+      `Err.arithmeticOverflow` exit when `x * y ≥ 2^64`.
+    - Dynamic path: computes `prod = ra * rb`; if `ra == 0`, succeeds immediately (`0 * b = 0`);
+      otherwise computes `quot = prod / ra` (safe because `ra ≠ 0`) and exits with
+      `Err.arithmeticOverflow` iff `quot ≠ rb` (iff `ra.toNat * rb.toNat ≥ 2^64`)!
+    Guarantees every successful execution matches unbounded Lean `Nat.mul` bit-for-bit. -/
+def lowerNatMul (a b : Val) : LowerM Val := do
+  match a, b with
+  | .natLit x, .natLit y =>
+    if x * y < 18446744073709551616 then
+      return .natLit (x * y)
+    else
+      let errReg ← emitConst Err.arithmeticOverflow
+      setTerm (.ret errReg)
+      let deadBlk ← newBlock #[]
+      switchBlock deadBlk
+      return .reg errReg
+  | _, _ =>
+    let ra ← valToReg a
+    let rb ← valToReg b
+    let prod ← freshVReg
+    emit (.binOp .mul64 prod ra rb)
+    let nzBlk ← newBlock #[]
+    let ovfBlk ← newBlock #[]
+    let okBlk ← newBlock #[]
+    setTerm (.brCmpImm .eq ra 0 okBlk #[] nzBlk #[])
+    switchBlock nzBlk
+    let quot ← freshVReg
+    emit (.binOp .div64 quot prod ra)
+    setTerm (.brCmp .eq quot rb okBlk #[] ovfBlk #[])
+    switchBlock ovfBlk
+    let errReg ← emitConst Err.arithmeticOverflow
+    setTerm (.ret errReg)
+    switchBlock okBlk
+    return .reg prod
+
 /-- Lower Lean's saturating `Nat.sub` (`if a < b then 0 else a - b`) so `(0 : Nat) - 1 = 0`
     matches Lean semantics instead of wrapping modulo `2^64`. -/
 def lowerSaturatingSub (a b : Val) : LowerM Val := do
@@ -656,6 +726,18 @@ def lowerDivModScalar (op : BinOp) (a b : Val) : LowerM Val := do
     setTerm (.jmp joinBlk #[z])
     switchBlock joinBlk
     return .reg jp
+
+/-- Lower exact Lean `Nat.div` / `Nat.mod`: handles compile-time `b ≥ 2^64` directly
+    (`a / b = 0`, `a % b = a` since `a < 2^64 ≤ b`) and delegates otherwise to `lowerDivModScalar`. -/
+def lowerNatDivMod (op : BinOp) (a b : Val) : LowerM Val := do
+  match b with
+  | .natLit n =>
+    if n >= 18446744073709551616 then
+      let isDiv := match op with | .div64 | .div32 => true | _ => false
+      if isDiv then return .reg (← emitConst 0)
+      else return .reg (← valToReg a)
+    else lowerDivModScalar op a (.natLit n)
+  | _ => lowerDivModScalar op a b
 
 /-- Lower a known scalar comparison (`UInt64/32/16/8`, `Nat`, `Bool`). -/
 def lowerCmpScalar (op : CmpOp) (a b : Val) : LowerM Val := do
@@ -918,12 +1000,12 @@ def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Option Val)
   | ``UInt8.decLt | `UInt8.blt => some <$> lowerCmpScalar .ult (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``UInt8.decLe | `UInt8.ble => some <$> lowerCmpScalar .ule (vals.getD 0 .erased) (vals.getD 1 .erased)
 
-  -- === Scalar Nat ops (for loop indices / small literals) ===
-  | ``Nat.add => some <$> lowerBinScalar .add64 none (vals.getD 0 .erased) (vals.getD 1 .erased)
+  -- === Exact Lean `Nat` ops (overflow-checked `add`/`mul`, saturating `sub`, total `div`/`mod`) ===
+  | ``Nat.add => some <$> lowerNatAdd (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``Nat.sub => some <$> lowerSaturatingSub (vals.getD 0 .erased) (vals.getD 1 .erased)
-  | ``Nat.mul => some <$> lowerBinScalar .mul64 none (vals.getD 0 .erased) (vals.getD 1 .erased)
-  | ``Nat.div => some <$> lowerDivModScalar .div64 (vals.getD 0 .erased) (vals.getD 1 .erased)
-  | ``Nat.mod => some <$> lowerDivModScalar .mod64 (vals.getD 0 .erased) (vals.getD 1 .erased)
+  | ``Nat.mul => some <$> lowerNatMul (vals.getD 0 .erased) (vals.getD 1 .erased)
+  | ``Nat.div => some <$> lowerNatDivMod .div64 (vals.getD 0 .erased) (vals.getD 1 .erased)
+  | ``Nat.mod => some <$> lowerNatDivMod .mod64 (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``Nat.beq | ``Nat.decEq => some <$> lowerCmpScalar .eq  (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``Nat.ble | ``Nat.decLe => some <$> lowerCmpScalar .ule (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``Nat.blt | ``Nat.decLt => some <$> lowerCmpScalar .ult (vals.getD 0 .erased) (vals.getD 1 .erased)
@@ -1052,7 +1134,8 @@ private partial def codeMayFail (env : Environment) (c : Code .pure)
       | .const n _ _ _ =>
         let (baseName, _) := stripRedArg n
         if baseName == ``LeanSVM.SvmStep.err || baseName == ``LeanSVM.SolanaM.fail ||
-           baseName == ``LeanSVM.SolanaM.require || baseName == ``LeanSVM.sysInvokeSignedC then
+           baseName == ``LeanSVM.SolanaM.require || baseName == ``LeanSVM.sysInvokeSignedC ||
+           baseName == ``Nat.add || baseName == ``Nat.mul then
           true
         else if baseName == ``LeanSVM.SvmStep.ok || isCtor env baseName then
           false
@@ -1212,7 +1295,12 @@ private def isFallibleSvmHelper (env : Environment) (d : Decl .pure) : Bool :=
 private def isScalarHelper (env : Environment) (d : Decl .pure) : Bool :=
   match computeParamLayouts? env d with
   | none => false
-  | some (_, cnt) => cnt >= 1 && cnt <= 12 && isScalarType d.type
+  | some (_, cnt) =>
+    if cnt >= 1 && cnt <= 12 && isScalarType d.type then
+      match d.value with
+      | .code body => !codeMayFail env body
+      | _ => false
+    else false
 
 private def isSvmUnitHelper (env : Environment) (d : Decl .pure) : Bool :=
   match computeParamLayouts? env d with

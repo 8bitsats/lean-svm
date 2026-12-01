@@ -1475,6 +1475,433 @@ theorem lowerSaturatingSub_sound :
       have h2 : v ≠ diffReg := by dsimp [diffReg]; omega
       simp [st2, st1, h1, h2]
 
+private theorem blocks2_update_cur (blks : Array Block) (b0 b1 : Block) (cur : Nat)
+    (hCurLt : cur < blks.size) (fn : Block → Block) :
+    ((blks.push b0).push b1).set! cur (fn (((blks.push b0).push b1)[cur]!)) =
+      ((blks.set! cur (fn blks[cur]!)).push b0).push b1 := by
+  have h1 : cur < (blks.push b0).size := by simp; omega
+  rw [array_getBang_push_lt _ _ _ h1, array_getBang_push_lt _ _ _ hCurLt,
+      array_setBang_push_lt _ _ _ _ h1, array_setBang_push_lt _ _ _ _ hCurLt]
+
+private theorem blocks2_update_slot0 (a : Array Block) (b0 b1 : Block) (idx : Nat) (hIdx : idx = a.size) (fn : Block → Block) :
+    ((a.push b0).push b1).set! idx (fn (((a.push b0).push b1)[idx]!)) =
+      (a.push (fn b0)).push b1 := by
+  subst hIdx
+  have h1 : a.size < (a.push b0).size := by simp
+  rw [array_getBang_push_lt _ _ _ h1, array_getBang_push_eq,
+      array_setBang_push_lt _ _ _ _ h1, array_setBang_push_eq]
+
+private theorem blocks_2_ids (blocks : Array Block) (cur : Nat) (bCur b0 b1 : Block)
+    (hCurLt : cur < blocks.size)
+    (hIds : ∀ j (hj : j < blocks.size), blocks[j].id = j)
+    (hIdCur : bCur.id = cur)
+    (hId0 : b0.id = blocks.size) (hId1 : b1.id = blocks.size + 1) :
+    let blks' := ((blocks.set! cur bCur).push b0).push b1
+    (∀ j (hj : j < blks'.size), blks'[j].id = j) ∧
+    findBlock? blks'.toList cur = some bCur ∧
+    findBlock? blks'.toList blocks.size = some b0 ∧
+    findBlock? blks'.toList (blocks.size + 1) = some b1 := by
+  intro blks'
+  let a0 := blocks.set! cur bCur
+  let a1 := a0.push b0
+  have hSz0 : a0.size = blocks.size := by simp [a0]
+  have hSz1 : a1.size = blocks.size + 1 := by simp [a1, hSz0]
+  have hSz2 : (a1.push b1).size = blocks.size + 2 := by simp [hSz1]
+  have hSz' : blks'.size = blocks.size + 2 := hSz2
+  have hGetCur : blks'[cur]'(by omega) = bCur := by
+    have hlt1 : cur < a1.size := by omega
+    have hlt0 : cur < a0.size := by omega
+    change (a1.push b1)[cur]'(by omega) = bCur
+    rw [Array.getElem_push_lt hlt1, Array.getElem_push_lt hlt0]
+    simp [a0]
+  have hGet0 : blks'[blocks.size]'(by omega) = b0 := by
+    have hlt1 : blocks.size < a1.size := by omega
+    change (a1.push b1)[blocks.size]'(by omega) = b0
+    rw [Array.getElem_push_lt hlt1]
+    have : blocks.size = a0.size := hSz0.symm
+    simp [a1, this]
+  have hGet1 : blks'[blocks.size + 1]'(by omega) = b1 := by
+    change (a1.push b1)[blocks.size + 1]'(by omega) = b1
+    have : blocks.size + 1 = a1.size := hSz1.symm
+    simp [this]
+  have hIds' : ∀ j (hj : j < blks'.size), blks'[j].id = j := by
+    intro j hj
+    by_cases h1 : j < blocks.size
+    · by_cases h2 : j = cur
+      · subst h2; rw [hGetCur]; exact hIdCur
+      · have hlt1 : j < a1.size := by omega
+        have hlt0 : j < a0.size := by omega
+        change ((a1.push b1)[j]'(by omega)).id = j
+        rw [Array.getElem_push_lt hlt1, Array.getElem_push_lt hlt0]
+        have hne : cur ≠ j := Ne.symm h2
+        have hGetA0 : a0[j]'(by omega) = blocks[j]'h1 := by
+          change (blocks.setIfInBounds cur bCur)[j]'(by simp; omega) = blocks[j]'h1
+          rw [Array.getElem_setIfInBounds (hj := h1)]
+          simp only [hne, ↓reduceIte]
+        rw [hGetA0]; exact hIds j h1
+    · by_cases h2 : j = blocks.size
+      · subst h2; rw [hGet0]; exact hId0
+      · have h3 : j = blocks.size + 1 := by omega
+        subst h3; rw [hGet1]; exact hId1
+  refine ⟨hIds', ?_, ?_, ?_⟩
+  · rw [findBlock_of_ids_eq blks' hIds' cur (by omega), hGetCur]
+  · rw [findBlock_of_ids_eq blks' hIds' blocks.size (by omega), hGet0]
+  · rw [findBlock_of_ids_eq blks' hIds' (blocks.size + 1) (by omega), hGet1]
+
+/-- Pure arithmetic lemma: unsigned 64-bit addition `a + b` wraps iff `a + b < a`
+    (equivalently `a.toNat + b.toNat ≥ 2^64`). -/
+theorem ui64_add_lt_iff_overflow (a b : UInt64) :
+    (a + b < a) ↔ 2 ^ 64 ≤ a.toNat + b.toNat := by
+  have ha := a.toNat_lt
+  have hb := b.toNat_lt
+  have hP64 : (2 : Nat) ^ 64 = 18446744073709551616 := by decide
+  change (a + b).toNat < a.toNat ↔ 2 ^ 64 ≤ a.toNat + b.toNat
+  rw [UInt64.toNat_add, hP64]
+  omega
+
+/-- Pure arithmetic lemma: for `a ≠ 0`, unsigned 64-bit multiplication `a * b` does NOT overflow
+    (`a.toNat * b.toNat < 2^64`) iff `(a * b) / a = b`. -/
+theorem ui64_mul_div_eq_iff_no_overflow (a b : UInt64) (ha : a ≠ 0) :
+    ((a * b) / a = b) ↔ a.toNat * b.toNat < 2 ^ 64 := by
+  have hPos : 0 < a.toNat := Nat.pos_of_ne_zero (fun hZ => ha (UInt64.toNat_inj.mp hZ))
+  constructor
+  · intro hEq
+    by_cases hLt : a.toNat * b.toNat < 2 ^ 64
+    · exact hLt
+    · exfalso
+      have hDivEq : (a * b).toNat / a.toNat = b.toNat := by
+        have h1 := congrArg UInt64.toNat hEq
+        simpa [UInt64.toNat_div] using h1
+      have hMulLe : a.toNat * ((a * b).toNat / a.toNat) ≤ (a * b).toNat :=
+        Nat.mul_div_le (a * b).toNat a.toNat
+      rw [hDivEq] at hMulLe
+      have hLtP := (a * b).toNat_lt
+      omega
+  · intro hLt
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_div, UInt64.toNat_mul, Nat.mod_eq_of_lt hLt, Nat.mul_div_cancel_left b.toNat hPos]
+
+/-- **THEOREM (`lowerNatAdd_sound`)**:
+    Directly on production `Lower.lowerNatAdd`:
+    1. Constant path (`x + y < 2^64`): returns `.natLit (x + y)` with zero instructions.
+    2. Dynamic checked-overflow path: starting from an empty current block `lst.curBlock` in any
+       well-formed `LowerState` `lst`, `lowerNatAdd (.reg ra) (.reg rb) lst` produces `(.reg sum, lst')`
+       whose emitted CFG satisfies:
+       - If `a.toNat + b.toNat < 2^64`: reaches `lst'.curBlock` in **1 step** with exact unbounded
+         Lean `Nat` sum `(st'.vregs sum).toNat = a.toNat + b.toNat`, preserving all prior `VReg`s and memory!
+       - If `a.toNat + b.toNat ≥ 2^64`: traps in **2 steps** with `.halted Err.arithmeticOverflow st.mem`
+         (NEVER silently wraps modulo `2^64`!). -/
+theorem lowerNatAdd_sound :
+    (∀ x y lst, x + y < 18446744073709551616 →
+      lowerNatAdd (.natLit x) (.natLit y) lst = .ok (.natLit (x + y), lst)) ∧
+    (∀ (ra rb : VReg) (lst : LowerState), LowerStateWF lst →
+      lst.blocks[lst.curBlock]!.stmts = #[] →
+      ra < lst.nextVReg →
+      ∀ (st : IRState),
+      ∃ (sum : VReg) (lst' : LowerState),
+        lowerNatAdd (.reg ra) (.reg rb) lst = .ok (.reg sum, lst') ∧
+        let f : Func := { name := "natAdd", params := #[], blocks := lst'.blocks, nextVReg := lst'.nextVReg }
+        let a := st.vregs ra
+        let b := st.vregs rb
+        if a.toNat + b.toNat < 2 ^ 64 then
+          ∃ st', evalIRSteps f 1 lst.curBlock st = .next lst'.curBlock st' ∧
+            (st'.vregs sum).toNat = a.toNat + b.toNat ∧
+            (∀ v, v < lst.nextVReg → st'.vregs v = st.vregs v) ∧
+            st'.mem = st.mem
+        else
+          ∃ st', evalIRSteps f 2 lst.curBlock st = .halted Err.arithmeticOverflow st' ∧
+            st'.mem = st.mem) := by
+  refine ⟨fun x y lst hlt => by simp [lowerNatAdd, hlt, pure, StateT.pure, Except.pure], ?_⟩
+  intro ra rb lst hWF hEmpty hRaLt st
+  have hCurLt : lst.curBlock < lst.blocks.size := hWF.cur_lt
+  let n := lst.blocks.size
+  let sum := lst.nextVReg
+  let errReg := lst.nextVReg + 1
+  let ovfBlkId := n
+  let okBlkId := n + 1
+  let blkCur0 : Block := { lst.blocks[lst.curBlock]! with stmts := lst.blocks[lst.curBlock]!.stmts.push (.binOp .add64 sum ra rb) }
+  let blkCur' : Block := { blkCur0 with term := .brCmp .ult sum ra ovfBlkId #[] okBlkId #[] }
+  let blkOvf : Block := { id := ovfBlkId, params := #[], stmts := #[.constImm errReg Err.arithmeticOverflow], term := .ret errReg }
+  let blkOk : Block := { id := okBlkId, params := #[], stmts := #[], term := .unreach }
+  let blks' : Array Block := ((lst.blocks.set! lst.curBlock blkCur').push blkOvf).push blkOk
+  let lst' : LowerState := { lst with blocks := blks', curBlock := okBlkId, nextVReg := lst.nextVReg + 2 }
+  have hLowerEq : lowerNatAdd (.reg ra) (.reg rb) lst = .ok (.reg sum, lst') := by
+    let b0 : Block := { id := ovfBlkId }
+    let a0 := lst.blocks.set! lst.curBlock blkCur0
+    let aCur := lst.blocks.set! lst.curBlock blkCur'
+    have hSz0 : a0.size = lst.blocks.size := Array.size_setIfInBounds
+    have hSzCur : aCur.size = lst.blocks.size := Array.size_setIfInBounds
+    have hSetCur : a0.set! lst.curBlock ({ a0[lst.curBlock]! with term := .brCmp .ult sum ra ovfBlkId #[] okBlkId #[] }) = aCur := by
+      exact blocks1_update_cur lst.blocks lst.curBlock blkCur0 hCurLt
+        (fun b => { b with term := .brCmp .ult sum ra ovfBlkId #[] okBlkId #[] })
+    let b0s : Block := { b0 with stmts := #[.constImm errReg Err.arithmeticOverflow] }
+    unfold lowerNatAdd; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_valToReg_reg ra lst)]
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_valToReg_reg rb lst)]
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_freshVReg _)]
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_emit_eq (.binOp .add64 sum ra rb) { lst with nextVReg := lst.nextVReg + 1 } a0 rfl)]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_newBlock _ _)]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_newBlock _ _)]; dsimp only
+    simp only [Array.size_push, hSz0]
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_setTerm_eq _ _ ((aCur.push b0).push blkOk) (by
+          rw [blocks2_update_cur a0 b0 blkOk lst.curBlock (by rw [hSz0]; exact hCurLt)
+            (fun b => { b with term := .brCmp .ult sum ra ovfBlkId #[] okBlkId #[] }), hSetCur]))]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_switchBlock _ _)]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_emitConst_eq _ _ ((aCur.push b0s).push blkOk)
+          (blocks2_update_slot0 aCur b0 blkOk n hSzCur.symm
+            (fun b => { b with stmts := b.stmts.push (.constImm errReg Err.arithmeticOverflow) })))]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_setTerm_eq _ _ ((aCur.push blkOvf).push blkOk)
+          (blocks2_update_slot0 aCur b0s blkOk n hSzCur.symm
+            (fun b => { b with term := .ret errReg })))]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_switchBlock _ _)]; dsimp only
+    rfl
+  have hIdCur : blkCur'.id = lst.curBlock := by
+    change lst.blocks[lst.curBlock]!.id = lst.curBlock
+    simp [hCurLt, hWF.ids_eq lst.curBlock hCurLt]
+  have ⟨_, hFindCur, hFindOvf, hFindOk⟩ :=
+    blocks_2_ids lst.blocks lst.curBlock blkCur' blkOvf blkOk hCurLt hWF.ids_eq hIdCur rfl rfl
+  have hCurStmts : blkCur'.stmts = #[.binOp .add64 sum ra rb] := by
+    change lst.blocks[lst.curBlock]!.stmts.push (.binOp .add64 sum ra rb) = _
+    rw [hEmpty]; rfl
+  refine ⟨sum, lst', hLowerEq, ?_⟩
+  let f : Func := { name := "natAdd", params := #[], blocks := lst'.blocks, nextVReg := lst'.nextVReg }
+  let st1 := st.setVReg sum (st.vregs ra + st.vregs rb)
+  have hRaNeSum : ra ≠ sum := Nat.ne_of_lt hRaLt
+  have hNoDiv64 : ((BinOp.add64 == .div64 || BinOp.add64 == .mod64) && st.vregs rb == 0) = false := rfl
+  have hNoDiv32 : ((BinOp.add64 == .div32 || BinOp.add64 == .mod32) && (st.vregs rb).toUInt32 == 0) = false := rfl
+  have hCurEval : evalIRStmts blkCur'.stmts.toList st = some st1 := by
+    rw [hCurStmts]
+    simp only [evalIRStmts_cons, evalIRStmts_nil, evalIRStmt,
+      hNoDiv64, hNoDiv32, Bool.false_eq_true, ↓reduceIte, evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, st1]
+  by_cases hOk : (st.vregs ra).toNat + (st.vregs rb).toNat < 2 ^ 64
+  · simp only [hOk, ↓reduceIte]
+    have hNotLt : ¬(st.vregs ra + st.vregs rb < st.vregs ra) := by
+      rw [ui64_add_lt_iff_overflow]; omega
+    have hStep1 : evalIRStep f lst.curBlock st = .next okBlkId st1 := by
+      have hF1 : findBlock? f.blocks.toList lst.curBlock = some blkCur' := hFindCur
+      have hF2 : findBlock? f.blocks.toList okBlkId = some blkOk := hFindOk
+      unfold evalIRStep; rw [hF1]; dsimp only
+      unfold evalIRBlock; rw [hCurEval]; dsimp only [blkCur']
+      simp only [evalIRTerm, CmpOp.evalU64, st1, IRState.setVReg_same, IRState.setVReg_ne _ sum ra _ hRaNeSum,
+        hNotLt, decide_false, Bool.false_eq_true, ↓reduceIte, hF2, blkOk, Array.size_empty,
+        beq_self_eq_true, bindBlockParams_empty]
+    refine ⟨st1, ?_, ?_, ?_, rfl⟩
+    · change evalIRSteps f 1 lst.curBlock st = .next lst'.curBlock st1
+      simp only [evalIRSteps, hStep1, lst']
+    · simp only [st1, IRState.setVReg_same, UInt64.toNat_add, Nat.mod_eq_of_lt hOk]
+    · intro v hv; exact IRState.setVReg_ne st sum v _ (Nat.ne_of_lt hv)
+  · simp only [hOk, ↓reduceIte]
+    have hLt : st.vregs ra + st.vregs rb < st.vregs ra := by
+      rw [ui64_add_lt_iff_overflow]; omega
+    have hStep1 : evalIRStep f lst.curBlock st = .next ovfBlkId st1 := by
+      have hF1 : findBlock? f.blocks.toList lst.curBlock = some blkCur' := hFindCur
+      have hF2 : findBlock? f.blocks.toList ovfBlkId = some blkOvf := hFindOvf
+      unfold evalIRStep; rw [hF1]; dsimp only
+      unfold evalIRBlock; rw [hCurEval]; dsimp only [blkCur']
+      simp only [evalIRTerm, CmpOp.evalU64, st1, IRState.setVReg_same, IRState.setVReg_ne _ sum ra _ hRaNeSum,
+        hLt, decide_true, ↓reduceIte, hF2, blkOvf, Array.size_empty,
+        beq_self_eq_true, bindBlockParams_empty]
+    let st2 := st1.setVReg errReg Err.arithmeticOverflow
+    have hStep2 : evalIRStep f ovfBlkId st1 = .halted Err.arithmeticOverflow st2 := by
+      have hF2 : findBlock? f.blocks.toList ovfBlkId = some blkOvf := hFindOvf
+      unfold evalIRStep; rw [hF2]; dsimp only
+      unfold evalIRBlock
+      simp only [blkOvf, evalIRStmts_cons, evalIRStmts_nil, evalIRStmt, evalIRTerm,
+        IRState.setVReg_same, st2]
+    refine ⟨st2, ?_, rfl⟩
+    change evalIRSteps f 2 lst.curBlock st = .halted Err.arithmeticOverflow st2
+    simp only [evalIRSteps, hStep1, hStep2]
+
+/-- **THEOREM (`lowerNatMul_sound`)**:
+    Directly on production `Lower.lowerNatMul`:
+    1. Constant path (`x * y < 2^64`): returns `.natLit (x * y)` with zero instructions.
+    2. Dynamic checked-overflow path: starting from an empty current block `lst.curBlock` in any
+       well-formed `LowerState` `lst`, `lowerNatMul (.reg ra) (.reg rb) lst` produces `(.reg prod, lst')`
+       whose emitted CFG satisfies:
+       - If `a.toNat * b.toNat < 2^64`: reaches `lst'.curBlock` in 1 step (`a = 0`) or 2 steps (`a ≠ 0`)
+         with exact unbounded Lean `Nat` product `(st'.vregs prod).toNat = a.toNat * b.toNat`,
+         preserving all prior `VReg`s and memory (never dividing by 0!).
+       - If `a.toNat * b.toNat ≥ 2^64`: traps in **3 steps** with `.halted Err.arithmeticOverflow st'`
+         and `st'.mem = st.mem` (NEVER silently wraps modulo `2^64`!). -/
+theorem lowerNatMul_sound :
+    (∀ x y lst, x * y < 18446744073709551616 →
+      lowerNatMul (.natLit x) (.natLit y) lst = .ok (.natLit (x * y), lst)) ∧
+    (∀ (ra rb : VReg) (lst : LowerState), LowerStateWF lst →
+      lst.blocks[lst.curBlock]!.stmts = #[] →
+      ra < lst.nextVReg → rb < lst.nextVReg →
+      ∀ (st : IRState),
+      ∃ (prod : VReg) (lst' : LowerState),
+        lowerNatMul (.reg ra) (.reg rb) lst = .ok (.reg prod, lst') ∧
+        let f : Func := { name := "natMul", params := #[], blocks := lst'.blocks, nextVReg := lst'.nextVReg }
+        let a := st.vregs ra
+        let b := st.vregs rb
+        if a.toNat * b.toNat < 2 ^ 64 then
+          ∃ steps st', evalIRSteps f steps lst.curBlock st = .next lst'.curBlock st' ∧
+            (st'.vregs prod).toNat = a.toNat * b.toNat ∧
+            (∀ v, v < lst.nextVReg → st'.vregs v = st.vregs v) ∧
+            st'.mem = st.mem
+        else
+          ∃ st', evalIRSteps f 3 lst.curBlock st = .halted Err.arithmeticOverflow st' ∧
+            st'.mem = st.mem) := by
+  refine ⟨fun x y lst hlt => by simp [lowerNatMul, hlt, pure, StateT.pure, Except.pure], ?_⟩
+  intro ra rb lst hWF hEmpty hRaLt hRbLt st
+  have hCurLt : lst.curBlock < lst.blocks.size := hWF.cur_lt
+  let n := lst.blocks.size
+  let prod := lst.nextVReg
+  let quot := lst.nextVReg + 1
+  let errReg := lst.nextVReg + 2
+  let nzBlkId := n
+  let ovfBlkId := n + 1
+  let okBlkId := n + 2
+  let blkCur0 : Block := { lst.blocks[lst.curBlock]! with stmts := lst.blocks[lst.curBlock]!.stmts.push (.binOp .mul64 prod ra rb) }
+  let blkCur' : Block := { blkCur0 with term := .brCmpImm .eq ra 0 okBlkId #[] nzBlkId #[] }
+  let blkNz : Block := { id := nzBlkId, params := #[], stmts := #[.binOp .div64 quot prod ra], term := .brCmp .eq quot rb okBlkId #[] ovfBlkId #[] }
+  let blkOvf : Block := { id := ovfBlkId, params := #[], stmts := #[.constImm errReg Err.arithmeticOverflow], term := .ret errReg }
+  let blkOk : Block := { id := okBlkId, params := #[], stmts := #[], term := .unreach }
+  let blks' : Array Block := (((lst.blocks.set! lst.curBlock blkCur').push blkNz).push blkOvf).push blkOk
+  let lst' : LowerState := { lst with blocks := blks', curBlock := okBlkId, nextVReg := lst.nextVReg + 3 }
+  have hLowerEq : lowerNatMul (.reg ra) (.reg rb) lst = .ok (.reg prod, lst') := by
+    let b0 : Block := { id := nzBlkId }
+    let b1 : Block := { id := ovfBlkId }
+    let a0 := lst.blocks.set! lst.curBlock blkCur0
+    let aCur := lst.blocks.set! lst.curBlock blkCur'
+    have hSz0 : a0.size = lst.blocks.size := Array.size_setIfInBounds
+    have hSzCur : aCur.size = lst.blocks.size := Array.size_setIfInBounds
+    have hSetCur : a0.set! lst.curBlock ({ a0[lst.curBlock]! with term := .brCmpImm .eq ra 0 okBlkId #[] nzBlkId #[] }) = aCur := by
+      exact blocks1_update_cur lst.blocks lst.curBlock blkCur0 hCurLt
+        (fun b => { b with term := .brCmpImm .eq ra 0 okBlkId #[] nzBlkId #[] })
+    let b0s : Block := { b0 with stmts := #[.binOp .div64 quot prod ra] }
+    let b1s : Block := { b1 with stmts := #[.constImm errReg Err.arithmeticOverflow] }
+    unfold lowerNatMul; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_valToReg_reg ra lst)]
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_valToReg_reg rb lst)]
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_freshVReg _)]
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_emit_eq (.binOp .mul64 prod ra rb) { lst with nextVReg := lst.nextVReg + 1 } a0 rfl)]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_newBlock _ _)]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_newBlock _ _)]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_newBlock _ _)]; dsimp only
+    simp only [Array.size_push, hSz0]
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_setTerm_eq _ _ (((aCur.push b0).push b1).push blkOk) (by
+          rw [blocks3_update_cur a0 b0 b1 blkOk lst.curBlock (by rw [hSz0]; exact hCurLt)
+            (fun b => { b with term := .brCmpImm .eq ra 0 okBlkId #[] nzBlkId #[] }), hSetCur]))]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_switchBlock _ _)]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_freshVReg _)]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_emit_eq _ _ (((aCur.push b0s).push b1).push blkOk)
+          (blocks3_update_slot0 aCur b0 b1 blkOk n hSzCur.symm
+            (fun b => { b with stmts := b.stmts.push (.binOp .div64 quot prod ra) })))]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_setTerm_eq _ _ (((aCur.push blkNz).push b1).push blkOk)
+          (blocks3_update_slot0 aCur b0s b1 blkOk n hSzCur.symm
+            (fun b => { b with term := .brCmp .eq quot rb okBlkId #[] ovfBlkId #[] })))]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_switchBlock _ _)]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_emitConst_eq _ _ (((aCur.push blkNz).push b1s).push blkOk)
+          (blocks3_update_slot1 aCur blkNz b1 blkOk (n + 1) (congrArg (· + 1) hSzCur.symm)
+            (fun b => { b with stmts := b.stmts.push (.constImm errReg Err.arithmeticOverflow) })))]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_setTerm_eq _ _ (((aCur.push blkNz).push blkOvf).push blkOk)
+          (blocks3_update_slot1 aCur blkNz b1s blkOk (n + 1) (congrArg (· + 1) hSzCur.symm)
+            (fun b => { b with term := .ret errReg })))]; dsimp only
+    rw [lowerM_bind_ok _ _ _ _ _ (lowerM_switchBlock _ _)]; dsimp only
+    rfl
+  have hIdCur : blkCur'.id = lst.curBlock := by
+    change lst.blocks[lst.curBlock]!.id = lst.curBlock
+    simp [hCurLt, hWF.ids_eq lst.curBlock hCurLt]
+  have ⟨_, hFindCur, hFindNz, hFindOvf, hFindOk⟩ :=
+    blocks_3_ids lst.blocks lst.curBlock blkCur' blkNz blkOvf blkOk hCurLt hWF.ids_eq hIdCur rfl rfl rfl
+  have hCurStmts : blkCur'.stmts = #[.binOp .mul64 prod ra rb] := by
+    change lst.blocks[lst.curBlock]!.stmts.push (.binOp .mul64 prod ra rb) = _
+    rw [hEmpty]; rfl
+  refine ⟨prod, lst', hLowerEq, ?_⟩
+  let f : Func := { name := "natMul", params := #[], blocks := lst'.blocks, nextVReg := lst'.nextVReg }
+  let st1 := st.setVReg prod (st.vregs ra * st.vregs rb)
+  have hRaNeProd : ra ≠ prod := Nat.ne_of_lt hRaLt
+  have hRbNeProd : rb ≠ prod := Nat.ne_of_lt hRbLt
+  have hRbNeQuot : rb ≠ quot := Nat.ne_of_lt (Nat.lt_succ_of_lt hRbLt)
+  have hProdNeQuot : prod ≠ quot := Nat.ne_of_lt (Nat.lt_succ_self lst.nextVReg)
+  have hNoDiv64Mul : ((BinOp.mul64 == .div64 || BinOp.mul64 == .mod64) && st.vregs rb == 0) = false := rfl
+  have hNoDiv32Mul : ((BinOp.mul64 == .div32 || BinOp.mul64 == .mod32) && (st.vregs rb).toUInt32 == 0) = false := rfl
+  have hSign0 : signExt32 0 = 0 := by decide
+  have hCurEval : evalIRStmts blkCur'.stmts.toList st = some st1 := by
+    rw [hCurStmts]
+    simp only [evalIRStmts_cons, evalIRStmts_nil, evalIRStmt,
+      hNoDiv64Mul, hNoDiv32Mul, Bool.false_eq_true, ↓reduceIte, evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, st1]
+  by_cases hA0 : st.vregs ra = 0
+  · have hMul0 : (st.vregs ra).toNat * (st.vregs rb).toNat < 2 ^ 64 := by
+      have : (st.vregs ra).toNat = 0 := by rw [hA0]; rfl
+      rw [this, Nat.zero_mul]; decide
+    simp only [hMul0, ↓reduceIte]
+    have hStep1 : evalIRStep f lst.curBlock st = .next okBlkId st1 := by
+      have hF1 : findBlock? f.blocks.toList lst.curBlock = some blkCur' := hFindCur
+      have hF2 : findBlock? f.blocks.toList okBlkId = some blkOk := hFindOk
+      unfold evalIRStep; rw [hF1]; dsimp only
+      unfold evalIRBlock; rw [hCurEval]; dsimp only [blkCur']
+      simp only [evalIRTerm, CmpOp.evalU64, hSign0, st1, IRState.setVReg_ne _ prod ra _ hRaNeProd,
+        hA0, beq_self_eq_true, ↓reduceIte, hF2, blkOk, Array.size_empty, bindBlockParams_empty]
+    refine ⟨1, st1, ?_, ?_, ?_, rfl⟩
+    · change evalIRSteps f 1 lst.curBlock st = .next lst'.curBlock st1
+      simp only [evalIRSteps, hStep1, lst']
+    · simp only [st1, IRState.setVReg_same, UInt64.toNat_mul, Nat.mod_eq_of_lt hMul0]
+    · intro v hv; exact IRState.setVReg_ne st prod v _ (Nat.ne_of_lt hv)
+  · have hRaNe0Beq : (st.vregs ra == 0) = false := beq_false_of_ne hA0
+    have hStep1 : evalIRStep f lst.curBlock st = .next nzBlkId st1 := by
+      have hF1 : findBlock? f.blocks.toList lst.curBlock = some blkCur' := hFindCur
+      have hF2 : findBlock? f.blocks.toList nzBlkId = some blkNz := hFindNz
+      unfold evalIRStep; rw [hF1]; dsimp only
+      unfold evalIRBlock; rw [hCurEval]; dsimp only [blkCur']
+      simp only [evalIRTerm, CmpOp.evalU64, hSign0, st1, IRState.setVReg_ne _ prod ra _ hRaNeProd,
+        hRaNe0Beq, Bool.false_eq_true, ↓reduceIte, hF2, blkNz, Array.size_empty,
+        beq_self_eq_true, bindBlockParams_empty]
+    have hNoDiv32 : ((BinOp.div64 == .div32 || BinOp.div64 == .mod32) && (st.vregs ra).toUInt32 == 0) = false := rfl
+    let st2 := st1.setVReg quot ((st.vregs ra * st.vregs rb) / st.vregs ra)
+    have hNzEval : evalIRStmts blkNz.stmts.toList st1 = some st2 := by
+      simp only [blkNz, evalIRStmts_cons, evalIRStmts_nil,
+        evalIRStmt, st1, IRState.setVReg_same, IRState.setVReg_ne _ prod ra _ hRaNeProd,
+        hNoDiv32, hRaNe0Beq, Bool.and_false, Bool.false_eq_true, ↓reduceIte, evalBinOp, BinOp.is32,
+        BinOp.toAluOp, evalAlu64, st2]
+    by_cases hOk : (st.vregs ra).toNat * (st.vregs rb).toNat < 2 ^ 64
+    · simp only [hOk, ↓reduceIte]
+      have hQuotEq : (st.vregs ra * st.vregs rb) / st.vregs ra = st.vregs rb :=
+        (ui64_mul_div_eq_iff_no_overflow (st.vregs ra) (st.vregs rb) hA0).mpr hOk
+      have hStep2 : evalIRStep f nzBlkId st1 = .next okBlkId st2 := by
+        have hF2 : findBlock? f.blocks.toList nzBlkId = some blkNz := hFindNz
+        have hF3 : findBlock? f.blocks.toList okBlkId = some blkOk := hFindOk
+        unfold evalIRStep; rw [hF2]; dsimp only
+        unfold evalIRBlock; rw [hNzEval]; dsimp only [blkNz]
+        simp only [evalIRTerm, CmpOp.evalU64, st2, IRState.setVReg_same,
+          IRState.setVReg_ne _ quot rb _ hRbNeQuot, st1, IRState.setVReg_ne _ prod rb _ hRbNeProd,
+          hQuotEq, beq_self_eq_true, ↓reduceIte, hF3, blkOk, Array.size_empty, bindBlockParams_empty]
+      refine ⟨2, st2, ?_, ?_, ?_, rfl⟩
+      · change evalIRSteps f 2 lst.curBlock st = .next lst'.curBlock st2
+        simp only [evalIRSteps, hStep1, hStep2, lst']
+      · simp only [st2, IRState.setVReg_ne _ quot prod _ hProdNeQuot, st1, IRState.setVReg_same,
+          UInt64.toNat_mul, Nat.mod_eq_of_lt hOk]
+      · intro v hv
+        have h1 : v ≠ quot := Nat.ne_of_lt (Nat.lt_succ_of_lt hv)
+        have h2 : v ≠ prod := Nat.ne_of_lt hv
+        simp only [st2, IRState.setVReg_ne _ quot v _ h1, st1, IRState.setVReg_ne _ prod v _ h2]
+    · simp only [hOk, ↓reduceIte]
+      have hQuotNe : ((st.vregs ra * st.vregs rb) / st.vregs ra == st.vregs rb) = false := by
+        apply beq_false_of_ne
+        intro hEq
+        exact hOk ((ui64_mul_div_eq_iff_no_overflow (st.vregs ra) (st.vregs rb) hA0).mp hEq)
+      have hStep2 : evalIRStep f nzBlkId st1 = .next ovfBlkId st2 := by
+        have hF2 : findBlock? f.blocks.toList nzBlkId = some blkNz := hFindNz
+        have hF3 : findBlock? f.blocks.toList ovfBlkId = some blkOvf := hFindOvf
+        unfold evalIRStep; rw [hF2]; dsimp only
+        unfold evalIRBlock; rw [hNzEval]; dsimp only [blkNz]
+        simp only [evalIRTerm, CmpOp.evalU64, st2, IRState.setVReg_same,
+          IRState.setVReg_ne _ quot rb _ hRbNeQuot, st1, IRState.setVReg_ne _ prod rb _ hRbNeProd,
+          hQuotNe, Bool.false_eq_true, ↓reduceIte, hF3, blkOvf, Array.size_empty,
+          beq_self_eq_true, bindBlockParams_empty]
+      let st3 := st2.setVReg errReg Err.arithmeticOverflow
+      have hStep3 : evalIRStep f ovfBlkId st2 = .halted Err.arithmeticOverflow st3 := by
+        have hF3 : findBlock? f.blocks.toList ovfBlkId = some blkOvf := hFindOvf
+        unfold evalIRStep; rw [hF3]; dsimp only
+        unfold evalIRBlock
+        simp only [blkOvf, evalIRStmts_cons, evalIRStmts_nil, evalIRStmt, evalIRTerm,
+          IRState.setVReg_same, st3]
+      refine ⟨st3, ?_, rfl⟩
+      change evalIRSteps f 3 lst.curBlock st = .halted Err.arithmeticOverflow st3
+      simp only [evalIRSteps, hStep1, hStep2, hStep3]
+
 private theorem u64_and_ffff_ffff_eq (x : UInt64) : (x &&& 0xFFFFFFFF) = x.toUInt32.toUInt64 := by
   apply UInt64.toNat_inj.mp
   rw [UInt64.toNat_and, UInt32.toNat_toUInt64, UInt64.toNat_toUInt32]

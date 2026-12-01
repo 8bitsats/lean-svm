@@ -1105,8 +1105,68 @@ fn test_compiler_optimizations() {
     assert_eq!(u64::from_le_bytes(d2[40..48].try_into().unwrap()), 1000, "UInt64 1000 / 2^32 ^ 1000 % 2^32 = 1000");
     assert_eq!(u64::from_le_bytes(d2[48..56].try_into().unwrap()), 1000, "UInt32 div/mod with low32==0 must NOT trap!");
 
+    // 8. Checked Lean `Nat.add` & `Nat.mul` overflow trapping (`Err.arithmeticOverflow`)!
+    let mk_nat_ix = |tag: u8, x: u64, y: u64| -> Instruction {
+        let mut data = Vec::with_capacity(17);
+        data.push(tag);
+        data.extend_from_slice(&x.to_le_bytes());
+        data.extend_from_slice(&y.to_le_bytes());
+        Instruction {
+            program_id,
+            accounts: vec![AccountMeta::new(out_addr, false)],
+            data,
+        }
+    };
+    // Exact non-overflowing Nat.add: (2^64 - 1) + 0 = 2^64 - 1, 1_000_000 + 2_000_000 = 3_000_000
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(0, u64::MAX, 0))
+        .expect("Nat.add(u64::MAX, 0) must succeed");
+    assert_eq!(u64::from_le_bytes(svm.get_account(&out_addr).unwrap().data[0..8].try_into().unwrap()), u64::MAX);
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(0, 1_000_000, 2_000_000))
+        .expect("Nat.add(1_000_000, 2_000_000) must succeed");
+    assert_eq!(u64::from_le_bytes(svm.get_account(&out_addr).unwrap().data[0..8].try_into().unwrap()), 3_000_000);
+    // Overflowing Nat.add: (2^64 - 1) + 1 MUST trap with ArithmeticOverflow (never wrap to 0!)
+    let err_add = send_ix(&mut svm, &payer, &[], mk_nat_ix(0, u64::MAX, 1))
+        .expect_err("Nat.add(u64::MAX, 1) must trap with ArithmeticOverflow!");
+    assert!(
+        format!("{:?}", err_add.err).contains("ArithmeticOverflow"),
+        "expected ArithmeticOverflow on Nat.add(u64::MAX, 1), got {:?}", err_add.err
+    );
+    // Overflowing Nat.add inside @[noinline] helper MUST also trap with ArithmeticOverflow!
+    let err_add_h = send_ix(&mut svm, &payer, &[], mk_nat_ix(2, u64::MAX, 1))
+        .expect_err("natAddHelper(u64::MAX, 1) must trap with ArithmeticOverflow!");
+    assert!(
+        format!("{:?}", err_add_h.err).contains("ArithmeticOverflow"),
+        "expected ArithmeticOverflow on natAddHelper(u64::MAX, 1), got {:?}", err_add_h.err
+    );
+    // Exact non-overflowing Nat.mul: 0 * u64::MAX = 0, u64::MAX * 0 = 0, (2^32 - 1) * (2^32 - 1)
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(1, 0, u64::MAX))
+        .expect("Nat.mul(0, u64::MAX) must succeed without div0");
+    assert_eq!(u64::from_le_bytes(svm.get_account(&out_addr).unwrap().data[0..8].try_into().unwrap()), 0);
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(1, u64::MAX, 0))
+        .expect("Nat.mul(u64::MAX, 0) must succeed");
+    assert_eq!(u64::from_le_bytes(svm.get_account(&out_addr).unwrap().data[0..8].try_into().unwrap()), 0);
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(1, 0xFFFF_FFFF, 0xFFFF_FFFF))
+        .expect("Nat.mul(2^32-1, 2^32-1) must succeed");
+    assert_eq!(
+        u64::from_le_bytes(svm.get_account(&out_addr).unwrap().data[0..8].try_into().unwrap()),
+        0xFFFF_FFFE_0000_0001
+    );
+    // Overflowing Nat.mul: 2^32 * 2^32 and u64::MAX * 2 MUST trap with ArithmeticOverflow (never wrap to 0!)
+    let err_mul1 = send_ix(&mut svm, &payer, &[], mk_nat_ix(1, 1u64 << 32, 1u64 << 32))
+        .expect_err("Nat.mul(2^32, 2^32) must trap with ArithmeticOverflow!");
+    assert!(
+        format!("{:?}", err_mul1.err).contains("ArithmeticOverflow"),
+        "expected ArithmeticOverflow on Nat.mul(2^32, 2^32), got {:?}", err_mul1.err
+    );
+    let err_mul2 = send_ix(&mut svm, &payer, &[], mk_nat_ix(1, u64::MAX, 2))
+        .expect_err("Nat.mul(u64::MAX, 2) must trap with ArithmeticOverflow!");
+    assert!(
+        format!("{:?}", err_mul2.err).contains("ArithmeticOverflow"),
+        "expected ArithmeticOverflow on Nat.mul(u64::MAX, 2), got {:?}", err_mul2.err
+    );
+
     println!(
-        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + Nat.sub + total div/mod0 + shift32 + validator!)",
+        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat.add/mul + Nat.sub + total div/mod0 + shift32 + validator!)",
         so.len(), meta.compute_units_consumed
     );
 }
