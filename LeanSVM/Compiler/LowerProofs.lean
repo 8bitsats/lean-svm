@@ -4123,6 +4123,83 @@ theorem validateCfgRefinement_sound (f : Func) (alloc : AllocResult)
       rw [hMachStep]
       exact ih bid1 blk1 irst1 mst1 hFind1 hRef1
 
+/-- **Explicit Non-Stuck / Fault-Freedom Block Preservation (`validateBlockCodegen_fault_free_next`)**:
+    States forward non-stuck preservation WITHOUT any `| .stuck => True` match: whenever the source
+    IR block takes a non-stuck `.next tgt irst'` step, the compiled `execMachBlock` is guaranteed
+    NOT to get `.stuck` and reaches `.next tgt mst'` with exact register/memory refinement. -/
+theorem validateBlockCodegen_fault_free_next (f : Func) (alloc : AllocResult)
+    (inCert outCert : List (BlockId × List VReg)) (blk : Block)
+    (hEqBlks : f.blocks.toList = alloc.orderedBlocks.toList)
+    (hVal : validateBlockCodegen f alloc inCert outCert blk = true)
+    (irst irst' : IRState) (mst : MachState) (tgt : BlockId)
+    (hRef : IRRefinesMach alloc (lookupLive inCert blk.id ++ blk.params.toList) irst mst)
+    (hStep : evalIRStep f blk.id irst = .next tgt irst') :
+    execMachBlock f alloc blk mst ≠ .stuck ∧
+    ∃ tb mst', findBlock? alloc.orderedBlocks.toList tgt = some tb ∧
+      execMachBlock f alloc blk mst = .next tgt mst' ∧
+      IRRefinesMach alloc (lookupLive inCert tgt ++ tb.params.toList) irst' mst' := by
+  have h := validateBlockCodegen_sound f alloc inCert outCert blk hEqBlks hVal irst mst hRef
+  rw [hStep] at h; dsimp only at h
+  rcases h with ⟨tb, mst', hFind, hExec, hRef'⟩
+  exact ⟨(by rw [hExec]; intro hc; cases hc), tb, mst', hFind, hExec, hRef'⟩
+
+/-- **Explicit Non-Stuck / Fault-Freedom Block Halt Preservation (`validateBlockCodegen_fault_free_halted`)**:
+    Whenever the source IR block halts cleanly with `.halted retVal irst'`, `execMachBlock` NEVER
+    gets `.stuck` and halts with `.halted retVal mst'`, `mst'.regs Reg.r0 = retVal`, and
+    bit-for-bit identical `mst'.mem = irst'.mem`. -/
+theorem validateBlockCodegen_fault_free_halted (f : Func) (alloc : AllocResult)
+    (inCert outCert : List (BlockId × List VReg)) (blk : Block)
+    (hEqBlks : f.blocks.toList = alloc.orderedBlocks.toList)
+    (hVal : validateBlockCodegen f alloc inCert outCert blk = true)
+    (irst irst' : IRState) (mst : MachState) (retVal : UInt64)
+    (hRef : IRRefinesMach alloc (lookupLive inCert blk.id ++ blk.params.toList) irst mst)
+    (hStep : evalIRStep f blk.id irst = .halted retVal irst') :
+    execMachBlock f alloc blk mst ≠ .stuck ∧
+    ∃ mst', execMachBlock f alloc blk mst = .halted retVal mst' ∧
+      mst'.regs Reg.r0 = retVal ∧ mst'.mem = irst'.mem := by
+  have h := validateBlockCodegen_sound f alloc inCert outCert blk hEqBlks hVal irst mst hRef
+  rw [hStep] at h; dsimp only at h
+  rcases h with ⟨mst', hExec, hR0, hMem⟩
+  exact ⟨(by rw [hExec]; intro hc; cases hc), mst', hExec, hR0, hMem⟩
+
+/-- **Explicit Non-Stuck / Fault-Freedom Whole-CFG Preservation (`validateCfgRefinement_fault_free_next`)**:
+    For ANY `n`-step non-stuck IR execution reaching `.next bidN irstN`, `execMachSteps` NEVER
+    returns `.stuck` and reaches `.next bidN mstN` preserving `IRRefinesMach`. -/
+theorem validateCfgRefinement_fault_free_next (f : Func) (alloc : AllocResult)
+    (inCert outCert : List (BlockId × List VReg))
+    (hVal : validateCfgRefinement f alloc inCert outCert = true)
+    (n : Nat) (bid0 bidN : BlockId) (blk0 : Block) (irst0 irstN : IRState) (mst0 : MachState)
+    (hFind0 : findBlock? alloc.orderedBlocks.toList bid0 = some blk0)
+    (hRef0 : IRRefinesMach alloc (lookupLive inCert bid0 ++ blk0.params.toList) irst0 mst0)
+    (hSteps : evalIRSteps f n bid0 irst0 = .next bidN irstN) :
+    execMachSteps f alloc n bid0 mst0 ≠ .stuck ∧
+    ∃ blkN mstN, findBlock? alloc.orderedBlocks.toList bidN = some blkN ∧
+      execMachSteps f alloc n bid0 mst0 = .next bidN mstN ∧
+      IRRefinesMach alloc (lookupLive inCert bidN ++ blkN.params.toList) irstN mstN := by
+  have h := validateCfgRefinement_sound f alloc inCert outCert hVal n bid0 blk0 irst0 mst0 hFind0 hRef0
+  rw [hSteps] at h; dsimp only at h
+  rcases h with ⟨blkN, mstN, hFindN, hExec, hRefN⟩
+  exact ⟨(by rw [hExec]; intro hc; cases hc), blkN, mstN, hFindN, hExec, hRefN⟩
+
+/-- **Explicit Non-Stuck / Fault-Freedom Whole-CFG Halt Preservation (`validateCfgRefinement_fault_free_halted`)**:
+    For ANY `n`-step IR execution halting cleanly with `.halted retVal irstN`, `execMachSteps` NEVER
+    returns `.stuck` and halts with exact return value `mstN.regs Reg.r0 = retVal` and exact memory
+    `mstN.mem = irstN.mem`. -/
+theorem validateCfgRefinement_fault_free_halted (f : Func) (alloc : AllocResult)
+    (inCert outCert : List (BlockId × List VReg))
+    (hVal : validateCfgRefinement f alloc inCert outCert = true)
+    (n : Nat) (bid0 : BlockId) (blk0 : Block) (irst0 irstN : IRState) (mst0 : MachState) (retVal : UInt64)
+    (hFind0 : findBlock? alloc.orderedBlocks.toList bid0 = some blk0)
+    (hRef0 : IRRefinesMach alloc (lookupLive inCert bid0 ++ blk0.params.toList) irst0 mst0)
+    (hSteps : evalIRSteps f n bid0 irst0 = .halted retVal irstN) :
+    execMachSteps f alloc n bid0 mst0 ≠ .stuck ∧
+    ∃ mstN, execMachSteps f alloc n bid0 mst0 = .halted retVal mstN ∧
+      mstN.regs Reg.r0 = retVal ∧ mstN.mem = irstN.mem := by
+  have h := validateCfgRefinement_sound f alloc inCert outCert hVal n bid0 blk0 irst0 mst0 hFind0 hRef0
+  rw [hSteps] at h; dsimp only at h
+  rcases h with ⟨mstN, hExec, hR0, hMem⟩
+  exact ⟨(by rw [hExec]; intro hc; cases hc), mstN, hExec, hR0, hMem⟩
+
 /-- **REGRESSION THEOREM (`instDecidableEqBool` Lowering Soundness)**:
     Proves that lowering `instDecidableEqBool a b` (`decide (a = b)`) to `Stmt.cmp .eq dst rA rB`
     computes the EXACT Lean boolean equality truth table `(false, false) ↦ 1`, `(false, true) ↦ 0`,

@@ -6,8 +6,18 @@
   2. Multi-transaction `Svm.SlotBank` induction (`Svm.SlotBank.commit_conserves`,
      `Svm.SlotBank.failed_txn_preserves_program`, `Svm.run_exit_keeps`), which discharges the
      failed-transaction rollback branch automatically while taking `hOkPres` (preservation across
-     successful `Svm.executeTxn` + `commit`) as an explicit hypothesis because `Svm.SlotBank`
-     does not yet wire `Svm.executeTxn` to `Svm.run` for arbitrary compiled ELFs.
+     successful `Svm.executeTxn` + `commit`) as an explicit hypothesis for generic programs.
+
+  NOTE: For concrete discharging of BOTH `hOkPres` (with ZERO `hOkPres` assumption!) AND
+  partial-correctness `.stuck => True` (upgraded to full non-partial fault-freedom), see:
+  - `EquivAsymmetricSvm.ConcreteMultiTx`: discharges `hOkPres` completely from `Svm.executeTxn`
+    + `Svm.serializeParameters` + `Svm.BpfRun.committed_slots` + `Svm.run` on the real shipped
+    1,160-byte `Examples.CertifiedCounter` ELF (`concrete_single_tx_preserves_counter_bank_inv`,
+    `concrete_multi_tx_slotbank_counter_monotonicity`).
+  - `EquivAsymmetricSvm.FaultFreedom` & `EquivAsymmetricSvm.ProductionFaultFreedom`: proves
+    explicit non-partial fault-freedom (`Svm.run ≠ .fault`, `≠ .gap`, `= .exit`) both generally
+    and directly on the shipped 1,160-byte production ELF (`prod_elf_fault_free_increment`,
+    `prod_elf_fault_free_add`, `prod_elf_fault_free_reject_no_accounts`).
 -/
 import Svm.Conformance.Observable
 import Svm.Proof.Conservation

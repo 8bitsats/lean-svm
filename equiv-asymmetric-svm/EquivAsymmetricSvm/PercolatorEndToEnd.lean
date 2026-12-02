@@ -78,10 +78,10 @@ theorem verify_ok_of_fuel (p : Svm.Program)
 
 /-- Build a `Std.HashMap VReg Loc` via `List.foldl` so `get?`/`getD` rewrite directly
     to a pure `List.find?` lookup with ZERO `USize` kernel blockers! -/
-private def locsMapOf (xs : List (VReg × Loc)) : Std.HashMap VReg Loc :=
+def locsMapOf (xs : List (VReg × Loc)) : Std.HashMap VReg Loc :=
   xs.foldl (fun acc p => acc.insert p.1 p.2) ∅
 
-private theorem locsMapOf_get? (xs : List (VReg × Loc)) (k : VReg) :
+theorem locsMapOf_get? (xs : List (VReg × Loc)) (k : VReg) :
     (locsMapOf xs).get? k = (xs.reverse.find? (fun p => p.1 == k)).map Prod.snd := by
   have h : ∀ (l : List (VReg × Loc)) (m : Std.HashMap VReg Loc),
       (l.foldl (fun acc p => acc.insert p.1 p.2) m).get? k =
@@ -107,7 +107,7 @@ private theorem locsMapOf_get? (xs : List (VReg × Loc)) (k : VReg) :
   | some p => rfl
   | none => simp
 
-private theorem locsMapOf_getD (xs : List (VReg × Loc)) (k : VReg) (d : Loc) :
+theorem locsMapOf_getD (xs : List (VReg × Loc)) (k : VReg) (d : Loc) :
     (locsMapOf xs).getD k d = ((xs.reverse.find? (fun p => p.1 == k)).map Prod.snd).getD d := by
   have h : ∀ (l : List (VReg × Loc)) (m : Std.HashMap VReg Loc),
       (l.foldl (fun acc p => acc.insert p.1 p.2) m).getD k d =
@@ -598,12 +598,12 @@ theorem vaultBounds_helpers :
 
 -- Pure `List`-lookup mirrors of `checkStmtsBackward` and `pairwiseDisjointLocs` so
 -- `validateProgramRefinement` reduces 100% in the Lean kernel with ZERO `Std.HashMap` blockers!
-private def vregLocValidPure (base total : Nat) (xs : List (VReg × Loc)) (v : VReg) : Bool :=
+def vregLocValidPure (base total : Nat) (xs : List (VReg × Loc)) (v : VReg) : Bool :=
   match (xs.reverse.find? (fun p => p.1 == v)).map Prod.snd with
   | some loc => locWellFormed base total loc
   | none => false
 
-private def stmtDstValidPure (base total : Nat) (xs : List (VReg × Loc)) (s : Stmt) : Bool :=
+def stmtDstValidPure (base total : Nat) (xs : List (VReg × Loc)) (s : Stmt) : Bool :=
   match s.defReg? with
   | none => true
   | some d =>
@@ -616,22 +616,22 @@ private def stmtDstValidPure (base total : Nat) (xs : List (VReg × Loc)) (s : S
       | _, .imm _ => false
       | _, _ => true
 
-private def getLocPure (xs : List (VReg × Loc)) (v : VReg) : Loc :=
+def getLocPure (xs : List (VReg × Loc)) (v : VReg) : Loc :=
   ((xs.reverse.find? (fun p => p.1 == v)).map Prod.snd).getD (.reg Reg.r0)
 
-private def isNonRegLocPure (xs : List (VReg × Loc)) (v : VReg) : Bool :=
+def isNonRegLocPure (xs : List (VReg × Loc)) (v : VReg) : Bool :=
   match getLocPure xs v with
   | .reg _ => false
   | .stack _ | .imm _ => true
 
-private def stmtUsesScratchR5Pure (xs : List (VReg × Loc)) (s : Stmt) : Bool :=
+def stmtUsesScratchR5Pure (xs : List (VReg × Loc)) (s : Stmt) : Bool :=
   match s with
   | .binOp _ _ _ r => isNonRegLocPure xs r
   | .cmp _ _ _ r => isNonRegLocPure xs r
   | .store _ _ _ v => isNonRegLocPure xs v
   | _ => false
 
-private def stmtRegSafetyPure (xs : List (VReg × Loc)) (s : Stmt) (liveAfter : List VReg) : Bool :=
+def stmtRegSafetyPure (xs : List (VReg × Loc)) (s : Stmt) (liveAfter : List VReg) : Bool :=
   let r5Ok : Bool :=
     if stmtUsesScratchR5Pure xs s then
       let operandsOk : Bool :=
@@ -648,13 +648,13 @@ private def stmtRegSafetyPure (xs : List (VReg × Loc)) (s : Stmt) (liveAfter : 
     else true
   r5Ok && callOk
 
-private def pairwiseDisjointLocsPure (xs : List (VReg × Loc)) : List VReg → Bool
+def pairwiseDisjointLocsPure (xs : List (VReg × Loc)) : List VReg → Bool
   | [] => true
   | v :: rest =>
     rest.all (fun u => u == v || !locsConflict (getLocPure xs v) (getLocPure xs u)) &&
     pairwiseDisjointLocsPure xs rest
 
-private def checkStmtsBackwardPure (base total : Nat) (xs : List (VReg × Loc))
+def checkStmtsBackwardPure (base total : Nat) (xs : List (VReg × Loc))
     (revStmts : List Stmt) (liveAfter : List VReg) : Option (List VReg) :=
   match revStmts with
   | [] => some liveAfter
@@ -784,7 +784,7 @@ private theorem vaultEntryCert_locs_eq : vaultEntryCert.alloc.locs = locsMapOf v
 private theorem vaultAddHelperCert_locs_eq : vaultAddHelperCert.alloc.locs = locsMapOf vaultHelperLocs := by
   unfold vaultAddHelperCert; rfl
 
-private theorem validateFuncRefinementFull_eq_pure {alloc : AllocResult} {xs : List (VReg × Loc)}
+theorem validateFuncRefinementFull_eq_pure {alloc : AllocResult} {xs : List (VReg × Loc)}
     (hL : alloc.locs = locsMapOf xs) (helpers : List Func) (f : Func)
     (inCert outCert : List (BlockId × List VReg)) :
     validateFuncRefinementFull helpers f alloc inCert outCert =
@@ -986,7 +986,7 @@ private theorem funcBytesLoaded_congr_text {p1 p2 : Svm.Program} (hT : p1.text =
     rcases h.blocks_bytes blk hMem with ⟨termPc, hSL, hTm⟩
     exact ⟨termPc, stmtListBytesLoaded_congr_text hT hSL, termBytesLoaded_congr_text hT hTm⟩
 
-private theorem programBytesLoaded_congr_prog {p1 p2 : Svm.Program}
+theorem programBytesLoaded_congr_prog {p1 p2 : Svm.Program}
     (hVer : p2.version = .v3) (hEp : p1.entryPc = p2.entryPc) (hT : p1.text = p2.text)
     {rb : UInt64} {prog : Program} {ec : FuncCert} {hcs : List FuncCert}
     {fEntry : String → Nat} {fBlk : String → BlockId → Nat}
@@ -998,7 +998,7 @@ private theorem programBytesLoaded_congr_prog {p1 p2 : Svm.Program}
   entry_loaded := funcBytesLoaded_congr_text hT h.entry_loaded
   helpers_loaded := fun hc hf hMem => funcBytesLoaded_congr_text hT (h.helpers_loaded hc hf hMem)
 
-private def findIdxList? {α : Type} (p : α → Bool) : List α → Nat → Option Nat
+def findIdxList? {α : Type} (p : α → Bool) : List α → Nat → Option Nat
   | [], _ => none
   | x :: xs, i => if p x then some i else findIdxList? p xs (i + 1)
 
@@ -1047,7 +1047,7 @@ private theorem findIdxList?_lt {α : Type} (p : α → Bool) :
       have := findIdxList?_lt p xs (base + 1) idx h
       simp; omega
 
-private def emitParallelLocMovesLoopPure : Nat → List (Loc × Loc) → Reg → Reg → Array Insn → Array Insn
+def emitParallelLocMovesLoopPure : Nat → List (Loc × Loc) → Reg → Reg → Array Insn → Array Insn
   | 0, _, _, _, acc => acc
   | fuel + 1, pending, cycleTmp, memTmp, acc =>
     if pending.isEmpty then acc
@@ -1126,7 +1126,7 @@ private theorem emitParallelLocMovesLoop_eq_pure :
           array_eraseIdx!_toList pending 0 hPos, array_getElem!_eq_list_getD]
         rfl
 
-private theorem emitParallelLocMoves_eq_pure (moves : Array (Loc × Loc)) (cycleTmp memTmp : Reg)
+theorem emitParallelLocMoves_eq_pure (moves : Array (Loc × Loc)) (cycleTmp memTmp : Reg)
     (out : Array Insn) :
     emitParallelLocMoves moves cycleTmp memTmp out =
       let pending := moves.toList.filter (fun p => p.1 != p.2)
