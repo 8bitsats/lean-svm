@@ -1348,21 +1348,56 @@ private def jumpThreadPass (f : Func) : Func × Bool := Id.run do
     newBlocks := newBlocks.push { blk with term := t' }
   return ({ f with blocks := newBlocks }, changed)
 
-/-- Run all IR optimization passes to a fixed point (bounded to 12 iterations). -/
-def optimizeFunc (f : Func) : Func := Id.run do
+/-- Tag identifying each individual optimization pass run inside `optimizeFunc`. -/
+inductive OptPassKind where
+  | forwardOpt
+  | jumpThread
+  | dce
+  | cfgCleanup
+  | switchDispatch
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- Recorded single pass step `(kind, before, after)` for certified optimization validation. -/
+structure OptStep where
+  kind   : OptPassKind
+  before : Func
+  after  : Func
+  deriving Repr, Inhabited
+
+/-- Run all IR optimization passes to a fixed point (bounded to 12 iterations),
+    recording every pass step `(kind, before, after)` for translation validation (`OptimizeProofs`). -/
+def optimizeFuncWithTrace (f : Func) : Func × List OptStep := Id.run do
   let mut cur := f
+  let mut steps : Array OptStep := #[]
   for _ in [0:12] do
     let (f1, c1) := forwardOptPass cur
-    let (f2, c2) := jumpThreadPass f1
-    let (f3, c3) := dcePass f2
-    let (f4, c4) := cfgCleanupPass f3
-    cur := f4
+    let cur1 := if c1 then f1 else cur
+    if c1 then steps := steps.push ⟨.forwardOpt, cur, cur1⟩
+    let (f2, c2) := jumpThreadPass cur1
+    let cur2 := if c2 then f2 else cur1
+    if c2 then steps := steps.push ⟨.jumpThread, cur1, cur2⟩
+    let (f3, c3) := dcePass cur2
+    let cur3 := if c3 then f3 else cur2
+    if c3 then steps := steps.push ⟨.dce, cur2, cur3⟩
+    let (f4, c4) := cfgCleanupPass cur3
+    let cur4 := if c4 then f4 else cur3
+    if c4 then steps := steps.push ⟨.cfgCleanup, cur3, cur4⟩
+    cur := cur4
     if !c1 && !c2 && !c3 && !c4 then break
   let (fSw, cSw) := switchDispatchPass cur
   if cSw then
-    let (fClean, _) := cfgCleanupPass fSw
-    return fClean
-  return cur
+    steps := steps.push ⟨.switchDispatch, cur, fSw⟩
+    let (fClean, cClean) := cfgCleanupPass fSw
+    if cClean then
+      steps := steps.push ⟨.cfgCleanup, fSw, fClean⟩
+      return (fClean, steps.toList)
+    return (fSw, steps.toList)
+  return (cur, steps.toList)
+
+/-- Run all IR optimization passes to a fixed point (bounded to 12 iterations).
+    Definitionally equal to `(optimizeFuncWithTrace f).1`. -/
+def optimizeFunc (f : Func) : Func :=
+  (optimizeFuncWithTrace f).1
 
 /-! ### Interprocedural Dead Helper Elimination (`removeDeadHelpers`) -/
 

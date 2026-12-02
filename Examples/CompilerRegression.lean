@@ -127,6 +127,13 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
       let retBuf ← stackAlloc 8
       storeU64 retBuf 0 x
       setReturnData retBuf y
+    else if tag == 7 then
+      -- `instDecidableEqBool` regression: `decide (b1 = b2)` on all 4 Bool truth-table pairs
+      -- (catches the fixed bug where `instDecidableEqBool` previously returned `arg 0`!).
+      let b1 : Bool := (x != 0)
+      let b2 : Bool := (y != 0)
+      let eqRes : UInt64 := if decide (b1 = b2) then 1 else 0
+      AccountView.writeDataU64 outAcc 0 eqRes
     else
       SolanaM.fail Err.invalidInstructionData
   else

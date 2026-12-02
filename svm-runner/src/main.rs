@@ -1253,6 +1253,17 @@ fn test_compiler_optimizations() {
     send_ix(&mut svm, &payer, &[], mk_nat_ix(6, ret_payload, 1025))
         .expect_err("sol_set_return_data(len=1025 > MAX_RETURN_DATA) must trap!");
 
+    // 12. `instDecidableEqBool` (`decide (b1 = b2)`) full 4-case truth table regression:
+    for (x, y, expected) in [(0u64, 0u64, 1u64), (0, 1, 0), (1, 0, 0), (1, 1, 1)] {
+        send_ix(&mut svm, &payer, &[], mk_nat_ix(7, x, y))
+            .expect("instDecidableEqBool regression ix must succeed");
+        assert_eq!(
+            u64::from_le_bytes(svm.get_account(&out_addr).unwrap().data[0..8].try_into().unwrap()),
+            expected,
+            "decide (({} != 0) = ({} != 0)) must equal {}", x, y, expected
+        );
+    }
+
     println!(
         "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat.add/mul + Nat.sub + total div/mod0 + shift32 + rent + return_data + validator!)",
         so.len(), meta.compute_units_consumed

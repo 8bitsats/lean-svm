@@ -17,5 +17,8 @@ import LeanSVM.Compiler.Proofs
 import LeanSVM.Compiler.LowerProofs
 import LeanSVM.Compiler.ProgramRefinement
 import LeanSVM.Compiler.CompileProofs
+import LeanSVM.Compiler.OptimizeProofs
+import LeanSVM.Compiler.OptimizeForwardProofs
+import LeanSVM.Compiler.OptimizeEndToEnd
 import LeanSVM.Compiler.Driver
 import LeanSVM.Compiler.Certify

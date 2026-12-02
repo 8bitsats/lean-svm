@@ -1055,8 +1055,9 @@ private def tryLowerPrimitiveBody (baseName : Name) (vals nonErased : Array Val)
   | ``Bool.and => some <$> lowerBinScalar .and64 none (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``Bool.or  => some <$> lowerBinScalar .or64  none (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``Bool.xor => some <$> lowerBinScalar .xor64 none (vals.getD 0 .erased) (vals.getD 1 .erased)
-  | ``Bool.decEq | ``Bool.beq => some <$> lowerCmpScalar .eq (vals.getD 0 .erased) (vals.getD 1 .erased)
-  | ``Decidable.decide | ``instDecidableEqBool | ``instDecidableNot =>
+  | ``Bool.decEq | ``Bool.beq | ``instDecidableEqBool =>
+    some <$> lowerCmpScalar .eq (nonErased.getD 0 .erased) (nonErased.getD 1 .erased)
+  | ``Decidable.decide | ``instDecidableNot =>
     -- In mono LCNF, `Decidable` is represented as `Bool` (0 or 1)!
     if baseName == ``instDecidableNot then
       let r ← valToReg (nonErased.getD 0 .erased)

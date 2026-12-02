@@ -4123,4 +4123,19 @@ theorem validateCfgRefinement_sound (f : Func) (alloc : AllocResult)
       rw [hMachStep]
       exact ih bid1 blk1 irst1 mst1 hFind1 hRef1
 
+/-- **REGRESSION THEOREM (`instDecidableEqBool` Lowering Soundness)**:
+    Proves that lowering `instDecidableEqBool a b` (`decide (a = b)`) to `Stmt.cmp .eq dst rA rB`
+    computes the EXACT Lean boolean equality truth table `(false, false) ↦ 1`, `(false, true) ↦ 0`,
+    `(true, false) ↦ 0`, `(true, true) ↦ 1`!
+    Regression guard for the soundness bug fixed in `Lower.lean` where `instDecidableEqBool`
+    previously returned `arg 0` instead of comparing `arg 0 == arg 1` (silently miscomputing
+    `false = false` as `0` and `true = false` as `1`). -/
+theorem instDecidableEqBool_lower_sound (st : IRState) (dst rA rB : VReg) (a b : Bool)
+    (hA : st.vregs rA = if a then 1 else 0) (hB : st.vregs rB = if b then 1 else 0) :
+    evalIRStmt (.cmp .eq dst rA rB) st =
+      some (st.setVReg dst (if decide (a = b) then 1 else 0)) := by
+  unfold evalIRStmt CmpOp.evalU64; dsimp only
+  rw [hA, hB]
+  cases a <;> cases b <;> rfl
+
 end LeanSVM.Compiler.LowerProofs
