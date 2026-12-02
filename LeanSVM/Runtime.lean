@@ -273,37 +273,92 @@ def cpiMetaAllowsWrite (origMem : UInt64 → UInt8) (inv : CpiInvocation)
     (decodeCpiMetas origMem inv.metasPtr inv.metasLen.toNat).any
       (fun m => m.isWritable && memEq32 origMem info.keyPtr m.pubkeyPtr)
 
-/-- Agave write-protection predicate for one `SolAccountInfo`: only accounts that are writable
-    in BOTH caller `SolAccountInfo` AND callee `SolAccountMeta` (`cpiMetaAllowsWrite`) may have
-    their `lamports` (8B), `owner` (32B), `data_len` (`infoPtr+16` & `lamportsPtr+8`), or `data`
-    (up to `dataLen + 10240`, Agave's `MAX_PERMITTED_DATA_INCREASE`) modified by a CPI callee. -/
+/-- Precomputed per-account Agave write window for one CPI call (computed ONCE per account
+    at CPI commit rather than re-evaluated on every byte read!). -/
+structure CpiWriteWindow where
+  lamportsPtr     : UInt64
+  lamportsAllowed : Bool
+  ownerPtr        : UInt64
+  infoPtr         : UInt64
+  dataPtr         : UInt64
+  maxLen          : UInt64
+  isOwned         : Bool
+
+/-- Compute the Agave write window for one `SolAccountInfo` (returns `none` if not callee-writable).
+    Enforces Agave's account-ownership rule: `owner`, `data_len`, and `data` require
+    `memEq32 origMem info.ownerPtr inv.progKeyPtr = true`; non-owned writable accounts may
+    only receive non-decreasing lamport credits. -/
+def cpiWriteWindowOf (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
+    (info : CpiAccountInfo) : Option CpiWriteWindow :=
+  if !cpiMetaAllowsWrite origMem inv info then none
+  else
+    let isOwned := memEq32 origMem info.ownerPtr inv.progKeyPtr
+    let lamportsAllowed :=
+      isOwned || memReadU64 proposedMem info.lamportsPtr ≥ memReadU64 origMem info.lamportsPtr
+    let maxLen :=
+      if !isOwned then 0
+      else
+        let newLen := memReadU64 proposedMem (info.infoPtr + 16)
+        if newLen > info.dataLen then
+          if newLen ≤ info.dataLen + MAX_PERMITTED_DATA_INCREASE then newLen
+          else info.dataLen + MAX_PERMITTED_DATA_INCREASE
+        else info.dataLen
+    some {
+      lamportsPtr     := info.lamportsPtr
+      lamportsAllowed := lamportsAllowed
+      ownerPtr        := info.ownerPtr
+      infoPtr         := info.infoPtr
+      dataPtr         := info.dataPtr
+      maxLen          := maxLen
+      isOwned         := isOwned
+    }
+
+/-- O(1) address-membership check against a precomputed `CpiWriteWindow`. -/
+@[inline] def CpiWriteWindow.contains (w : CpiWriteWindow) (a : UInt64) : Bool :=
+  (w.lamportsAllowed && (a - w.lamportsPtr < 8)) ||
+  (w.isOwned && (
+    (a - w.ownerPtr < 32) ||
+    (a - (w.infoPtr + 16) < 8) ||
+    (a - (w.lamportsPtr + 8) < 8) ||
+    (a - w.dataPtr < w.maxLen)))
+
+/-- Agave write-protection & ownership predicate for one `SolAccountInfo`:
+    - Only accounts writable in BOTH caller `SolAccountInfo` AND callee `SolAccountMeta`
+      (`cpiMetaAllowsWrite`) may be modified at all.
+    - **Agave Account-Ownership Rule (A3/C10)**: `owner` (32B), `data_len` (`infoPtr+16` &
+      `lamportsPtr+8`), and `data` (up to `dataLen + 10240`) may ONLY be modified when the
+      account is owned by the CPI callee (`memEq32 origMem info.ownerPtr inv.progKeyPtr = true`).
+    - `lamports` (8B) may be modified freely by the account's owner, or credited (non-decreasing)
+      by any callee holding the account writable. -/
 def cpiAccountWritable (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
     (info : CpiAccountInfo) (a : UInt64) : Bool :=
-  if !cpiMetaAllowsWrite origMem inv info then false
-  else
-    let newLen := memReadU64 proposedMem (info.infoPtr + 16)
-    let maxLen :=
-      if newLen > info.dataLen then
-        if newLen ≤ info.dataLen + MAX_PERMITTED_DATA_INCREASE then newLen
-        else info.dataLen + MAX_PERMITTED_DATA_INCREASE
-      else info.dataLen
-    (a - info.lamportsPtr < 8) ||
-    (a - info.ownerPtr < 32) ||
-    (a - (info.infoPtr + 16) < 8) ||
-    (a - (info.lamportsPtr + 8) < 8) ||
-    (a - info.dataPtr < maxLen)
+  match cpiWriteWindowOf origMem proposedMem inv info with
+  | none => false
+  | some w => w.contains a
 
-/-- Returns `true` iff address `a` lies within an account writable by the callee in `inv`. -/
+/-- Returns `true` iff address `a` lies within an account field writable by the callee in `inv`. -/
 def cpiAddrWritable (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation) (a : UInt64) : Bool :=
   inv.infos.any (cpiAccountWritable origMem proposedMem inv · a)
 
-/-- Total clamped data-length growth across callee-writable `infos` (for Agave's 20 MiB per-tx budget). -/
+theorem filterMap_any_contains_eq_cpiAddrWritable (origMem proposedMem : UInt64 → UInt8)
+    (inv : CpiInvocation) (infos : List CpiAccountInfo) (a : UInt64) :
+    (infos.filterMap (cpiWriteWindowOf origMem proposedMem inv)).any (·.contains a) =
+      infos.any (cpiAccountWritable origMem proposedMem inv · a) := by
+  induction infos with
+  | nil => rfl
+  | cons info rest ih =>
+    simp only [List.filterMap_cons, List.any_cons]
+    cases h : cpiWriteWindowOf origMem proposedMem inv info with
+    | none => simp [cpiAccountWritable, h, ih]
+    | some w => simp [cpiAccountWritable, h, ih]
+
+/-- Total clamped data-length growth across callee-owned writable `infos` (for Agave's 20 MiB per-tx budget). -/
 def cpiTotalDataIncrease (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation) :
     List CpiAccountInfo → UInt64
   | [] => 0
   | info :: rest =>
     let inc : UInt64 :=
-      if !cpiMetaAllowsWrite origMem inv info then 0
+      if !cpiMetaAllowsWrite origMem inv info || !memEq32 origMem info.ownerPtr inv.progKeyPtr then 0
       else
         let newLen := memReadU64 proposedMem (info.infoPtr + 16)
         if newLen > info.dataLen then
@@ -1624,9 +1679,10 @@ theorem sysSetReturnData_spec (bytesPtr len : UInt64) (s : SvmState) :
         if newTxAlloc < s.txDataAllocated || newTxAlloc > MAX_TX_DATA_ALLOC then
           .ok 1 s
         else
+          let windows := inv.infos.filterMap (cpiWriteWindowOf s.mem proposedMem inv)
           .ok 0 { s with
             mem := fun a =>
-              if cpiAddrWritable s.mem proposedMem inv a then proposedMem a else s.mem a,
+              if windows.any (·.contains a) then proposedMem a else s.mem a,
             txDataAllocated := newTxAlloc }
 
 /-- **THEOREM (`sysInvokeSignedC_preserves_non_writable` — Universal Agave Write-Protection Frame)**:
@@ -1665,6 +1721,8 @@ theorem sysInvokeSignedC_preserves_non_writable
           · intro hne; exact absurd rfl hne
           · intro a inv proposedMem hnw
             dsimp only at hnw ⊢
+            rw [filterMap_any_contains_eq_cpiAddrWritable]
+            change (if cpiAddrWritable s.mem proposedMem inv a then proposedMem a else s.mem a) = s.mem a
             rw [hnw]
             rfl
 
@@ -1684,7 +1742,7 @@ theorem sysInvokeSignedC_readonly_account_preserved
   unfold cpiAddrWritable
   rw [List.any_eq_false]
   intro info hmem
-  simp [cpiAccountWritable, cpiMetaAllowsWrite, hro info hmem]
+  simp [cpiAccountWritable, cpiWriteWindowOf, cpiMetaAllowsWrite, hro info hmem]
 
 /-- **THEOREM (`sysInvokeSignedC_callee_readonly_meta_preserved`)**:
     Even when the caller holds `info.isWritable = true`, if EVERY `SolAccountMeta` passed to the
@@ -1711,7 +1769,100 @@ theorem sysInvokeSignedC_callee_readonly_meta_preserved
     rw [List.any_eq_false]
     intro m hm
     simp [hroMeta m hm]
-  simp [cpiAccountWritable, cpiMetaAllowsWrite, hAllF]
+  simp [cpiAccountWritable, cpiWriteWindowOf, cpiMetaAllowsWrite, hAllF]
+
+/-- **THEOREM (`sysInvokeSignedC_preserves_caller_meta` — Universal Caller Frame/Metadata Isolation, A3/C10)**:
+    For ANY `s : SvmState` (quantified over ALL possible `s.cpiHandler` callees — even adversarial
+    unknown programs!), `sysInvokeSignedC` NEVER mutates `stackSp`, `slot`, `epochStartTimestamp`,
+    `epoch`, `leaderScheduleEpoch`, `unixTimestamp`, `rent`, `callerProgramId`, or `cpiHandler`! -/
+theorem sysInvokeSignedC_preserves_caller_meta
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState) (rc : UInt64)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s') :
+    s'.stackSp = s.stackSp ∧
+    s'.slot = s.slot ∧
+    s'.epochStartTimestamp = s.epochStartTimestamp ∧
+    s'.epoch = s.epoch ∧
+    s'.leaderScheduleEpoch = s.leaderScheduleEpoch ∧
+    s'.unixTimestamp = s.unixTimestamp ∧
+    s'.rent = s.rent ∧
+    s'.callerProgramId = s.callerProgramId ∧
+    s'.cpiHandler = s.cpiHandler := by
+  unfold sysInvokeSignedC at hstep
+  split at hstep
+  · cases hstep; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · dsimp only at hstep
+    split at hstep
+    · cases hstep; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    · split at hstep
+      · cases hstep; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      · split at hstep
+        · cases hstep; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+        · cases hstep; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- **THEOREM (`sysInvokeSignedC_preserves_foreign_account_data` — Universal Agave Ownership Isolation, A3/C10)**:
+    For ANY `s : SvmState` (quantified over ALL possible `s.cpiHandler` callees!), any memory address
+    `a` that is NOT in the 8-byte `lamports` slot of a writable account, and NOT inside any
+    callee-owned writable account (`memEq32 s.mem info.ownerPtr inv.progKeyPtr = true`), is
+    GUARANTEED byte-for-byte unchanged (`s'.mem a = s.mem a`) after `sysInvokeSignedC`!
+    In particular, an SPL Token or System Program CPI can NEVER mutate a caller-program-owned
+    state account's `data`, `data_len`, or `owner` — even if accidentally passed writable! -/
+theorem sysInvokeSignedC_preserves_foreign_account_data
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState) (rc : UInt64)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s')
+    (a : UInt64)
+    (hForeign :
+      let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        s.callerProgramId s.txDataAllocated
+      ∀ info ∈ inv.infos,
+        cpiMetaAllowsWrite s.mem inv info = true →
+        ¬ (a - info.lamportsPtr < 8) ∧
+        (memEq32 s.mem info.ownerPtr inv.progKeyPtr = false ∨
+         (info.dataLen ≤ info.dataLen + MAX_PERMITTED_DATA_INCREASE ∧
+          ¬ (a - info.ownerPtr < 32) ∧
+          ¬ (a - (info.infoPtr + 16) < 8) ∧
+          ¬ (a - (info.lamportsPtr + 8) < 8) ∧
+          ¬ (a - info.dataPtr < info.dataLen + MAX_PERMITTED_DATA_INCREASE)))) :
+    s'.mem a = s.mem a := by
+  have hframe := (sysInvokeSignedC_preserves_non_writable ixPtr infosPtr infosLen seedsPtr seedsLen s s' rc hstep).2 a
+  apply hframe
+  unfold cpiAddrWritable
+  rw [List.any_eq_false]
+  intro info hmem
+  unfold cpiAccountWritable cpiWriteWindowOf
+  cases hmaw : cpiMetaAllowsWrite s.mem _ info with
+  | false => simp
+  | true =>
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, CpiWriteWindow.contains]
+    have ⟨hNoLamp, hOwnOrOut⟩ := hForeign info hmem hmaw
+    have hLampF : decide (a - info.lamportsPtr < 8) = false := decide_eq_false hNoLamp
+    simp only [hLampF, Bool.and_false, Bool.false_or]
+    rcases hOwnOrOut with hNotOwn | ⟨hNoWrap, hNoOwn, hNoLen1, hNoLen2, hNoData⟩
+    · simp [hNotOwn]
+    · by_cases hOwn : memEq32 s.mem info.ownerPtr
+          (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen s.callerProgramId s.txDataAllocated).progKeyPtr = true
+      · simp only [hOwn, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.true_and]
+        have hMaxLe :
+          (if memReadU64 (s.cpiHandler s.mem
+              (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen s.callerProgramId s.txDataAllocated)).2
+                (info.infoPtr + 16) > info.dataLen then
+            if memReadU64 (s.cpiHandler s.mem
+              (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen s.callerProgramId s.txDataAllocated)).2
+                (info.infoPtr + 16) ≤ info.dataLen + MAX_PERMITTED_DATA_INCREASE then
+              memReadU64 (s.cpiHandler s.mem
+                (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen s.callerProgramId s.txDataAllocated)).2
+                (info.infoPtr + 16)
+            else info.dataLen + MAX_PERMITTED_DATA_INCREASE
+          else info.dataLen) ≤ info.dataLen + MAX_PERMITTED_DATA_INCREASE := by
+          split
+          · split
+            · assumption
+            · exact UInt64.le_refl _
+          · exact hNoWrap
+        have hDataF : ¬ (a - info.dataPtr < _) := fun hlt => hNoData (UInt64.lt_of_lt_of_le hlt hMaxLe)
+        simp [decide_eq_false hNoOwn, decide_eq_false hNoLen1, decide_eq_false hNoLen2,
+              decide_eq_false hDataF]
+      · have hOwnF := Bool.eq_false_iff.mpr hOwn
+        simp [hOwnF]
 
 private def readLeU64Byte (v : UInt64) (off : UInt64) : UInt8 :=
   (v >>> (off * 8)).toUInt8
@@ -2019,6 +2170,46 @@ theorem sysInvokeSignedC_callee_readonly_meta_blocks_adversarial_write :
       | .ok 0 s' => s'.readU64 (0x400000100 + 88) == 0
       | _ => false) = true := rfl
 
+/-- **Concrete Adversarial Ownership Test (A3/C10)**:
+    Even when an account is passed writable in BOTH caller `SolAccountInfo` (`isWritable = 1`)
+    AND callee `SolAccountMeta` (`isWritable = 1`), if `account.owner ≠ callee_program_id`, an
+    adversarial `cpiHandler` CANNOT modify its `data`, CANNOT change its `owner`, and CANNOT
+    debit its `lamports`! -/
+theorem sysInvokeSignedC_foreign_owner_blocks_adversarial_write :
+    let mem : UInt64 → UInt8 := fun a =>
+      let page := a >>> 8
+      let off  := a &&& 0xFF
+      if page == 0x2000000 then
+        if off < 32 then readTokProgByte off
+        else if off >= 64 && off < 72 then readLeU64Byte 0x200000000 (off - 64)
+        else if off >= 72 && off < 80 then readLeU64Byte 0x200000200 (off - 72)
+        else if off >= 80 && off < 88 then readLeU64Byte 1 (off - 80)
+        else 0
+      else if page == 0x2000001 then
+        if off < 56 then readInfoByte 0x400000100 16 0 1 off else 0
+      else if page == 0x2000002 then
+        if off < 16 then readMetaByte 0x400000108 1 0 off else 0
+      else if page == 0x4000001 then
+        if off >= 8 && off < 16 then readLeU64Byte 1 (off - 8)
+        else if off >= 40 && off < 48 then readLeU64Byte 0x5555555555555555 (off - 40)
+        else if off >= 72 && off < 80 then readLeU64Byte 1000 (off - 72)
+        else if off >= 88 && off < 96 then readLeU64Byte 0xCAFEBABE (off - 88)
+        else 0
+      else 0
+    let advHandler : (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8) :=
+      fun m _ =>
+        let m1 := memWriteU64 m (0x400000100 + 88) 0xDEADBEEF
+        let m2 := memWriteU64 m1 (0x400000100 + 40) 0
+        let m3 := memWriteU64 m2 (0x400000100 + 72) 500
+        (0, m3)
+    (match sysInvokeSignedC 0x200000040 0x200000100 1 0 0
+        { SvmState.empty with mem := mem, cpiHandler := advHandler } with
+      | .ok 0 s' =>
+        s'.readU64 (0x400000100 + 88) == 0xCAFEBABE &&
+        s'.readU64 (0x400000100 + 40) == 0x5555555555555555 &&
+        s'.readU64 (0x400000100 + 72) == 1000
+      | _ => false) = true := rfl
+
 /-- **THEOREM (`sysInvokeSignedC_spl_v1_security_checks`)**:
     Combined verification of all 8 real SPL Token v1 checks at the raw `SvmState.mem` byte level
     under `defaultCpiHandler`: wrong owner, spoofed/Token-2022 size (`170 ≠ 165`), mint mismatch,
@@ -2088,7 +2279,54 @@ theorem sysInvokeSignedC_system_allocate_and_assign :
     | _ => false) = true := by
   decide +kernel
 
-set_option maxRecDepth 20000 in
+private def mkSysTransferPrecondState (fromDataLen fromOwnerW0 : UInt64) (fromSig : UInt8) : SvmState :=
+  let mem : UInt64 → UInt8 := fun a =>
+    let page := a >>> 8
+    let off  := a &&& 0xFF
+    if page == 0x2000000 then
+      if off >= 64 && off < 72 then readLeU64Byte 0x200000000 (off - 64)
+      else if off >= 72 && off < 80 then readLeU64Byte 0x2000000C0 (off - 72)
+      else if off >= 80 && off < 88 then readLeU64Byte 2 (off - 80)
+      else if off >= 88 && off < 96 then readLeU64Byte 0x200000080 (off - 88)
+      else if off >= 96 && off < 104 then readLeU64Byte 12 (off - 96)
+      else if off >= 128 && off < 132 then readLeU64Byte 2 (off - 128)
+      else if off >= 132 && off < 140 then readLeU64Byte 1000 (off - 132)
+      else if off >= 192 && off < 208 then readMetaByte 0x400000108 1 fromSig (off - 192)
+      else if off >= 208 && off < 224 then readMetaByte 0x400000308 1 0 (off - 208)
+      else 0
+    else if page == 0x2000001 then
+      if off < 56 then readInfoByte 0x400000100 fromDataLen fromSig 1 off
+      else if off < 112 then readInfoByte 0x400000300 0 0 1 (off - 56)
+      else 0
+    else if page == 0x4000001 then
+      if off >= 8 && off < 16 then readLeU64Byte 1 (off - 8)
+      else if off >= 40 && off < 48 then readLeU64Byte fromOwnerW0 (off - 40)
+      else if off >= 72 && off < 80 then readLeU64Byte 5000 (off - 72)
+      else 0
+    else if page == 0x4000003 then
+      if off >= 8 && off < 16 then readLeU64Byte 2 (off - 8)
+      else if off >= 72 && off < 80 then readLeU64Byte 100 (off - 72)
+      else 0
+    else 0
+  { SvmState.empty with mem := mem }
+
+private theorem sysTransfer_rejects_nonempty :
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0 (mkSysTransferPrecondState 1 0 1) with
+      | .ok 1 _ => true | _ => false) = true := rfl
+
+private theorem sysTransfer_rejects_foreign_owner :
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0 (mkSysTransferPrecondState 0 1 1) with
+      | .ok 1 _ => true | _ => false) = true := rfl
+
+private theorem sysTransfer_rejects_unsigned :
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0 (mkSysTransferPrecondState 0 0 0) with
+      | .ok 1 _ => true | _ => false) = true := rfl
+
+private theorem sysTransfer_accepts_valid :
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0 (mkSysTransferPrecondState 0 0 1) with
+      | .ok 0 s' => s'.readU64 (0x400000100 + 72) == 4000 && s'.readU64 (0x400000300 + 72) == 1100
+      | _ => false) = true := rfl
+
 /-- **THEOREM (`sysInvokeSignedC_system_transfer_agave_preconditions`)** (Issue #9):
     Under `defaultCpiHandler`, `SystemProgram::Transfer` rejects:
     1. Payer with non-empty data (`dataLen = 1`, Agave `InvalidArgument`),
@@ -2096,34 +2334,14 @@ set_option maxRecDepth 20000 in
     3. Unsigned payer (`isSigner = 0`, Agave `MissingRequiredSignature`),
     and accepts a valid System-owned, empty-data, writable signer payer! -/
 theorem sysInvokeSignedC_system_transfer_agave_preconditions :
-    let sysKeyPtr : UInt64 := 0x200000000 -- 32 zero bytes = System Program
-    let ixPtr     : UInt64 := 0x200000040
-    let dataPtr   : UInt64 := 0x200000080
-    let metasPtr  : UInt64 := 0x2000000C0
-    let infosPtr  : UInt64 := 0x200000100
-    let fromAcc   : UInt64 := 0x400000100
-    let toAcc     : UInt64 := 0x400000300
-    let mkState (fromDataLen : UInt64) (fromOwnerW0 : UInt64) (fromSig : UInt8) : SvmState :=
-      let s0 := ((((SvmState.empty.writeU64 (fromAcc + 8) 1).writeU64 (toAcc + 8) 2).writeU64
-        (fromAcc + 72) 5000).writeU64 (toAcc + 72) 100).writeU64 (fromAcc + 40) fromOwnerW0
-      let s1 := ((((((s0.writeU64 infosPtr (fromAcc + 8)).writeU64 (infosPtr + 8) (fromAcc + 72)).writeU64
-        (infosPtr + 16) fromDataLen).writeU64 (infosPtr + 24) (fromAcc + 88)).writeU64
-        (infosPtr + 32) (fromAcc + 40)).writeU8 (infosPtr + 48) fromSig).writeU8 (infosPtr + 49) 1
-      let s2 := (((((s1.writeU64 (infosPtr + 56) (toAcc + 8)).writeU64 (infosPtr + 64) (toAcc + 72)).writeU64
-        (infosPtr + 72) 0).writeU64 (infosPtr + 80) (toAcc + 88)).writeU64
-        (infosPtr + 88) (toAcc + 40)).writeU8 (infosPtr + 105) 1
-      let s2m := (((((s2.writeU64 metasPtr (fromAcc + 8)).writeU8 (metasPtr + 8) 1).writeU8
-        (metasPtr + 9) fromSig).writeU64 (metasPtr + 16) (toAcc + 8)).writeU8 (metasPtr + 24) 1).writeU8
-        (metasPtr + 25) 0
-      ((((((s2m.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 8) metasPtr).writeU64 (ixPtr + 16) 2).writeU64
-        (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32 dataPtr 2).writeU64 (dataPtr + 4) 1000
-    (match sysInvokeSignedC ixPtr infosPtr 2 0 0 (mkState 1 0 1) with | .ok 1 _ => true | _ => false) = true ∧
-    (match sysInvokeSignedC ixPtr infosPtr 2 0 0 (mkState 0 1 1) with | .ok 1 _ => true | _ => false) = true ∧
-    (match sysInvokeSignedC ixPtr infosPtr 2 0 0 (mkState 0 0 0) with | .ok 1 _ => true | _ => false) = true ∧
-    (match sysInvokeSignedC ixPtr infosPtr 2 0 0 (mkState 0 0 1) with
-      | .ok 0 s' => s'.readU64 (fromAcc + 72) == 4000 && s'.readU64 (toAcc + 72) == 1100
-      | _ => false) = true := by
-  exact ⟨rfl, rfl, rfl, rfl⟩
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0 (mkSysTransferPrecondState 1 0 1) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0 (mkSysTransferPrecondState 0 1 1) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0 (mkSysTransferPrecondState 0 0 0) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0 (mkSysTransferPrecondState 0 0 1) with
+      | .ok 0 s' => s'.readU64 (0x400000100 + 72) == 4000 && s'.readU64 (0x400000300 + 72) == 1100
+      | _ => false) = true :=
+  ⟨sysTransfer_rejects_nonempty, sysTransfer_rejects_foreign_owner,
+   sysTransfer_rejects_unsigned, sysTransfer_accepts_valid⟩
 
 set_option maxRecDepth 20000 in
 /-- **THEOREM (`sysInvokeSignedC_system_allocate_agave_preconditions`)** (Issue #9):
