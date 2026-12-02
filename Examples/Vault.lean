@@ -12,7 +12,6 @@
     8 bytes little-endian `UInt64` transfer amount in lamports.
 -/
 import LeanSVM
-import Std.Tactic.BVDecide
 
 open LeanSVM
 

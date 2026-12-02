@@ -7,7 +7,6 @@
 import LeanSVM.Types
 import LeanSVM.Runtime
 import LeanSVM.Input
-import Std.Tactic.BVDecide
 
 namespace LeanSVM.Math
 

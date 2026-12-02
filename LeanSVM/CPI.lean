@@ -13,7 +13,6 @@
 import LeanSVM.Types
 import LeanSVM.Runtime
 import LeanSVM.Input
-import Std.Tactic.BVDecide
 
 namespace LeanSVM.CPI
 
@@ -609,5 +608,248 @@ theorem zeroWords_exact (base off nWords : UInt64) (s s' : SvmState)
         rw [h1]
         exact mem_writeU64_outside_nat s (base + off) x 0 (by rw [hbo]; omega) (by rw [hbo]; omega)
   exact hgen nWords.toNat off nWords s s' rfl hvalid h
+
+/-! ### Realistic SPL Token v1 CPI State-Transition Model & Universal Safety Proofs -/
+
+/-- Canonical 32-byte Pubkey representation as 4 little-endian `UInt64` words. -/
+abbrev PubkeyWords := UInt64 × UInt64 × UInt64 × UInt64
+
+/-- Canonical SPL Token v1 program ID (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`). -/
+def TOKEN_PROGRAM_ID_WORDS : PubkeyWords :=
+  (TOKEN_PROG_W0, TOKEN_PROG_W1, TOKEN_PROG_W2, TOKEN_PROG_W3)
+
+/-- Exact SPL Token v1 `Account` state (165 bytes on-chain). -/
+structure SplTokenAccountV1 where
+  key             : PubkeyWords
+  accountOwner    : PubkeyWords   -- Solana runtime account.owner (must equal TOKEN_PROGRAM_ID_WORDS)
+  dataSize        : Nat           -- Solana runtime account.data.size (must equal 165 for SPL Token v1)
+  mint            : PubkeyWords   -- data[0..32]
+  owner           : PubkeyWords   -- data[32..64]
+  amount          : UInt64        -- data[64..72]
+  delegateOption  : UInt32        -- data[72..76] (0 = None, 1 = Some)
+  delegate        : PubkeyWords   -- data[76..108]
+  state           : UInt8         -- data[108] (0 = Uninitialized, 1 = Initialized, 2 = Frozen)
+  delegatedAmount : UInt64        -- data[121..129]
+  deriving DecidableEq, Repr
+
+/-- Exact SPL Token v1 `Mint` state (82 bytes on-chain). -/
+structure SplMintAccountV1 where
+  key           : PubkeyWords
+  accountOwner  : PubkeyWords
+  dataSize      : Nat           -- must equal 82 for SPL Token v1
+  supply        : UInt64        -- data[36..44]
+  decimals      : UInt8         -- data[44]
+  isInitialized : UInt8         -- data[45] (1 = true)
+  deriving DecidableEq, Repr
+
+/-- Structured SPL Token v1 CPI errors matching `spl_token::error::TokenError`. -/
+inductive SplTokenError where
+  | illegalOwner
+  | invalidAccountData
+  | mintMismatch
+  | uninitializedState
+  | accountFrozen
+  | ownerMismatch
+  | insufficientFunds
+  | overflow
+  | decimalsMismatch
+  deriving DecidableEq, Repr
+
+/-- Realistic SPL Token v1 `Transfer` state transition enforcing ALL on-chain checks:
+    1. `src.accountOwner = TOKEN_PROGRAM_ID` and `dst.accountOwner = TOKEN_PROGRAM_ID`
+    2. `src.dataSize = 165` and `dst.dataSize = 165` (rejects Token-2022 extensions / spoofed sizes)
+    3. `src.state = 1` and `dst.state = 1` (initialized & NOT frozen `state = 2`)
+    4. `src.mint = dst.mint`
+    5. `authority` signed AND (`authority = src.owner` OR valid delegate with
+       `delegateOption = 1`, `delegate = authority`, `delegatedAmount ≥ amount`),
+       decrementing `delegatedAmount` (and clearing `delegateOption = 0` when exhausted)
+    6. `src.amount ≥ amount` and overflow-free `dst.amount + amount` (with self-transfer safety). -/
+def splTokenTransferV1 (src dst : SplTokenAccountV1) (authority : PubkeyWords)
+    (authIsSigner : Bool) (amount : UInt64) :
+    Except SplTokenError (SplTokenAccountV1 × SplTokenAccountV1) :=
+  if src.accountOwner ≠ TOKEN_PROGRAM_ID_WORDS ∨ dst.accountOwner ≠ TOKEN_PROGRAM_ID_WORDS then
+    .error .illegalOwner
+  else if src.dataSize ≠ 165 ∨ dst.dataSize ≠ 165 then
+    .error .invalidAccountData
+  else if src.state = 0 ∨ dst.state = 0 then
+    .error .uninitializedState
+  else if src.state = 2 ∨ dst.state = 2 then
+    .error .accountFrozen
+  else if src.state ≠ 1 ∨ dst.state ≠ 1 then
+    .error .invalidAccountData
+  else if src.mint ≠ dst.mint then
+    .error .mintMismatch
+  else if !authIsSigner then
+    .error .ownerMismatch
+  else
+    let isOwner := authority = src.owner
+    let isDelegate := !isOwner ∧ src.delegateOption = 1 ∧ src.delegate = authority ∧ amount ≤ src.delegatedAmount
+    if ¬isOwner ∧ ¬isDelegate then
+      .error .ownerMismatch
+    else if src.amount < amount then
+      .error .insufficientFunds
+    else
+      let srcAuthUpdated :=
+        if isDelegate then
+          let newDel := src.delegatedAmount - amount
+          { src with
+            delegatedAmount := newDel
+            delegateOption := if newDel = 0 then 0 else src.delegateOption }
+        else src
+      if src.key = dst.key then
+        .ok (srcAuthUpdated, srcAuthUpdated)
+      else if dst.amount.toNat + amount.toNat ≥ 2 ^ 64 then
+        .error .overflow
+      else
+        .ok ({ srcAuthUpdated with amount := src.amount - amount },
+             { dst with amount := dst.amount + amount })
+
+/-- Realistic SPL Token v1 `TransferChecked` adding `Mint` owner (`TOKEN_PROGRAM_ID`), exact
+    82-byte mint size, `isInitialized = 1`, `src.mint = mint.key`, and `decimals = mint.decimals`. -/
+def splTokenTransferCheckedV1 (src dst : SplTokenAccountV1) (mint : SplMintAccountV1)
+    (authority : PubkeyWords) (authIsSigner : Bool) (amount : UInt64) (decimals : UInt8) :
+    Except SplTokenError (SplTokenAccountV1 × SplTokenAccountV1) :=
+  if mint.accountOwner ≠ TOKEN_PROGRAM_ID_WORDS then
+    .error .illegalOwner
+  else if mint.dataSize ≠ 82 then
+    .error .invalidAccountData
+  else if mint.isInitialized ≠ 1 then
+    .error .uninitializedState
+  else if decimals ≠ mint.decimals then
+    .error .decimalsMismatch
+  else if src.mint ≠ mint.key then
+    .error .mintMismatch
+  else
+    splTokenTransferV1 src dst authority authIsSigner amount
+
+theorem splTokenTransferV1_rejects_wrong_owner (src dst : SplTokenAccountV1)
+    (auth : PubkeyWords) (sig : Bool) (amt : UInt64)
+    (h : src.accountOwner ≠ TOKEN_PROGRAM_ID_WORDS ∨ dst.accountOwner ≠ TOKEN_PROGRAM_ID_WORDS) :
+    splTokenTransferV1 src dst auth sig amt = .error .illegalOwner := by
+  unfold splTokenTransferV1; simp [h]
+
+theorem splTokenTransferV1_rejects_bad_size (src dst : SplTokenAccountV1)
+    (auth : PubkeyWords) (sig : Bool) (amt : UInt64)
+    (hOwn : src.accountOwner = TOKEN_PROGRAM_ID_WORDS ∧ dst.accountOwner = TOKEN_PROGRAM_ID_WORDS)
+    (hSz : src.dataSize ≠ 165 ∨ dst.dataSize ≠ 165) :
+    splTokenTransferV1 src dst auth sig amt = .error .invalidAccountData := by
+  unfold splTokenTransferV1; simp [hOwn.1, hOwn.2, hSz]
+
+theorem splTokenTransferV1_rejects_frozen (src dst : SplTokenAccountV1)
+    (auth : PubkeyWords) (sig : Bool) (amt : UInt64)
+    (hOwn : src.accountOwner = TOKEN_PROGRAM_ID_WORDS ∧ dst.accountOwner = TOKEN_PROGRAM_ID_WORDS)
+    (hSz : src.dataSize = 165 ∧ dst.dataSize = 165)
+    (hInit : src.state ≠ 0 ∧ dst.state ≠ 0)
+    (hFrz : src.state = 2 ∨ dst.state = 2) :
+    splTokenTransferV1 src dst auth sig amt = .error .accountFrozen := by
+  unfold splTokenTransferV1; simp [hOwn.1, hOwn.2, hSz.1, hSz.2, hInit.1, hInit.2, hFrz]
+
+theorem splTokenTransferV1_rejects_mint_mismatch (src dst : SplTokenAccountV1)
+    (auth : PubkeyWords) (sig : Bool) (amt : UInt64)
+    (hOwn : src.accountOwner = TOKEN_PROGRAM_ID_WORDS ∧ dst.accountOwner = TOKEN_PROGRAM_ID_WORDS)
+    (hSz : src.dataSize = 165 ∧ dst.dataSize = 165)
+    (hSt : src.state = 1 ∧ dst.state = 1)
+    (hMint : src.mint ≠ dst.mint) :
+    splTokenTransferV1 src dst auth sig amt = .error .mintMismatch := by
+  unfold splTokenTransferV1; simp [hOwn.1, hOwn.2, hSz.1, hSz.2, hSt.1, hSt.2, hMint]
+
+theorem splTokenTransferV1_rejects_unauthorized (src dst : SplTokenAccountV1)
+    (auth : PubkeyWords) (sig : Bool) (amt : UInt64)
+    (hOwn : src.accountOwner = TOKEN_PROGRAM_ID_WORDS ∧ dst.accountOwner = TOKEN_PROGRAM_ID_WORDS)
+    (hSz : src.dataSize = 165 ∧ dst.dataSize = 165)
+    (hSt : src.state = 1 ∧ dst.state = 1)
+    (hMint : src.mint = dst.mint)
+    (hUnauth : ¬sig ∨ (auth ≠ src.owner ∧ ¬(src.delegateOption = 1 ∧ src.delegate = auth ∧ amt ≤ src.delegatedAmount))) :
+    splTokenTransferV1 src dst auth sig amt = .error .ownerMismatch := by
+  unfold splTokenTransferV1
+  simp only [hOwn.1, hOwn.2, hSz.1, hSz.2, hSt.1, hSt.2, hMint, ne_eq, not_true_eq_false, or_self, ↓reduceIte]
+  rcases hUnauth with hNoSig | ⟨hNotOwn, hNotDel⟩
+  · have hF : sig = false := by cases sig <;> simp at hNoSig ⊢
+    simp [hF]
+  · cases sig
+    · simp
+    · simp [hNotOwn, hNotDel]
+
+/-- **UNIVERSAL THEOREM (`splTokenTransferV1_ok_invariants`)**:
+    Whenever `splTokenTransferV1 src dst auth sig amt = .ok (src', dst')`, ALL SPL Token v1
+    safety invariants hold unconditionally:
+    1. Both accounts are owned by `TOKEN_PROGRAM_ID`, have exact size `165`, are `Initialized` (`1`),
+       and share the exact same `mint`.
+    2. `auth` signed AND is either `src.owner` OR a valid delegate (`delegateOption = 1`,
+       `delegate = auth`, `amt ≤ delegatedAmount`, with `src'.delegatedAmount = src.delegatedAmount - amt`).
+    3. For distinct accounts (`src.key ≠ dst.key`), total supply is STRICTLY CONSERVED:
+       `src'.amount.toNat + dst'.amount.toNat = src.amount.toNat + dst.amount.toNat`! -/
+theorem splTokenTransferV1_ok_invariants (src dst src' dst' : SplTokenAccountV1)
+    (auth : PubkeyWords) (sig : Bool) (amt : UInt64)
+    (hOk : splTokenTransferV1 src dst auth sig amt = .ok (src', dst')) :
+    src.accountOwner = TOKEN_PROGRAM_ID_WORDS ∧ dst.accountOwner = TOKEN_PROGRAM_ID_WORDS ∧
+    src.dataSize = 165 ∧ dst.dataSize = 165 ∧
+    src.state = 1 ∧ dst.state = 1 ∧
+    src.mint = dst.mint ∧
+    sig = true ∧
+    (auth = src.owner ∨
+      (src.delegateOption = 1 ∧ src.delegate = auth ∧ amt ≤ src.delegatedAmount ∧
+       src'.delegatedAmount = src.delegatedAmount - amt)) ∧
+    (src.key ≠ dst.key → src'.amount.toNat + dst'.amount.toNat = src.amount.toNat + dst.amount.toNat) := by
+  unfold splTokenTransferV1 at hOk
+  split at hOk; · cases hOk
+  rename_i hOwn
+  split at hOk; · cases hOk
+  rename_i hSz
+  split at hOk; · cases hOk
+  split at hOk; · cases hOk
+  split at hOk; · cases hOk
+  rename_i hSt
+  split at hOk; · cases hOk
+  rename_i hMint
+  split at hOk; · cases hOk
+  rename_i hSig
+  dsimp only at hOk
+  split at hOk; · cases hOk
+  rename_i hAuth
+  split at hOk; · cases hOk
+  rename_i hAmt
+  have hOwn1 : src.accountOwner = TOKEN_PROGRAM_ID_WORDS := Classical.byContradiction (fun hc => hOwn (Or.inl hc))
+  have hOwn2 : dst.accountOwner = TOKEN_PROGRAM_ID_WORDS := Classical.byContradiction (fun hc => hOwn (Or.inr hc))
+  have hSz1 : src.dataSize = 165 := Classical.byContradiction (fun hc => hSz (Or.inl hc))
+  have hSz2 : dst.dataSize = 165 := Classical.byContradiction (fun hc => hSz (Or.inr hc))
+  have hSt1 : src.state = 1 := Classical.byContradiction (fun hc => hSt (Or.inl hc))
+  have hSt2 : dst.state = 1 := Classical.byContradiction (fun hc => hSt (Or.inr hc))
+  have hMintEq : src.mint = dst.mint := Classical.byContradiction hMint
+  have hSigT : sig = true := by cases sig <;> simp at hSig ⊢
+  have hAmtLe : amt.toNat ≤ src.amount.toNat := by
+    have hGe : ¬ (src.amount.toNat < amt.toNat) := fun hlt => hAmt (UInt64.lt_iff_toNat_lt.mpr hlt)
+    omega
+  have hAuthDisj : auth = src.owner ∨ (auth ≠ src.owner ∧ src.delegateOption = 1 ∧ src.delegate = auth ∧ amt ≤ src.delegatedAmount) := by
+    by_cases ho : auth = src.owner
+    · exact Or.inl ho
+    · right
+      have hDel : ¬¬(¬(auth = src.owner) ∧ src.delegateOption = 1 ∧ src.delegate = auth ∧ amt ≤ src.delegatedAmount) :=
+        fun hnd => hAuth ⟨ho, fun hd => hnd ⟨ho, hd.2⟩⟩
+      exact Classical.byContradiction fun hn => hDel hn
+  refine ⟨hOwn1, hOwn2, hSz1, hSz2, hSt1, hSt2, hMintEq, hSigT, ?_, ?_⟩
+  · rcases hAuthDisj with hO | hD
+    · exact Or.inl hO
+    · right
+      refine ⟨hD.2.1, hD.2.2.1, hD.2.2.2, ?_⟩
+      have hIsDel : (!decide (auth = src.owner) = true ∧ src.delegateOption = 1 ∧ src.delegate = auth ∧ amt ≤ src.delegatedAmount) := by
+        simp [hD.1, hD.2.1, hD.2.2.1, hD.2.2.2]
+      split at hOk
+      · cases hOk; simp [hD.1, hIsDel]
+      · split at hOk
+        · cases hOk
+        · cases hOk; simp [hD.1, hIsDel]
+  · intro hNeKey
+    simp only [hNeKey, ↓reduceIte] at hOk
+    split at hOk
+    · cases hOk
+    · rename_i hNoOv
+      cases hOk
+      have hSub : (src.amount - amt).toNat = src.amount.toNat - amt.toNat :=
+        u64_sub_toNat_le src.amount amt hAmtLe
+      have hAdd : (dst.amount + amt).toNat = dst.amount.toNat + amt.toNat :=
+        u64_add_toNat_lt dst.amount amt (by omega)
+      simp only [hSub, hAdd]
+      omega
 
 end LeanSVM.CPI

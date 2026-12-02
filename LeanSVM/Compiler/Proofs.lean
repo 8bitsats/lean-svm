@@ -17,7 +17,6 @@
     `.storeStackImm`, `.stackAddr` — proving exact semantics AND zero live-register /
     stack-slot clobbering!).
 -/
-import Std.Tactic.BVDecide
 import LeanSVM.Compiler.IR
 import LeanSVM.Compiler.Lower
 import LeanSVM.Compiler.Optimize

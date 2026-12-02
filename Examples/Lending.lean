@@ -32,7 +32,6 @@
     [48..56]  debtIndex   : u64
 -/
 import LeanSVM
-import Std.Tactic.BVDecide
 
 open LeanSVM
 open LeanSVM.Math

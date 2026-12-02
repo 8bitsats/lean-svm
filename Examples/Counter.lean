@@ -12,7 +12,6 @@
     `3`            : Reset (requires signer; set count = 0)
 -/
 import LeanSVM
-import Std.Tactic.BVDecide
 
 open LeanSVM
 
