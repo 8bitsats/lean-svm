@@ -2790,7 +2790,9 @@ def validateOptProgram (rawProg optProg : Program) (cert : OptProgramCert) : Boo
   (cert.helperTraces.length == rawProg.helpers.size) &&
   validateFuncOptTrace rawProg.entry optProg.entry cert.entryTrace &&
   (List.zip (rawProg.helpers.toList.zip cert.optHelpers.toList) cert.helperTraces).all
-    (fun ((hRaw, hOpt), tr) => validateFuncOptTrace hRaw hOpt tr) &&
+    (fun ((hRaw, hOpt), tr) =>
+      (hRaw.stackAllocBytes == hOpt.stackAllocBytes) &&
+      validateFuncOptTrace hRaw hOpt tr) &&
   decide (optProg.entry.params = pruned.entry.params) &&
   decide (optProg.entry.blocks = pruned.entry.blocks) &&
   (optProg.helpers.size == pruned.helpers.size) &&
@@ -2798,13 +2800,28 @@ def validateOptProgram (rawProg optProg : Program) (cert : OptProgramCert) : Boo
     (fun (h1, h2) =>
       (h1.labelPrefix == h2.labelPrefix) &&
       decide (h1.params = h2.params) &&
-      decide (h1.blocks = h2.blocks))
+      decide (h1.blocks = h2.blocks) &&
+      (h1.stackAllocBytes == h2.stackAllocBytes)) &&
+  (rawProg.rodata.data == optProg.rodata.data) &&
+  (rawProg.entry.stackAllocBytes == optProg.entry.stackAllocBytes)
+
+/-- Helper lemma extracting entry arity preservation from `validateOptProgram`. -/
+theorem validateOptProgram_entry_params_eq {σ : Type} (sys : IRSyscallSem σ) (hMemset : MemsetSyscallSpec sys)
+    (rawProg optProg : Program) (cert : OptProgramCert)
+    (hValid : validateOptProgram rawProg optProg cert = true) :
+    rawProg.entry.params.size = optProg.entry.params.size := by
+  unfold validateOptProgram at hValid
+  simp only [Bool.and_eq_true] at hValid
+  exact (validateFuncOptTrace_sound sys hMemset rawProg.entry optProg.entry cert.entryTrace
+    hValid.1.1.1.1.1.1.1.2).2.1
 
 /-- **MAIN THEOREM (`validateOptProgram` Whole-Program End-to-End Soundness)**:
     Whenever `validateOptProgram rawProg optProg cert = true` and `sys` satisfies
     `MemsetSyscallSpec sys` (e.g. `CompileProofs.solanaSyscallSem` via `solanaSyscallSem_memsetSpec`),
     `rawProg` and `optProg` have **BIDIRECTIONALLY IDENTICAL** whole-program `evalIRProg`
-    semantics across arbitrary interprocedural helper calls, memory states, and host environments! -/
+    semantics across arbitrary interprocedural helper calls, memory states, and host environments,
+    AND identical `.rodata` (`rawProg.rodata = optProg.rodata`) and entry stack allocation
+    (`rawProg.entry.stackAllocBytes = optProg.entry.stackAllocBytes`)! -/
 theorem validateOptProgram_sound {σ : Type} (sys : IRSyscallSem σ) (hMemset : MemsetSyscallSpec sys)
     (rawProg optProg : Program) (cert : OptProgramCert)
     (hValid : validateOptProgram rawProg optProg cert = true) :
@@ -2813,10 +2830,12 @@ theorem validateOptProgram_sound {σ : Type} (sys : IRSyscallSem σ) (hMemset : 
       ∃ fuel', evalIRProg optProg sys fuel' inputPtr mem sp ro env = .halted rv mem' env') ∧
     (∀ fuel inputPtr mem sp ro env rv mem' env',
       evalIRProg optProg sys fuel inputPtr mem sp ro env = .halted rv mem' env' →
-      ∃ fuel', evalIRProg rawProg sys fuel' inputPtr mem sp ro env = .halted rv mem' env') := by
+      ∃ fuel', evalIRProg rawProg sys fuel' inputPtr mem sp ro env = .halted rv mem' env') ∧
+    rawProg.rodata = optProg.rodata ∧
+    rawProg.entry.stackAllocBytes = optProg.entry.stackAllocBytes := by
   unfold validateOptProgram at hValid
   simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hValid
-  rcases hValid with ⟨⟨⟨⟨⟨⟨⟨hHSz, hTrLen⟩, hEntryTr⟩, hHelpTr⟩, hPrEPar⟩, hPrEBlk⟩, hPrHSz⟩, hPrHAll⟩
+  rcases hValid with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hHSz, hTrLen⟩, hEntryTr⟩, hHelpTr⟩, hPrEPar⟩, hPrEBlk⟩, hPrHSz⟩, hPrHAll⟩, hRodata⟩, hStack⟩
   let midProg : Program := { rawProg with entry := optProg.entry, helpers := cert.optHelpers }
   let pruned := removeDeadHelpers midProg
   have ⟨_, _, hEntryEq⟩ := validateFuncOptTrace_sound sys hMemset rawProg.entry optProg.entry cert.entryTrace hEntryTr
@@ -2851,7 +2870,7 @@ theorem validateOptProgram_sound {σ : Type} (sys : IRSyscallSem σ) (hMemset : 
             exact ih ys trs' (by simpa using hL) (by simpa using hT)
               (fun p hp => hAll p (List.mem_cons_of_mem _ hp)) lbl
   have hRawMid := hHelpPair rawProg.helpers.toList cert.optHelpers.toList cert.helperTraces
-    (by simpa using hHSz) (by simpa using hTrLen) hHelpTr
+    (by simpa using hHSz) (by simpa using hTrLen) (fun p hp => (hHelpTr p hp).2)
   -- Lift `rawProg ↔ midProg` via universal interprocedural lifting!
   have hRawToMid : ∀ fuel inputPtr mem sp ro env rv mem' env',
       evalIRProg rawProg sys fuel inputPtr mem sp ro env = .halted rv mem' env' →
@@ -2893,7 +2912,7 @@ theorem validateOptProgram_sound {σ : Type} (sys : IRSyscallSem σ) (hMemset : 
         | true => exact Or.inr ⟨x, y, rfl, rfl, congrArg Array.size hP1, funcSameProgEquiv_of_same_params_blocks sys x y hP1 hB1⟩
         | false => exact ih ys (by simpa using hL) (fun p hp => hAll p (List.mem_cons_of_mem _ hp)) lbl
   have hOptPr := hPrOptPair optProg.helpers.toList pruned.helpers.toList (by simpa using hPrHSz)
-    (fun p hp => ⟨(hPrHAll p hp).1.1, (hPrHAll p hp).1.2, (hPrHAll p hp).2⟩)
+    (fun p hp => ⟨(hPrHAll p hp).1.1.1, (hPrHAll p hp).1.1.2, (hPrHAll p hp).1.2⟩)
   have hEntryPrOpt := funcSameProgEquiv_of_same_params_blocks sys optProg.entry pruned.entry hPrEPar hPrEBlk
   have hPrToOpt : ∀ fuel inputPtr mem sp ro env rv mem' env',
       evalIRProg pruned sys fuel inputPtr mem sp ro env = .halted rv mem' env' →
@@ -2913,8 +2932,8 @@ theorem validateOptProgram_sound {σ : Type} (sys : IRSyscallSem σ) (hMemset : 
         rcases hOptPr lbl with ⟨hn1, _⟩ | ⟨h1', h2, hf1', hf2, hPar, hEq⟩
         · rw [hf1] at hn1; cases hn1
         · rw [hf1] at hf1'; cases hf1'; exact ⟨h2, hf2, hPar.symm, fun P => (hEq P).1⟩)
-  -- Compose `rawProg ↔ midProg = pruned ↔ optProg`!
-  constructor
+  -- Compose `rawProg ↔ midProg = pruned ↔ optProg` + `.rodata` and `stackAllocBytes` equality!
+  refine ⟨?_, ?_, ByteArray.ext hRodata, hStack⟩
   · intro fuel inputPtr mem sp ro env rv mem' env' h
     rcases hRawToMid fuel inputPtr mem sp ro env rv mem' env' h with ⟨f1, hf1⟩
     rw [← removeDeadHelpers_evalIRProg_sound midProg sys f1 inputPtr mem sp ro env] at hf1
@@ -2935,7 +2954,9 @@ theorem validateOptProgram_solana_sound
       ∃ fuel', evalIRProg optProg CompileProofs.solanaSyscallSem fuel' inputPtr mem sp ro env = .halted rv mem' env') ∧
     (∀ fuel inputPtr mem sp ro env rv mem' env',
       evalIRProg optProg CompileProofs.solanaSyscallSem fuel inputPtr mem sp ro env = .halted rv mem' env' →
-      ∃ fuel', evalIRProg rawProg CompileProofs.solanaSyscallSem fuel' inputPtr mem sp ro env = .halted rv mem' env') :=
+      ∃ fuel', evalIRProg rawProg CompileProofs.solanaSyscallSem fuel' inputPtr mem sp ro env = .halted rv mem' env') ∧
+    rawProg.rodata = optProg.rodata ∧
+    rawProg.entry.stackAllocBytes = optProg.entry.stackAllocBytes :=
   validateOptProgram_sound CompileProofs.solanaSyscallSem solanaSyscallSem_memsetSpec rawProg optProg cert hValid
 
 /-! ## 11. Concrete Non-Vacuity Witness Theorems (Zero Tautologies!) -/
@@ -3075,7 +3096,9 @@ theorem witnessRawProg_opt_equiv :
       ∃ fuel', evalIRProg witnessOptProg CompileProofs.solanaSyscallSem fuel' inputPtr mem sp ro env = .halted rv mem' env') ∧
     (∀ fuel inputPtr mem sp ro env rv mem' env',
       evalIRProg witnessOptProg CompileProofs.solanaSyscallSem fuel inputPtr mem sp ro env = .halted rv mem' env' →
-      ∃ fuel', evalIRProg witnessRawProg CompileProofs.solanaSyscallSem fuel' inputPtr mem sp ro env = .halted rv mem' env') :=
+      ∃ fuel', evalIRProg witnessRawProg CompileProofs.solanaSyscallSem fuel' inputPtr mem sp ro env = .halted rv mem' env') ∧
+    witnessRawProg.rodata = witnessOptProg.rodata ∧
+    witnessRawProg.entry.stackAllocBytes = witnessOptProg.entry.stackAllocBytes :=
   validateOptProgram_solana_sound witnessRawProg witnessOptProg witnessOptCert witnessRawProg_validateOpt.1
 
 end LeanSVM.Compiler.OptimizeProofs

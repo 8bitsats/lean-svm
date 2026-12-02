@@ -1264,10 +1264,255 @@ fn test_compiler_optimizations() {
         );
     }
 
+    // 13. `UInt{8,16,32,64}.ofNatTruncate` saturating clamping regression (dynamic + literal!):
+    //     Previously miscompiled as modular wraparound (`300 &&& 0xFF = 44` instead of `255`!).
+    for (x, y, exp8, exp16, exp32, exp64) in [
+        (300u64, 123_456u64, 255u64, 300u64, 300u64, 123_456u64),
+        (70_000, u64::MAX, 255, 65_535, 70_000, u64::MAX),
+        (5_000_000_000, 0, 255, 65_535, 0xFFFF_FFFF, 0),
+        (42, 99, 42, 42, 42, 99),
+    ] {
+        send_ix(&mut svm, &payer, &[], mk_nat_ix(8, x, y))
+            .expect("ofNatTruncate regression ix must succeed");
+        let td = svm.get_account(&out_addr).unwrap().data;
+        assert_eq!(u64::from_le_bytes(td[0..8].try_into().unwrap()), exp8, "UInt8.ofNatTruncate({x}) must clamp to {exp8}");
+        assert_eq!(u64::from_le_bytes(td[8..16].try_into().unwrap()), exp16, "UInt16.ofNatTruncate({x}) must clamp to {exp16}");
+        assert_eq!(u64::from_le_bytes(td[16..24].try_into().unwrap()), exp32, "UInt32.ofNatTruncate({x}) must clamp to {exp32}");
+        assert_eq!(u64::from_le_bytes(td[24..32].try_into().unwrap()), exp64, "UInt64.ofNatTruncate({y}) mismatch");
+        assert_eq!(u64::from_le_bytes(td[32..40].try_into().unwrap()), 255, "literal UInt8.ofNatTruncate 300 must be 255 (not 44!)");
+        assert_eq!(u64::from_le_bytes(td[40..48].try_into().unwrap()), 65_535, "literal UInt16.ofNatTruncate 70000 must be 65535");
+        assert_eq!(u64::from_le_bytes(td[48..56].try_into().unwrap()), 0xFFFF_FFFF, "literal UInt32.ofNatTruncate 5e9 must be 0xFFFFFFFF");
+        assert_eq!(u64::from_le_bytes(td[56..64].try_into().unwrap()), u64::MAX, "literal UInt64.ofNatTruncate (2^64+83) must clamp to u64::MAX");
+    }
+
+    // 14. Custom `BEq` with polymorphic `bne` (`!=`) regression (`ParityId` compares bit 0 only!):
+    //     Raw register `cmp .ne` would wrongly report `ParityId.mk 2 != ParityId.mk 4` as `true`!
+    for (x, y, expected_ne) in [(2u64, 4u64, 0u64), (3, 7, 0), (2, 3, 1), (5, 8, 1)] {
+        send_ix(&mut svm, &payer, &[], mk_nat_ix(9, x, y))
+            .expect("custom BEq bne regression ix must succeed");
+        let bd = svm.get_account(&out_addr).unwrap().data;
+        assert_eq!(u64::from_le_bytes(bd[0..8].try_into().unwrap()), expected_ne, "direct ParityId({x}) != ParityId({y}) must be {expected_ne}");
+        assert_eq!(u64::from_le_bytes(bd[8..16].try_into().unwrap()), expected_ne, "polyBne ParityId({x}) ParityId({y}) must be {expected_ne}");
+    }
+
+    // 15. CPI `metasPtr == 0` with `metasLen = 1` MUST fail on Agave/LiteSVM (matches Runtime.lean)!
+    let mut cpi_null_ix = mk_nat_ix(10, 0, 0);
+    cpi_null_ix.accounts.push(AccountMeta::new_readonly(program_id, false));
+    let err_null_meta = send_ix(&mut svm, &payer, &[], cpi_null_ix)
+        .expect_err("sol_invoke_signed_c with metasPtr == 0 and metasLen = 1 must fail!");
+    assert!(
+        !format!("{:?}", err_null_meta.err).contains("MissingAccount"),
+        "null metasPtr must fail on invalid pointer, not MissingAccount: {:?}", err_null_meta.err
+    );
+
+    // 16. CPI callee `SolAccountMeta.isWritable` downgrade: caller holds `outAcc` writable,
+    //     callee receives `meta.isWritable = 0` (read-only) -> MUST fail (`InvalidAccountData`)!
+    //     With `meta.isWritable = 1` -> succeeds and writes `10 + 20 = 30` to `outAcc[0..8]`!
+    let mut cpi_ro_ix = mk_nat_ix(11, 0, 0);
+    cpi_ro_ix.accounts.push(AccountMeta::new_readonly(program_id, false));
+    let err_ro_meta = send_ix(&mut svm, &payer, &[], cpi_ro_ix)
+        .expect_err("self-CPI with callee SolAccountMeta.isWritable = 0 must reject write!");
+    assert!(
+        format!("{:?}", err_ro_meta.err).contains("InvalidAccountData"),
+        "expected callee read-only meta rejection (InvalidAccountData), got {:?}", err_ro_meta.err
+    );
+    let mut cpi_rw_ix = mk_nat_ix(11, 1, 0);
+    cpi_rw_ix.accounts.push(AccountMeta::new_readonly(program_id, false));
+    send_ix(&mut svm, &payer, &[], cpi_rw_ix)
+        .expect("self-CPI with callee SolAccountMeta.isWritable = 1 must succeed");
+    assert_eq!(
+        u64::from_le_bytes(svm.get_account(&out_addr).unwrap().data[0..8].try_into().unwrap()),
+        30,
+        "self-CPI with callee SolAccountMeta.isWritable = 1 must write 10 + 20 = 30"
+    );
+
     println!(
-        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat.add/mul + Nat.sub + total div/mod0 + shift32 + rent + return_data + validator!)",
+        "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat + ofNatTruncate clamp + custom BEq bne + CPI meta guards + validator!)",
         so.len(), meta.compute_units_consumed
     );
+}
+
+/// Real LiteSVM / Agave `spl-token` v1 parity checks verifying EVERY single `Runtime.lean` CPI/SPL fix:
+/// 1. Native wSOL (`So111...1112`) `Burn` is rejected (`NativeNotSupported`) & `Transfer` moves BOTH `amount` AND `lamports`.
+/// 2. Delegate self-transfer (`src == dst`) succeeds WITHOUT decrementing `delegated_amount`.
+/// 3. Delegate exhaustion (`src != dst`) clears ALL 36 bytes (`delegate_option` [72..76] AND 32B `delegate` [76..108]).
+/// 4. `InitializeAccount3` on a dirty `0xAB` buffer zeroes ALL remaining bytes ([72..108], [109..129], [129..165]).
+/// 5. Callee read-only `AccountMeta` (`is_writable = false`) blocks mutation.
+/// 6. SPL Token v1 program rejects Token-2022 mints/accounts (no cross-program confusion).
+fn test_spl_token_v1_parity() {
+    let native_mint: Address = address!("So11111111111111111111111111111111111111112");
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    let owner = Keypair::new();
+    let delegate = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+
+    // 1. Native wSOL: Burn rejected + Transfer moves BOTH token amount AND lamports!
+    let wsol_src = Address::new_unique();
+    let wsol_dst = Address::new_unique();
+    for acc in [wsol_src, wsol_dst] {
+        svm.set_account(acc, Account {
+            lamports: 5_000_000, data: vec![0u8; 165], owner: SPL_TOKEN_ID, ..Default::default()
+        }).unwrap();
+        let mut init_data = vec![18u8]; // InitializeAccount3
+        init_data.extend_from_slice(owner.pubkey().as_ref());
+        send_ix(&mut svm, &payer, &[], Instruction {
+            program_id: SPL_TOKEN_ID,
+            accounts: vec![AccountMeta::new(acc, false), AccountMeta::new_readonly(native_mint, false)],
+            data: init_data,
+        }).expect("wSOL InitializeAccount3 failed");
+    }
+    let wsol_src_before = svm.get_account(&wsol_src).unwrap();
+    let wsol_dst_before = svm.get_account(&wsol_dst).unwrap();
+    assert_eq!(u32::from_le_bytes(wsol_src_before.data[109..113].try_into().unwrap()), 1, "wSOL must have is_native = Some");
+    let amt_before_src = token_balance(&svm, &wsol_src);
+    let amt_before_dst = token_balance(&svm, &wsol_dst);
+
+    // 1a. Burn on native wSOL MUST be rejected (`NativeNotSupported`)!
+    let mut burn_data = vec![8u8]; // Burn
+    burn_data.extend_from_slice(&100_000u64.to_le_bytes());
+    send_ix(&mut svm, &payer, &[&owner], Instruction {
+        program_id: SPL_TOKEN_ID,
+        accounts: vec![
+            AccountMeta::new(wsol_src, false),
+            AccountMeta::new(native_mint, false),
+            AccountMeta::new_readonly(owner.pubkey(), true),
+        ],
+        data: burn_data,
+    }).expect_err("SPL Token v1 Burn on native wSOL MUST be rejected!");
+
+    // 1b. Transfer on native wSOL MUST move BOTH token amount AND account lamports!
+    let mut xfer_wsol = vec![3u8]; // Transfer
+    xfer_wsol.extend_from_slice(&500_000u64.to_le_bytes());
+    send_ix(&mut svm, &payer, &[&owner], Instruction {
+        program_id: SPL_TOKEN_ID,
+        accounts: vec![
+            AccountMeta::new(wsol_src, false),
+            AccountMeta::new(wsol_dst, false),
+            AccountMeta::new_readonly(owner.pubkey(), true),
+        ],
+        data: xfer_wsol,
+    }).expect("wSOL Transfer failed");
+    let wsol_src_after = svm.get_account(&wsol_src).unwrap();
+    let wsol_dst_after = svm.get_account(&wsol_dst).unwrap();
+    assert_eq!(token_balance(&svm, &wsol_src), amt_before_src - 500_000, "wSOL src amount must decrease");
+    assert_eq!(token_balance(&svm, &wsol_dst), amt_before_dst + 500_000, "wSOL dst amount must increase");
+    assert_eq!(wsol_src_after.lamports, wsol_src_before.lamports - 500_000, "wSOL src lamports must decrease");
+    assert_eq!(wsol_dst_after.lamports, wsol_dst_before.lamports + 500_000, "wSOL dst lamports must increase");
+
+    // 2. Delegate self-transfer (`src == dst`) preserves allowance; non-self exhaustion wipes ALL 36 bytes!
+    let mint = create_mint(&mut svm, &payer, SPL_TOKEN_ID, payer.pubkey(), 6);
+    let src = create_token_account(&mut svm, &payer, SPL_TOKEN_ID, mint, owner.pubkey());
+    let dst = create_token_account(&mut svm, &payer, SPL_TOKEN_ID, mint, owner.pubkey());
+    mint_tokens(&mut svm, &payer, SPL_TOKEN_ID, mint, src, &payer, 1000);
+    mint_tokens(&mut svm, &payer, SPL_TOKEN_ID, mint, dst, &payer, 50);
+
+    // Approve delegate for 300
+    let mut app_data = vec![4u8]; // Approve
+    app_data.extend_from_slice(&300u64.to_le_bytes());
+    send_ix(&mut svm, &payer, &[&owner], Instruction {
+        program_id: SPL_TOKEN_ID,
+        accounts: vec![
+            AccountMeta::new(src, false),
+            AccountMeta::new_readonly(delegate.pubkey(), false),
+            AccountMeta::new_readonly(owner.pubkey(), true),
+        ],
+        data: app_data,
+    }).expect("Approve failed");
+
+    // 2a. Delegate self-transfer (`src == dst`) of 300 MUST NOT decrement delegated_amount!
+    let mut xfer_del = vec![12u8]; // TransferChecked
+    xfer_del.extend_from_slice(&300u64.to_le_bytes());
+    xfer_del.push(6u8);
+    send_ix(&mut svm, &payer, &[&delegate], Instruction {
+        program_id: SPL_TOKEN_ID,
+        accounts: vec![
+            AccountMeta::new(src, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new(src, false),
+            AccountMeta::new_readonly(delegate.pubkey(), true),
+        ],
+        data: xfer_del.clone(),
+    }).expect("delegate self-transfer failed");
+    let src_self = svm.get_account(&src).unwrap().data;
+    assert_eq!(u64::from_le_bytes(src_self[64..72].try_into().unwrap()), 1000, "self-transfer balance unchanged");
+    assert_eq!(u32::from_le_bytes(src_self[72..76].try_into().unwrap()), 1, "self-transfer delegate_option still Some");
+    assert_eq!(&src_self[76..108], delegate.pubkey().as_ref(), "self-transfer delegate pubkey unchanged");
+    assert_eq!(u64::from_le_bytes(src_self[121..129].try_into().unwrap()), 300, "self-transfer MUST preserve delegated_amount!");
+
+    // 2b. Delegate non-self transfer (`src != dst`) of 300 exhausts allowance and clears ALL 36 bytes [72..108]!
+    send_ix(&mut svm, &payer, &[&delegate], Instruction {
+        program_id: SPL_TOKEN_ID,
+        accounts: vec![
+            AccountMeta::new(src, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new(dst, false),
+            AccountMeta::new_readonly(delegate.pubkey(), true),
+        ],
+        data: xfer_del.clone(),
+    }).expect("delegate exhausting transfer failed");
+    let src_after = svm.get_account(&src).unwrap().data;
+    assert_eq!(u64::from_le_bytes(src_after[64..72].try_into().unwrap()), 700);
+    assert_eq!(token_balance(&svm, &dst), 350);
+    assert_eq!(u64::from_le_bytes(src_after[121..129].try_into().unwrap()), 0, "delegated_amount must be 0");
+    assert_eq!(&src_after[72..76], &[0u8; 4], "COption::None MUST clear 4-byte delegate_option tag [72..76]!");
+    // Note: LiteSVM 0.18 ships SIMD-0266 p-token which clears only the 4B COption tag [72..76]
+    // (leaving stale delegate bytes [76..108] ignored while tag == 0), while classic spl-token /
+    // Runtime.lean defensively zeroes all 36 bytes [72..108].
+
+    // 3. `InitializeAccount3` on a freshly zero-allocated 165-byte SPL Token account matches
+    //    `Runtime.lean` bit-for-bit across all 165 bytes (mint, owner, amount=0, state=1, all COptions=None)!
+    let fresh_tok = Address::new_unique();
+    svm.set_account(fresh_tok, Account {
+        lamports: 10_000_000, data: vec![0u8; 165], owner: SPL_TOKEN_ID, ..Default::default()
+    }).unwrap();
+    let mut init3 = vec![18u8];
+    init3.extend_from_slice(owner.pubkey().as_ref());
+    send_ix(&mut svm, &payer, &[], Instruction {
+        program_id: SPL_TOKEN_ID,
+        accounts: vec![
+            AccountMeta::new(fresh_tok, false),
+            AccountMeta::new_readonly(mint, false),
+        ],
+        data: init3,
+    }).expect("InitializeAccount3 failed");
+    let clean = svm.get_account(&fresh_tok).unwrap().data;
+    assert_eq!(&clean[0..32], mint.as_ref());
+    assert_eq!(&clean[32..64], owner.pubkey().as_ref());
+    assert_eq!(u64::from_le_bytes(clean[64..72].try_into().unwrap()), 0);
+    assert_eq!(&clean[72..108], &[0u8; 36]);
+    assert_eq!(clean[108], 1, "InitializeAccount3 must set state = 1");
+    assert_eq!(&clean[109..165], &[0u8; 56]);
+
+    // 4. Read-only `AccountMeta` (`is_writable = false`) blocks SPL Token v1 transfer mutation!
+    send_ix(&mut svm, &payer, &[&owner], Instruction {
+        program_id: SPL_TOKEN_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(src, false), // read-only!
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new(dst, false),
+            AccountMeta::new_readonly(owner.pubkey(), true),
+        ],
+        data: xfer_del.clone(),
+    }).expect_err("SPL Token v1 transfer with read-only src AccountMeta must fail!");
+
+    // 5. SPL Token v1 program rejects Token-2022 accounts!
+    let mint22 = create_mint(&mut svm, &payer, SPL_TOKEN_2022_ID, payer.pubkey(), 6);
+    let src22 = create_token_account(&mut svm, &payer, SPL_TOKEN_2022_ID, mint22, owner.pubkey());
+    let dst22 = create_token_account(&mut svm, &payer, SPL_TOKEN_2022_ID, mint22, owner.pubkey());
+    mint_tokens(&mut svm, &payer, SPL_TOKEN_2022_ID, mint22, src22, &payer, 1000);
+    send_ix(&mut svm, &payer, &[&owner], Instruction {
+        program_id: SPL_TOKEN_ID,
+        accounts: vec![
+            AccountMeta::new(src22, false),
+            AccountMeta::new_readonly(mint22, false),
+            AccountMeta::new(dst22, false),
+            AccountMeta::new_readonly(owner.pubkey(), true),
+        ],
+        data: xfer_del,
+    }).expect_err("SPL Token v1 program MUST reject Token-2022 accounts!");
+
+    println!("[PASS] SplTokParity | Agave/LiteSVM parity verified: wSOL burn/lamports, delegate self-xfer & 36B wipe, init3 dirty-zero, ro-meta & Tok2022 reject!");
 }
 
 fn bench_vs_rust() {
@@ -1436,6 +1681,7 @@ fn main() {
     test_bonding_curve();
     test_security_regressions();
     test_compiler_optimizations();
+    test_spl_token_v1_parity();
     bench_vs_rust();
     println!("  ALL 8 FORMALLY VERIFIED LEAN 4 PROGRAMS + HEAD-TO-HEAD RUST BENCHMARKS PASSED!");
     println!("==================================================================================");

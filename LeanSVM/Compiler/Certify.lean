@@ -247,7 +247,9 @@ theorem compileEntrypointCertified_certifies_all
         ∃ fuel', ProgramRefinement.evalIRProg r.optProg CompileProofs.solanaSyscallSem fuel' inputPtr mem sp ro env0 = .halted rv mem' env') ∧
      (∀ fuel inputPtr mem sp ro env0 rv mem' env',
         ProgramRefinement.evalIRProg r.optProg CompileProofs.solanaSyscallSem fuel inputPtr mem sp ro env0 = .halted rv mem' env' →
-        ∃ fuel', ProgramRefinement.evalIRProg r.rawProg CompileProofs.solanaSyscallSem fuel' inputPtr mem sp ro env0 = .halted rv mem' env')) := by
+        ∃ fuel', ProgramRefinement.evalIRProg r.rawProg CompileProofs.solanaSyscallSem fuel' inputPtr mem sp ro env0 = .halted rv mem' env') ∧
+     r.rawProg.rodata = r.optProg.rodata ∧
+     r.rawProg.entry.stackAllocBytes = r.optProg.entry.stackAllocBytes) := by
   unfold compileEntrypointCertified at h
   dsimp only [bind, Except.bind, pure, Except.pure] at h
   cases hLow : lowerEntrypoint env entryName with

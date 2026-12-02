@@ -575,7 +575,7 @@ theorem packValToLayout_width_exact : ∀ (v : Val) (layout : ValLayout) (st st'
       simp [pure, StateT.pure] at h; rcases h with ⟨rfl, _⟩; rfl
     | natLit n =>
       simp only [bind, StateT.bind, pure, StateT.pure] at h
-      cases hc : emitConst n.toUInt64 st with
+      cases hc : emitCheckedNatLit n st with
       | error _ => rw [hc] at h; cases h
       | ok pr =>
         rw [hc] at h; simp [Except.bind] at h; rcases h with ⟨rfl, _⟩; rfl
@@ -596,6 +596,7 @@ theorem packValToLayout_width_exact : ∀ (v : Val) (layout : ValLayout) (st st'
     | erased => dsimp only at h; rw [lowerM_throw_eq] at h; cases h
     | strLit _ _ => dsimp only at h; rw [lowerM_throw_eq] at h; cases h
     | structVal _ => dsimp only at h; rw [lowerM_throw_eq] at h; cases h
+    | fnRef _ => dsimp only at h; rw [lowerM_throw_eq] at h; cases h
   | v, .struct fieldLayouts, st, st', regs, h => by
     unfold packValToLayout at h; dsimp only at h
     cases v with
@@ -635,7 +636,7 @@ theorem packValToLayout_width_exact : ∀ (v : Val) (layout : ValLayout) (st st'
       split at h
       · rename_i hw1
         simp only [bind, StateT.bind, pure, StateT.pure] at h
-        cases hc : emitConst n.toUInt64 st with
+        cases hc : emitCheckedNatLit n st with
         | error _ => rw [hc] at h; cases h
         | ok pr =>
           rw [hc] at h; simp [Except.bind] at h; rcases h with ⟨rfl, _⟩
@@ -644,6 +645,7 @@ theorem packValToLayout_width_exact : ∀ (v : Val) (layout : ValLayout) (st st'
       · rw [lowerM_throw_eq] at h; cases h
     | strLit _ _ => dsimp only at h; rw [lowerM_throw_eq] at h; cases h
     | dynCtor _ _ _ => dsimp only at h; rw [lowerM_throw_eq] at h; cases h
+    | fnRef _ => dsimp only at h; rw [lowerM_throw_eq] at h; cases h
   | v, .taggedSum ctorLayouts maxPay, st, st', regs, h => by
     unfold packValToLayout at h; dsimp only at h
     cases v with
@@ -692,6 +694,7 @@ theorem packValToLayout_width_exact : ∀ (v : Val) (layout : ValLayout) (st st'
     | natLit _ => dsimp only at h; rw [lowerM_throw_eq] at h; cases h
     | strLit _ _ => dsimp only at h; rw [lowerM_throw_eq] at h; cases h
     | structVal _ => dsimp only at h; rw [lowerM_throw_eq] at h; cases h
+    | fnRef _ => dsimp only at h; rw [lowerM_throw_eq] at h; cases h
 termination_by _ layout _ _ _ _ => sizeOf layout
 decreasing_by
   all_goals simp_wf
@@ -4214,5 +4217,41 @@ theorem instDecidableEqBool_lower_sound (st : IRState) (dst rA rB : VReg) (a b :
   unfold evalIRStmt CmpOp.evalU64; dsimp only
   rw [hA, hB]
   cases a <;> cases b <;> rfl
+
+/-- **REGRESSION THEOREM (`emitCheckedNatLit` Rejects `n ≥ 2^64`)**:
+    Proves `emitCheckedNatLit` returns `.error` on EVERY natural literal `n ≥ 2^64` (never silently
+    truncating modulo `2^64` in `packValToLayout`, `lowerEntryReturn`, or `.cases`)! -/
+theorem emitCheckedNatLit_rejects_ge_2pow64 (n : Nat) (lst : LowerState)
+    (hGe : n ≥ 18446744073709551616) :
+    ∃ msg, emitCheckedNatLit n lst = Except.error msg := by
+  unfold emitCheckedNatLit
+  have hNotLt : ¬ (n < 18446744073709551616) := by omega
+  simp only [hNotLt, ↓reduceIte]
+  exact ⟨_, rfl⟩
+
+/-- **REGRESSION THEOREM (`UInt{8,16,32,64}.ofNatTruncate` Saturating Literal Clamping)**:
+    Proves `tryLowerPrimitive` saturates/clamps `ofNatTruncate` on out-of-range literals
+    (`300 ↦ 255`, `70000 ↦ 65535`, `5000000000 ↦ 0xFFFFFFFF`, `2^64 + 42 ↦ 0xFFFFFFFFFFFFFFFF`)
+    by emitting the exact clamped `constImm` instead of wrapping modulo `2^w`! -/
+theorem ofNatTruncate_literal_clamp_exact (lst : LowerState) :
+    tryLowerPrimitive `UInt8.ofNatTruncate  #[.natLit 300] lst =
+      (do let r ← emitConst 255; pure (some (Val.reg r))) lst ∧
+    tryLowerPrimitive `UInt16.ofNatTruncate #[.natLit 70000] lst =
+      (do let r ← emitConst 65535; pure (some (Val.reg r))) lst ∧
+    tryLowerPrimitive `UInt32.ofNatTruncate #[.natLit 5000000000] lst =
+      (do let r ← emitConst 0xFFFFFFFF; pure (some (Val.reg r))) lst ∧
+    tryLowerPrimitive `UInt64.ofNatTruncate #[.natLit 18446744073709551658] lst =
+      (do let r ← emitConst 0xFFFFFFFFFFFFFFFF; pure (some (Val.reg r))) lst := by
+  refine ⟨rfl, rfl, rfl, rfl⟩
+
+/-- **REGRESSION THEOREM (`bne` Rejects Custom `BEq` Instances from Raw `cmp .ne`)**:
+    Proves `tryLowerPrimitive `bne` returns `none` when passed a non-builtin `BEq` instance
+    (`.fnRef `customBeq`), forcing lowering through the actual user `BEq` implementation rather
+    than silently miscompiling to raw 64-bit register `cmp .ne`! -/
+theorem bne_custom_beq_not_raw_cmp (lst : LowerState) :
+    isBuiltinScalarBEq `MyModule.instBEqParityId = false ∧
+    tryLowerPrimitive `bne #[.erased, .fnRef `MyModule.instBEqParityId, .reg 0, .reg 1] lst =
+      .ok (none, lst) := by
+  exact ⟨rfl, rfl⟩
 
 end LeanSVM.Compiler.LowerProofs

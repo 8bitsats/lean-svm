@@ -63,6 +63,9 @@ inductive Val where
       `ValLayout` metadata for reconstructing nested non-scalar payloads! -/
   | dynCtor (tag : VReg) (payloads : Array VReg)
       (ctorLayouts? : Option (Array (Array ValLayout)) := none)
+  /-- Compile-time static function reference (e.g. `BEq` instance or 0-arg helper reference)
+      so zero-allocation static dispatch can invoke the exact referenced function without closures. -/
+  | fnRef (fnName : Name)
   deriving Repr, Inhabited
 
 /-- Continuation describing what to do with a function/block's return `Val`. -/
@@ -217,14 +220,18 @@ def valListIsAllErased : List Val → Bool
   | v :: vs => valIsAllErased v && valListIsAllErased vs
 end
 
+/-- Materialize a `Nat` literal into a 64-bit register, rejecting values `≥ 2^64` instead of
+    silently truncating them. -/
+def emitCheckedNatLit (n : Nat) : LowerM VReg :=
+  if n < 18446744073709551616 then emitConst n.toUInt64
+  else throw s!"Nat literal {n} exceeds 64-bit register range (>= 2^64); use explicit UInt64.ofNat if modular truncation is intended"
+
 mutual
 /-- Materialize a strictly scalar `Val` as a single `VReg`.
     Soundness invariant: NEVER silently drops payload fields from a multi-slot constructor or struct! -/
 def valToReg : Val → LowerM VReg
   | .reg r => return r
-  | .natLit n =>
-    if n < 18446744073709551616 then emitConst n.toUInt64
-    else throw s!"Nat literal {n} exceeds 64-bit register range (>= 2^64); use explicit UInt64.ofNat if modular truncation is intended"
+  | .natLit n => emitCheckedNatLit n
   | .erased => emitConst 0
   | .ctorVal tag fields =>
     if valListIsAllErased fields.toList then
@@ -317,6 +324,17 @@ private partial def isPropType (env : Environment) (e : Expr) : Bool :=
 /-- Maximum flat virtual registers allowed for a single unboxed value across register boundaries. -/
 private def maxLayoutRegs : Nat := 16
 
+/-- Extract a concrete `Nat` literal from an LCNF type expression (`Nat.lit` or `OfNat.ofNat`). -/
+private def exprNatLit? (e : Expr) : Option Nat :=
+  match e.consumeMData with
+  | .lit (.natVal n) => some n
+  | e =>
+    if e.isAppOfArity ``OfNat.ofNat 3 then
+      match (e.getArg! 1).consumeMData with
+      | .lit (.natVal n) => some n
+      | _ => none
+    else none
+
 /-- Compute the exact multi-register `ValLayout` of any monomorphic LCNF type `ty` in `env`.
     Returns `none` for unrepresentable types (recursive inductives, closures, heap types like
     `String`/`Array`, indexed families, dependent runtime fields, or widths `> maxLayoutRegs`)
@@ -338,10 +356,28 @@ partial def computeLayout? (env : Environment) (ty : Expr)
           -- Polymorphic/unspecialized boxed object in Mono LCNF: cannot assume 1 scalar register!
           none
         else if n == ``UInt64 || n == ``UInt32 || n == ``UInt16 || n == ``UInt8 ||
-                n == ``USize || n == ``Bool || n == ``Nat ||
-                n == ``Int64 || n == ``Int32 || n == ``Int16 || n == ``Int8 ||
-                n == ``Char || n == ``Fin || n == ``BitVec then
+                n == ``USize || n == ``Bool || n == ``Nat || n == ``Char then
           some .scalar
+        else if n == ``Int64 || n == ``Int32 || n == ``Int16 || n == ``Int8 then
+          -- Signed integer types are not lowered with signed arithmetic/comparison semantics;
+          -- reject them instead of silently treating them as unsigned 64-bit scalars.
+          none
+        else if n == ``BitVec then
+          -- Only allow concrete machine-width unsigned `BitVec` (8/16/32/64); reject `w > 64` or unsupported widths!
+          match ty.getAppArgs[0]? with
+          | some wExpr =>
+            match exprNatLit? wExpr with
+            | some w => if w == 8 || w == 16 || w == 32 || w == 64 then some .scalar else none
+            | none => none
+          | none => none
+        else if n == ``Fin then
+          -- Only allow `Fin bound` when `bound` is a concrete literal fitting in a 64-bit register (`≤ 2^64`).
+          match ty.getAppArgs[0]? with
+          | some bExpr =>
+            match exprNatLit? bExpr with
+            | some b => if b <= 18446744073709551616 then some .scalar else none
+            | none => none
+          | none => none
         else if n == ``String || n == ``Array || n == ``ByteArray ||
                 n == ``Float || n == ``Float32 then
           none
@@ -469,7 +505,7 @@ def packValToLayout (v : Val) (layout : ValLayout) : LowerM (Array VReg) := do
   | .enumTag =>
     match v with
     | .reg r => return #[r]
-    | .natLit n => return #[← emitConst n.toUInt64]
+    | .natLit n => return #[← emitCheckedNatLit n]
     | .ctorVal tag fields =>
       if valListIsAllErased fields.toList then return #[← emitConst tag.toUInt64]
       else throw s!"layout mismatch: expected payload-free enum tag, got {repr v}"
@@ -493,7 +529,7 @@ def packValToLayout (v : Val) (layout : ValLayout) : LowerM (Array VReg) := do
       if layout.width == 1 then return #[r]
       else throw s!"layout mismatch: expected struct of width {layout.width}, got scalar reg v{r}"
     | .natLit n =>
-      if layout.width == 1 then return #[← emitConst n.toUInt64]
+      if layout.width == 1 then return #[← emitCheckedNatLit n]
       else throw s!"layout mismatch: expected struct of width {layout.width}, got natLit {n}"
     | other => throw s!"layout mismatch: expected struct {repr fieldLayouts}, got {repr other}"
   | .taggedSum ctorLayouts maxPay =>
@@ -540,7 +576,7 @@ private def lowerEntryReturn (v : Val) : LowerM Unit := do
   match v with
   | .reg r => setTerm (.ret r)
   | .natLit n =>
-    let r ← emitConst n.toUInt64
+    let r ← emitCheckedNatLit n
     setTerm (.ret r)
   | .erased =>
     let r ← emitConst 0
@@ -765,7 +801,49 @@ def hardwareIntrinsicRuntimeArity? : Name → Option Nat
   | ``LeanSVM.sysLog64 | ``LeanSVM.sysInvokeSignedC => some 5
   | _ => none
 
-private def tryLowerPrimitiveBody (baseName : Name) (vals nonErased : Array Val) : LowerM (Option Val) := do
+/-- Lower saturating unsigned narrowing (`UInt{32,16,8}.ofNatTruncate`):
+    `if v > maxVal then maxVal else v` (clamping instead of modular wraparound!). -/
+def lowerClampScalar (v : Val) (maxVal : UInt64) : LowerM Val := do
+  match v with
+  | .natLit n =>
+    let clamped : UInt64 := if n >= maxVal.toNat then maxVal else n.toUInt64
+    return .reg (← emitConst clamped)
+  | _ =>
+    let r ← valToReg v
+    let maxR ← emitConst maxVal
+    let clampBlk ← newBlock #[]
+    let keepBlk ← newBlock #[]
+    let res ← freshVReg
+    let joinBlk ← newBlock #[res]
+    setTerm (.brCmp .ugt r maxR clampBlk #[] keepBlk #[])
+    switchBlock clampBlk
+    setTerm (.jmp joinBlk #[maxR])
+    switchBlock keepBlk
+    setTerm (.jmp joinBlk #[r])
+    switchBlock joinBlk
+    return .reg res
+
+/-- Explicit allowlist of Lean 4 builtin scalar `BEq` / `DecidableEq` instances whose `bne`
+    semantics are guaranteed identical to raw 64-bit unsigned register inequality (`cmp .ne`).
+    Any custom `BEq` instance MUST NOT be in this list so `bne` lowers through the actual
+    `BEq.beq` implementation instead of ignoring custom equality! -/
+def isBuiltinScalarBEq (nm : Name) : Bool :=
+  let (base, _) := stripRedArg nm
+  base == `UInt64.beq || base == `UInt32.beq || base == `UInt16.beq ||
+  base == `UInt8.beq  || base == `USize.beq  || base == ``Nat.beq    ||
+  base == ``Bool.beq  || base == `Char.beq   ||
+  base == ``UInt64.decEq || base == ``UInt32.decEq || base == ``UInt16.decEq ||
+  base == ``UInt8.decEq  || base == ``USize.decEq  || base == ``Nat.decEq    ||
+  base == ``Bool.decEq   || base == `Char.decEq    ||
+  base == ``instDecidableEqUInt64 || base == ``instDecidableEqUInt32 ||
+  base == ``instDecidableEqUInt16 || base == ``instDecidableEqUInt8  ||
+  base == ``instDecidableEqUSize  || base == ``instDecidableEqNat    ||
+  base == ``instDecidableEqBool   || base == ``instDecidableEqChar   ||
+  base == `instBEqUInt64 || base == `instBEqUInt32 || base == `instBEqUInt16 ||
+  base == `instBEqUInt8  || base == `instBEqUSize  || base == `instBEqNat    ||
+  base == `instBEqBool   || base == `instBEqChar
+
+private def tryLowerPrimitiveBody (baseName : Name) (isRedArg : Bool) (vals nonErased : Array Val) : LowerM (Option Val) := do
   match baseName with
   -- === LeanSVM Hardware Memory Intrinsics ===
   | ``LeanSVM.rawLoadU8 =>
@@ -1009,17 +1087,23 @@ private def tryLowerPrimitiveBody (baseName : Name) (vals nonErased : Array Val)
   | ``Nat.ble | ``Nat.decLe => some <$> lowerCmpScalar .ule (vals.getD 0 .erased) (vals.getD 1 .erased)
   | ``Nat.blt | ``Nat.decLt => some <$> lowerCmpScalar .ult (vals.getD 0 .erased) (vals.getD 1 .erased)
 
-  -- === Integer Width Conversions (Zero-cost widening; mask only when narrowing!) ===
+  -- === Integer Width Conversions (Zero-cost widening; mask for modular `ofNat`; clamp for `ofNatTruncate`!) ===
   | ``UInt8.toUInt16 | ``UInt8.toUInt32 | ``UInt8.toUInt64 | ``UInt8.toNat
   | ``UInt16.toUInt32 | ``UInt16.toUInt64 | ``UInt16.toNat
   | ``UInt32.toUInt64 | ``UInt32.toNat
   | ``UInt64.toNat | ``UInt64.toUSize | ``USize.toUInt64 =>
     return some (vals.getD 0 .erased)
-  | ``UInt64.ofNat | ``UInt64.ofNatTruncate =>
+  | ``UInt64.ofNat =>
     match vals.getD 0 .erased with
     | .natLit n => return some (.reg (← emitConst n.toUInt64))
     | v => return some v
-  | ``UInt32.ofNat | ``UInt32.ofNatTruncate | ``UInt64.toUInt32 =>
+  | ``UInt64.ofNatTruncate | ``UInt64.ofNatClamp =>
+    match vals.getD 0 .erased with
+    | .natLit n =>
+      let clamped : UInt64 := if n >= 18446744073709551615 then 0xFFFFFFFFFFFFFFFF else n.toUInt64
+      return some (.reg (← emitConst clamped))
+    | v => return some (.reg (← valToReg v))
+  | ``UInt32.ofNat | ``UInt64.toUInt32 =>
     match vals.getD 0 .erased with
     | .natLit n => return some (.reg (← emitConst n.toUInt32.toUInt64))
     | v =>
@@ -1027,7 +1111,9 @@ private def tryLowerPrimitiveBody (baseName : Name) (vals nonErased : Array Val)
       let m ← emitConst 0xFFFFFFFF
       let dst ← freshVReg; emit (.binOp .and64 dst r m)
       return some (.reg dst)
-  | ``UInt16.ofNat | ``UInt16.ofNatTruncate | ``UInt64.toUInt16 | ``UInt32.toUInt16 =>
+  | ``UInt32.ofNatTruncate | ``UInt32.ofNatClamp =>
+    some <$> lowerClampScalar (vals.getD 0 .erased) 0xFFFFFFFF
+  | ``UInt16.ofNat | ``UInt64.toUInt16 | ``UInt32.toUInt16 =>
     match vals.getD 0 .erased with
     | .natLit n => return some (.reg (← emitConst n.toUInt16.toUInt64))
     | v =>
@@ -1035,7 +1121,9 @@ private def tryLowerPrimitiveBody (baseName : Name) (vals nonErased : Array Val)
       let m ← emitConst 0xFFFF
       let dst ← freshVReg; emit (.binOp .and64 dst r m)
       return some (.reg dst)
-  | ``UInt8.ofNat | ``UInt8.ofNatTruncate | ``UInt64.toUInt8 | ``UInt32.toUInt8 | ``UInt16.toUInt8 =>
+  | ``UInt16.ofNatTruncate | ``UInt16.ofNatClamp =>
+    some <$> lowerClampScalar (vals.getD 0 .erased) 0xFFFF
+  | ``UInt8.ofNat | ``UInt64.toUInt8 | ``UInt32.toUInt8 | ``UInt16.toUInt8 =>
     match vals.getD 0 .erased with
     | .natLit n => return some (.reg (← emitConst n.toUInt8.toUInt64))
     | v =>
@@ -1043,6 +1131,8 @@ private def tryLowerPrimitiveBody (baseName : Name) (vals nonErased : Array Val)
       let m ← emitConst 0xFF
       let dst ← freshVReg; emit (.binOp .and64 dst r m)
       return some (.reg dst)
+  | ``UInt8.ofNatTruncate | ``UInt8.ofNatClamp =>
+    some <$> lowerClampScalar (vals.getD 0 .erased) 0xFF
 
   -- === Boolean & Decidable Operations ===
   | ``Bool.true  => return some (.reg (← emitConst 1))
@@ -1067,9 +1157,23 @@ private def tryLowerPrimitiveBody (baseName : Name) (vals nonErased : Array Val)
     else
       return some (nonErased.getD 0 .erased)
 
-  -- === Polymorphic BEq / bne / Ord helpers (incl. `bne._redArg`) that occasionally remain in mono LCNF ===
+  -- === Polymorphic BEq / bne helpers (incl. `bne._redArg`) ===
+  | ``instBEqOfDecidableEq =>
+    -- Propagate builtin scalar `DecidableEq` instances as `.fnRef` so `bne` can safely recognize them.
+    let decArg := if isRedArg then vals.getD 0 .erased else vals.getD 1 .erased
+    match decArg with
+    | .fnRef nm => if isBuiltinScalarBEq nm then return some (.fnRef nm) else return none
+    | _ => return none
   | ``bne =>
-    -- `bne α inst a b` / `bne._redArg inst a b` -> `a != b` (only when operands are scalars!)
+    -- ONLY lower `bne` directly to raw register `cmp .ne` when the `BEq` instance argument
+    -- is provably a builtin scalar `BEq` instance! Custom `BEq` instances return `none` so
+    -- `lowerCode` inlines `bne` and invokes the actual custom `BEq.beq` implementation.
+    let instVal := if isRedArg then vals.getD 0 .erased else vals.getD 1 .erased
+    let isBuiltin := match instVal with
+      | .fnRef nm => isBuiltinScalarBEq nm
+      | .structVal #[.fnRef nm] => isBuiltinScalarBEq nm
+      | _ => false
+    if !isBuiltin then return none
     let n := nonErased.size
     if n >= 2 then
       let lhs := nonErased[n - 2]!
@@ -1101,7 +1205,7 @@ def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Option Val)
       if nonErased.size < expectedArity then
         throw s!"hardware intrinsic '{baseName}' was arity-reduced to '{declName}' by Lean LCNF with dropped runtime parameter(s) (expected {expectedArity}, got {nonErased.size}); ensure its pure Lean model uses all runtime parameters"
 
-  tryLowerPrimitiveBody baseName vals nonErased
+  tryLowerPrimitiveBody baseName isRedArg vals nonErased
 
 private def isScalarType (ty : Expr) : Bool :=
   match (peelForallTy ty).consumeMData.getAppFn with
@@ -1416,9 +1520,19 @@ partial def lowerCode
         if args.isEmpty then
           pure (envMap.getD fid .erased)
         else
-          throw s!"dynamic closure call to fvar {fid.name} is not supported in zero-allocation sBPF"
+          match envMap.getD fid .erased with
+          | .fnRef fnName | .structVal #[.fnRef fnName] =>
+            -- Static zero-allocation dispatch for known function references (e.g. custom `BEq` in `bne`)!
+            lowerCode (.let { decl with value := .const fnName [] args } k) envMap jpMap onReturn (fuel - 1) isDirectEntryRet
+            return ()
+          | _ =>
+            throw s!"dynamic closure call to fvar {fid.name} is not supported in zero-allocation sBPF"
       | .const declName _ args _ =>
         let argVals := args.map (lowerArg envMap)
+        -- 0. Recognize 0-arg references to builtin scalar `BEq`/`DecidableEq` primitives as `.fnRef`
+        if args.isEmpty && isBuiltinScalarBEq declName then
+          pure (.fnRef declName)
+        else
         -- 1. Check recognized primitives & hardware intrinsics first
         match ← tryLowerPrimitive declName argVals with
         | some v => pure v
@@ -1467,6 +1581,11 @@ partial def lowerCode
               | some calleeDecl =>
                 match calleeDecl.value with
                 | .code calleeBody =>
+                  -- 0-arg reference to a parameterized helper (e.g. `let _x := customBeq` inside a `BEq` instance):
+                  -- bind as a static `.fnRef` instead of silently padding missing args with `.erased`!
+                  if args.isEmpty && calleeDecl.params.size > 0 then
+                    pure (.fnRef declName)
+                  else
                   let cc := (← get).callCounts
                   let autoOut := shouldAutoOutline env cc calleeDecl
                   let isSvmUnit := isSvmUnitHelper env calleeDecl
@@ -1871,7 +1990,7 @@ partial def lowerCode
       lowerSwitch tagReg #[] none cs.alts envMap jpMap onReturn (fuel - 1) isDirectEntryRet
 
     | .natLit n =>
-      let r ← emitConst n.toUInt64
+      let r ← emitCheckedNatLit n
       lowerSwitch r #[] none cs.alts envMap jpMap onReturn (fuel - 1) isDirectEntryRet
 
     | .erased =>

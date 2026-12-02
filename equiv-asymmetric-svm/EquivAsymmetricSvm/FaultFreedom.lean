@@ -280,10 +280,7 @@ theorem certified_full_pipeline_fault_free_svm_run {σ : Type}
         MemAgreeOutside (anyStackFrame rootSp) irMem' mst'.mem := by
   have hEntryOne : optProg.entry.params.size = 1 := by
     have _ := certifyLoweredProg_sound rawProg hLowerCert
-    have hOpt := hOptCert
-    unfold validateOptProgram at hOpt
-    simp only [Bool.and_eq_true] at hOpt
-    have ⟨_, hParEq, _⟩ := validateFuncOptTrace_sound sys hMemset rawProg.entry optProg.entry optCert.entryTrace hOpt.1.1.1.1.1.2
+    have hParEq := validateOptProgram_entry_params_eq sys hMemset rawProg optProg optCert hOptCert
     omega
   rcases (validateOptProgram_sound sys hMemset rawProg optProg optCert hOptCert).1
       fuel inputPtr irMem rootSp rodataBase env rv irMem' env' hRawEval with

@@ -3849,6 +3849,30 @@ def computeJumpThreadCert (f : Func) :
                   inMap := inMap.insert tgt (some joined)
                   changed := true
     if !changed then break
+  -- Any unreachable block defaults to `[]`; re-converge so `checkJumpThreadStep`'s
+  -- all-blocks inductive edge check holds on edges from unreachable blocks too.
+  for b in f.blocks do
+    if (inMap.getD b.id none).isNone then
+      inMap := inMap.insert b.id (some [])
+  for _ in [0:f.blocks.size + 4] do
+    let mut changed := false
+    for b in f.blocks do
+      if let some inCs := inMap.getD b.id none then
+        let endCs := stepConstsStmts inCs b.stmts.toList
+        for (tgt, args) in b.term.edges do
+          if let some tb := blkMap.get? tgt then
+            if tb.params.size == args.size then
+              let edgeCs := transferEdge endCs tb args
+              match inMap.getD tgt none with
+              | none =>
+                inMap := inMap.insert tgt (some edgeCs)
+                changed := true
+              | some curCs =>
+                let joined := intersectConsts curCs edgeCs
+                if joined.length != curCs.length then
+                  inMap := inMap.insert tgt (some joined)
+                  changed := true
+    if !changed then break
   let constMap : List (BlockId × List (VReg × UInt64)) :=
     f.blocks.toList.map fun b => (b.id, (inMap.getD b.id none).getD [])
   return (constMap, dParams.toList)

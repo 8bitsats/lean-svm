@@ -49,15 +49,16 @@ def memWriteU64 (mem : UInt64 → UInt8) (addr v : UInt64) : UInt64 → UInt8 :=
   let m6 := memWriteU8 m5 (addr + 6) (v >>> 48).toUInt8
   memWriteU8 m6 (addr + 7) (v >>> 56).toUInt8
 
-/-- Copy `n` bytes from `src` to `dst` inside a raw byte map `mem`. -/
-def memCopyBytes (mem : UInt64 → UInt8) (dst src : UInt64) : Nat → (UInt64 → UInt8)
-  | 0 => mem
-  | k + 1 => memCopyBytes (memWriteU8 mem dst (mem src)) (dst + 1) (src + 1) k
+/-- Copy `len` bytes from `src` to `dst` inside a raw byte map `mem` (snapshot copy, O(1) lookup). -/
+def memCopyBytes (mem : UInt64 → UInt8) (dst src : UInt64) (len : Nat) : UInt64 → UInt8 :=
+  fun a =>
+    let off := (a - dst).toNat
+    if off < len then mem (src + UInt64.ofNat off) else mem a
 
-/-- Zero `n` bytes starting at `dst` inside a raw byte map `mem`. -/
-def memZeroBytes (mem : UInt64 → UInt8) (dst : UInt64) : Nat → (UInt64 → UInt8)
-  | 0 => mem
-  | k + 1 => memZeroBytes (memWriteU8 mem dst 0) (dst + 1) k
+/-- Zero `len` bytes starting at `dst` inside a raw byte map `mem` (O(1) lookup). -/
+def memZeroBytes (mem : UInt64 → UInt8) (dst : UInt64) (len : Nat) : UInt64 → UInt8 :=
+  fun a =>
+    if (a - dst).toNat < len then 0 else mem a
 
 /-- Read `n` consecutive bytes starting at `addr` from a raw byte map `mem`. -/
 def memReadBytes (mem : UInt64 → UInt8) (addr : UInt64) : Nat → List UInt8
@@ -216,13 +217,15 @@ def cpiSignedBySeeds (mem : UInt64 → UInt8) (callerProgId : List UInt8)
 
 /-- Agave `sol_invoke_signed_c` privilege-escalation guard:
     - Enforces `seedsLen <= 16` and non-null `seedsPtr` when `seedsLen > 0`.
-    - When `inv.metasPtr != 0`, validates every `SolAccountMeta` against `inv.infos`:
-      no read-only account may be escalated to writable, and no non-signer account may be
-      escalated to signer unless authorized by `inv.seedsPtr`/`inv.seedsLen` for `inv.callerProgramId`. -/
+    - Enforces `metasLen <= 255` and non-null `metasPtr` when `metasLen > 0`
+      (rejects `metasLen > 0 && metasPtr == 0` instead of bypassing checks!).
+    - Validates every `SolAccountMeta` against `inv.infos`: no read-only account may be escalated
+      to writable, and no non-signer account may be escalated to signer unless authorized by
+      `inv.seedsPtr`/`inv.seedsLen` for `inv.callerProgramId`. -/
 def cpiPrivilegesValid (mem : UInt64 → UInt8) (inv : CpiInvocation) : Bool :=
   if inv.seedsLen > MAX_CPI_SIGNERS || (inv.seedsLen != 0 && inv.seedsPtr == 0) then false
-  else if inv.metasPtr == 0 then true
-  else if inv.metasLen > 255 then false
+  else if inv.metasLen > 255 || (inv.metasLen != 0 && inv.metasPtr == 0) then false
+  else if inv.metasLen == 0 then true
   else
     let metas := decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat
     metas.all fun m =>
@@ -234,35 +237,49 @@ def cpiPrivilegesValid (mem : UInt64 → UInt8) (inv : CpiInvocation) : Bool :=
           cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen)
 
 /-- Effective callee signer privilege for `inv.infos[idx]`:
-    requires caller `info.isSigner` OR valid PDA signer seeds, AND (when `inv.metasPtr != 0`)
-    a matching `SolAccountMeta` at `idx` with `isSigner = true`. -/
+    requires non-empty `SolAccountMeta` (`metasLen > 0 && metasPtr != 0`), a matching
+    `SolAccountMeta` at `idx` with `isSigner = true`, AND caller `info.isSigner` OR valid PDA seeds.
+    NEVER falls back to caller privileges when `metasPtr == 0` or `metasLen == 0`! -/
 def cpiCalleeIsSigner (mem : UInt64 → UInt8) (inv : CpiInvocation) (idx : Nat)
     (info : CpiAccountInfo) : Bool :=
-  let auth := info.isSigner ||
-    cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen
-  if inv.metasPtr == 0 then auth
+  if inv.metasLen == 0 || inv.metasPtr == 0 then false
   else
+    let auth := info.isSigner ||
+      cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen
     match (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
     | some m => m.isSigner && memEq32 mem info.keyPtr m.pubkeyPtr && auth
     | none   => false
 
 /-- Effective callee writable privilege for `inv.infos[idx]`:
-    requires caller `info.isWritable`, AND (when `inv.metasPtr != 0`)
-    a matching `SolAccountMeta` at `idx` with `isWritable = true`. -/
+    requires caller `info.isWritable`, non-empty `SolAccountMeta` (`metasLen > 0 && metasPtr != 0`),
+    AND a matching `SolAccountMeta` at `idx` with `isWritable = true`.
+    NEVER falls back to caller privileges when `metasPtr == 0` or `metasLen == 0`! -/
 def cpiCalleeIsWritable (mem : UInt64 → UInt8) (inv : CpiInvocation) (idx : Nat)
     (info : CpiAccountInfo) : Bool :=
-  if !info.isWritable then false
-  else if inv.metasPtr == 0 then true
+  if !info.isWritable || inv.metasLen == 0 || inv.metasPtr == 0 then false
   else
     match (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
     | some m => m.isWritable && memEq32 mem info.keyPtr m.pubkeyPtr
     | none   => false
 
-/-- Agave write-protection predicate for one `SolAccountInfo`: only writable accounts may have their
-    `lamports` (8B), `owner` (32B), `data_len` (`infoPtr+16` & `lamportsPtr+8`), or `data`
+/-- Effective Agave callee writability for `info` across `inv`'s `SolAccountMeta` table:
+    an account is writable by the CPI callee iff BOTH the caller holds it writable
+    (`info.isWritable = true`) AND `inv`'s `SolAccountMeta` table passes it writable
+    (`m.isWritable = true` for a matching pubkey). -/
+def cpiMetaAllowsWrite (origMem : UInt64 → UInt8) (inv : CpiInvocation)
+    (info : CpiAccountInfo) : Bool :=
+  if !info.isWritable || inv.metasLen == 0 || inv.metasPtr == 0 then false
+  else
+    (decodeCpiMetas origMem inv.metasPtr inv.metasLen.toNat).any
+      (fun m => m.isWritable && memEq32 origMem info.keyPtr m.pubkeyPtr)
+
+/-- Agave write-protection predicate for one `SolAccountInfo`: only accounts that are writable
+    in BOTH caller `SolAccountInfo` AND callee `SolAccountMeta` (`cpiMetaAllowsWrite`) may have
+    their `lamports` (8B), `owner` (32B), `data_len` (`infoPtr+16` & `lamportsPtr+8`), or `data`
     (up to `dataLen + 10240`, Agave's `MAX_PERMITTED_DATA_INCREASE`) modified by a CPI callee. -/
-def cpiAccountWritable (proposedMem : UInt64 → UInt8) (info : CpiAccountInfo) (a : UInt64) : Bool :=
-  if !info.isWritable then false
+def cpiAccountWritable (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
+    (info : CpiAccountInfo) (a : UInt64) : Bool :=
+  if !cpiMetaAllowsWrite origMem inv info then false
   else
     let newLen := memReadU64 proposedMem (info.infoPtr + 16)
     let maxLen :=
@@ -276,23 +293,24 @@ def cpiAccountWritable (proposedMem : UInt64 → UInt8) (info : CpiAccountInfo) 
     (a - (info.lamportsPtr + 8) < 8) ||
     (a - info.dataPtr < maxLen)
 
-/-- Returns `true` iff address `a` lies within a writable account passed in `infos`. -/
-def cpiAddrWritable (proposedMem : UInt64 → UInt8) (infos : List CpiAccountInfo) (a : UInt64) : Bool :=
-  infos.any (cpiAccountWritable proposedMem · a)
+/-- Returns `true` iff address `a` lies within an account writable by the callee in `inv`. -/
+def cpiAddrWritable (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation) (a : UInt64) : Bool :=
+  inv.infos.any (cpiAccountWritable origMem proposedMem inv · a)
 
-/-- Total clamped data-length growth across writable `infos` (for Agave's 20 MiB per-tx budget). -/
-def cpiTotalDataIncrease (proposedMem : UInt64 → UInt8) : List CpiAccountInfo → UInt64
+/-- Total clamped data-length growth across callee-writable `infos` (for Agave's 20 MiB per-tx budget). -/
+def cpiTotalDataIncrease (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvocation) :
+    List CpiAccountInfo → UInt64
   | [] => 0
   | info :: rest =>
     let inc : UInt64 :=
-      if !info.isWritable then 0
+      if !cpiMetaAllowsWrite origMem inv info then 0
       else
         let newLen := memReadU64 proposedMem (info.infoPtr + 16)
         if newLen > info.dataLen then
           let delta := newLen - info.dataLen
           if delta ≤ MAX_PERMITTED_DATA_INCREASE then delta else MAX_PERMITTED_DATA_INCREASE
         else 0
-    inc + cpiTotalDataIncrease proposedMem rest
+    inc + cpiTotalDataIncrease origMem proposedMem inv rest
 
 /-- Built-in Agave-faithful CPI handler for canonical Solana programs:
     - **System Program** (`1111...1111`):
@@ -305,23 +323,28 @@ def cpiTotalDataIncrease (proposedMem : UInt64 → UInt8) : List CpiAccountInfo 
       - `Assign` (op 1): matches Agave's exact no-op fast path (`acc.owner == newOwner`
         returns `0` even on read-only/non-signer/non-zero accounts); otherwise enforces
         signer, writable, System-owned, and all-zero account data (`memAllZero`).
-    - **SPL Token v1** (`Tokenkeg...`) & **SPL Token-2022** (`TokenzQd...`):
+    - **SPL Token v1 ONLY** (`Tokenkeg...` — Token-2022 `TokenzQd...` is explicitly rejected here
+      and out of SPL v1 scope because extensions like `TransferFee`/`TransferHook` alter semantics):
       `Transfer` (op 3), `TransferChecked` (op 12), `MintTo` (op 7), `Burn` (op 8), and
-      `InitializeAccount3` (op 18), enforcing REAL SPL Token v1 checks:
-      - `account.owner == progKey` (`TOKEN_PROGRAM_ID` for v1; `TOKEN_2022_ID` for Token-2022)
-      - Exact account size `dataLen == 165` & mint size `dataLen == 82` for SPL Token v1
-        (rejecting Token-2022 extensions / spoofed sizes; `≥ 165` / `≥ 82` for Token-2022)
+      `InitializeAccount3` (op 18), enforcing REAL `spl-token` v1 checks:
+      - `account.owner == TOKEN_PROGRAM_ID`, exact account size `dataLen == 165` & mint size `82`
       - `src.mint == dst.mint` (and `== mint.key`, `mint.is_initialized == 1`, `mint.decimals == dec`
         for `TransferChecked`)
       - `state == 1` (`Initialized`) on both `src` and `dst` (rejecting `0` Uninitialized and `2` Frozen)
+      - Native wSOL (`is_native` @ `+109..113`): rejected in `Burn` (`NativeNotSupported`);
+        in `Transfer`/`TransferChecked`, rejects native/non-native mismatch and updates BOTH
+        token `amount` AND account `lamports` when transferring native wSOL
       - Authority check: `auth` signed AND (`auth.key == src.owner` OR valid delegate with
-        `delegateOption == 1`, `delegate == auth.key`, `delegatedAmount >= amount`, decrementing
-        `delegatedAmount` and clearing `delegateOption := 0` when exhausted)
-      - Self-transfer (`src.key == dst.key`) handled without balance corruption; overflow/underflow checked.
-      **Explicit model abstractions**: Token-2022 extensions (`TransferFee`, `TransferHook`,
+        `delegateOption == 1`, `delegate == auth.key`, `delegatedAmount >= amount`)
+      - Self-transfer (`src.key == dst.key`): validates privileges/frozen/balance and returns `Ok`
+        WITHOUT decrementing `delegated_amount` (matching real `spl-token`)
+      - Delegate exhaustion (`newDelegated == 0`): clears BOTH `delegateOption` (`+72..76`) AND all
+        32 bytes of `delegate` (`+76..108`) (`COption::None`)
+      - `InitializeAccount3`: zeroes ALL remaining bytes `+72..165` before setting `state := 1`
+      **Explicit model abstractions**: SPL Token-2022 extensions (`TransferFee`, `TransferHook`,
       `ConfidentialTransfer`, etc.) and multisig (`355B`) authorities are not modeled, and
       `cpiSignedBySeedsLoop` checks SHA-256 PDA derivation without ed25519 off-curve decompression.
-    Returns `(1, mem)` for unknown programs or failed precondition checks.
+    Returns `(1, mem)` for unknown programs (including Token-2022) or failed precondition checks.
     Note: Universal proofs over `∀ s : SvmState` quantify over arbitrary `s.cpiHandler`, so
     proving unsound "CPI leaves writable accounts unchanged" theorems is impossible! -/
 def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 × (UInt64 → UInt8) :=
@@ -333,11 +356,8 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
   let isSplTokenV1 :=
     w0 == 0x93a165d7e1f6dd06 && w1 == 0xac79ebce46e1cbd9 &&
     w2 == 0x91375b5fed85b41c && w3 == 0xa900ff7e85f58c3a
-  let isToken2022 :=
-    w0 == 0xde8f75eee1f6dd06 && w1 == 0xdacd6ce4bc5d4218 &&
-    w2 == 0x270db9834dfc1ab6 && w3 == 0xfc8ba1d828f9bdfe
-  let validTokSize (len : UInt64) : Bool := if isSplTokenV1 then len == 165 else len ≥ 165
-  let validMintSize (len : UInt64) : Bool := if isSplTokenV1 then len == 82 else len ≥ 82
+  let validTokSize (len : UInt64) : Bool := len == 165
+  let validMintSize (len : UInt64) : Bool := len == 82
   let execSplTransfer (src dst auth : CpiAccountInfo) (srcIdx dstIdx authIdx : Nat)
       (amt : UInt64) : UInt64 × (UInt64 → UInt8) :=
     let validAccs :=
@@ -353,28 +373,44 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
       memEq32 mem src.dataPtr dst.dataPtr
     if !validAccs then (1, mem)
     else
-      let isOwner := memEq32 mem (src.dataPtr + 32) auth.keyPtr
-      let delOpt := memReadU32 mem (src.dataPtr + 72)
-      let delAmt := memReadU64 mem (src.dataPtr + 121)
-      let isDelegate := !isOwner && delOpt == 1 && memEq32 mem (src.dataPtr + 76) auth.keyPtr && delAmt ≥ amt
-      if !isOwner && !isDelegate then (1, mem)
+      let srcIsNative := memReadU32 mem (src.dataPtr + 109) != 0
+      let dstIsNative := memReadU32 mem (dst.dataPtr + 109) != 0
+      if srcIsNative != dstIsNative then (1, mem)
       else
-        let srcAmt := memReadU64 mem (src.dataPtr + 64)
-        if srcAmt < amt then (1, mem)
+        let isOwner := memEq32 mem (src.dataPtr + 32) auth.keyPtr
+        let delOpt := memReadU32 mem (src.dataPtr + 72)
+        let delAmt := memReadU64 mem (src.dataPtr + 121)
+        let isDelegate := !isOwner && delOpt == 1 && memEq32 mem (src.dataPtr + 76) auth.keyPtr && delAmt ≥ amt
+        if !isOwner && !isDelegate then (1, mem)
         else
-          let m0 :=
-            if isDelegate then
-              let newDel := delAmt - amt
-              let md := memWriteU64 mem (src.dataPtr + 121) newDel
-              if newDel == 0 then memWriteU32 md (src.dataPtr + 72) 0 else md
-            else mem
-          if memEq32 mem src.keyPtr dst.keyPtr then
-            (0, m0)
+          let srcAmt := memReadU64 mem (src.dataPtr + 64)
+          if srcAmt < amt then (1, mem)
+          else if memEq32 mem src.keyPtr dst.keyPtr then
+            -- Self-transfer: validate privileges/frozen/balance and return Ok WITHOUT decrementing delegate!
+            (0, mem)
           else
+            let m0 :=
+              if isDelegate then
+                let newDel := delAmt - amt
+                let md := memWriteU64 mem (src.dataPtr + 121) newDel
+                -- When delegate allowance hits 0, clear BOTH delegate_option (+72..76) AND 32B delegate (+76..108)
+                if newDel == 0 then memZeroBytes md (src.dataPtr + 72) 36 else md
+              else mem
             let m1 := memWriteU64 m0 (src.dataPtr + 64) (srcAmt - amt)
             let dstAmt := memReadU64 m1 (dst.dataPtr + 64)
             if dstAmt + amt < dstAmt then (1, mem)
-            else (0, memWriteU64 m1 (dst.dataPtr + 64) (dstAmt + amt))
+            else
+              let m2 := memWriteU64 m1 (dst.dataPtr + 64) (dstAmt + amt)
+              if srcIsNative then
+                -- Native wSOL transfer: also move `amt` lamports from `src` to `dst`
+                let srcLam := memReadU64 m2 src.lamportsPtr
+                let dstLam := memReadU64 m2 dst.lamportsPtr
+                if srcLam < amt || dstLam + amt < dstLam then (1, mem)
+                else
+                  let m3 := memWriteU64 m2 src.lamportsPtr (srcLam - amt)
+                  (0, memWriteU64 m3 dst.lamportsPtr (dstLam + amt))
+              else
+                (0, m2)
   if isSystem then
     if inv.dataLen < 4 then (1, mem)
     else
@@ -433,19 +469,19 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
             else (0, memCopyBytes mem acc.ownerPtr (inv.dataPtr + 4) 32)
           | _ => (1, mem)
       else (1, mem)
-  else if isSplTokenV1 || isToken2022 then
+  else if isSplTokenV1 then
     if inv.dataLen < 1 then (1, mem)
     else
       let op := mem inv.dataPtr
       if op == 3 then
-        -- SPL Token / Token-2022 Transfer(amount: u64): [src(W), dst(W), auth(S)]
+        -- SPL Token v1 Transfer(amount: u64): [src(W), dst(W), auth(S)]
         if inv.dataLen < 9 then (1, mem)
         else match inv.infos with
           | src :: dst :: auth :: _ =>
             execSplTransfer src dst auth 0 1 2 (memReadU64 mem (inv.dataPtr + 1))
           | _ => (1, mem)
       else if op == 12 then
-        -- SPL Token / Token-2022 TransferChecked(amount: u64, decimals: u8): [src(W), mint, dst(W), auth(S)]
+        -- SPL Token v1 TransferChecked(amount: u64, decimals: u8): [src(W), mint, dst(W), auth(S)]
         if inv.dataLen < 10 then (1, mem)
         else match inv.infos with
           | src :: mint :: dst :: auth :: _ =>
@@ -462,7 +498,7 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
               execSplTransfer src dst auth 0 2 3 amt
           | _ => (1, mem)
       else if op == 7 then
-        -- SPL Token / Token-2022 MintTo(amount: u64): [mint(W), dst(W), auth(S)]
+        -- SPL Token v1 MintTo(amount: u64): [mint(W), dst(W), auth(S)]
         if inv.dataLen < 9 then (1, mem)
         else match inv.infos with
           | mint :: dst :: auth :: _ =>
@@ -488,7 +524,8 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
                 (0, memWriteU64 m1 (dst.dataPtr + 64) (dstAmt + amt))
           | _ => (1, mem)
       else if op == 8 then
-        -- SPL Token / Token-2022 Burn(amount: u64): [src(W), mint(W), auth(S)]
+        -- SPL Token v1 Burn(amount: u64): [src(W), mint(W), auth(S)]
+        -- Rejects native wSOL accounts (`is_native != 0`, matching `TokenError::NativeNotSupported`)!
         if inv.dataLen < 9 then (1, mem)
         else match inv.infos with
           | src :: mint :: auth :: _ =>
@@ -502,6 +539,7 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
                !validMintSize mint.dataLen ||
                mem (mint.dataPtr + 45) != 1 ||
                mem (src.dataPtr + 108) != 1 ||
+               memReadU32 mem (src.dataPtr + 109) != 0 ||
                !memEq32 mem src.dataPtr mint.keyPtr then (1, mem)
             else
               let isOwner := memEq32 mem (src.dataPtr + 32) auth.keyPtr
@@ -518,13 +556,16 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
                     if isDelegate then
                       let newDel := delAmt - amt
                       let md := memWriteU64 mem (src.dataPtr + 121) newDel
-                      if newDel == 0 then memWriteU32 md (src.dataPtr + 72) 0 else md
+                      if newDel == 0 then memZeroBytes md (src.dataPtr + 72) 36 else md
                     else mem
                   let m1 := memWriteU64 m0 (src.dataPtr + 64) (srcAmt - amt)
                   (0, memWriteU64 m1 (mint.dataPtr + 36) (sup - amt))
           | _ => (1, mem)
       else if op == 18 then
-        -- SPL Token / Token-2022 InitializeAccount3(owner: Pubkey): [acc(W), mint]
+        -- SPL Token v1 InitializeAccount3(owner: Pubkey): [acc(W), mint]
+        -- Zeroes ALL remaining bytes `+72..165` (`delegate_option`, `delegate`, `is_native`,
+        -- `delegated_amount`, `close_authority`) before setting `state := 1` so dirty buffers
+        -- can NEVER leak stale authority/delegate/native flags!
         if inv.dataLen < 33 then (1, mem)
         else match inv.infos with
           | acc :: mint :: _ =>
@@ -539,7 +580,8 @@ def defaultCpiHandler (mem : UInt64 → UInt8) (inv : CpiInvocation) : UInt64 ×
               let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
               let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32
               let m3 := memWriteU64 m2 (acc.dataPtr + 64) 0
-              (0, memWriteU8 m3 (acc.dataPtr + 108) 1)
+              let m4 := memZeroBytes m3 (acc.dataPtr + 72) 93
+              (0, memWriteU8 m4 (acc.dataPtr + 108) 1)
           | _ => (1, mem)
       else (1, mem)
   else (1, mem)
@@ -1577,22 +1619,23 @@ theorem sysSetReturnData_spec (bytesPtr len : UInt64) (s : SvmState) :
       if rc != 0 then
         .ok rc s
       else
-        let growth := cpiTotalDataIncrease proposedMem inv.infos
+        let growth := cpiTotalDataIncrease s.mem proposedMem inv inv.infos
         let newTxAlloc := s.txDataAllocated + growth
         if newTxAlloc < s.txDataAllocated || newTxAlloc > MAX_TX_DATA_ALLOC then
           .ok 1 s
         else
           .ok 0 { s with
             mem := fun a =>
-              if cpiAddrWritable proposedMem inv.infos a then proposedMem a else s.mem a,
+              if cpiAddrWritable s.mem proposedMem inv a then proposedMem a else s.mem a,
             txDataAllocated := newTxAlloc }
 
 /-- **THEOREM (`sysInvokeSignedC_preserves_non_writable` — Universal Agave Write-Protection Frame)**:
     For ANY `s : SvmState` (quantified over ALL possible `s.cpiHandler` callees — even adversarial
     unknown programs!), if `sysInvokeSignedC` succeeds with `(rc, s')`, then:
     - If `rc ≠ 0`, `s' = s` (failed CPI mutates nothing).
-    - If `rc = 0`, EVERY address `a` outside the writable `SolAccountInfo` fields (read-only
-      accounts, stack buffers, and non-CPI accounts) satisfies `s'.mem a = s.mem a`! -/
+    - If `rc = 0`, EVERY address `a` outside the callee-writable `SolAccountInfo` fields (read-only
+      accounts, accounts passed read-only in `SolAccountMeta`, stack buffers, and non-CPI accounts)
+      satisfies `s'.mem a = s.mem a`! -/
 theorem sysInvokeSignedC_preserves_non_writable
     (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState) (rc : UInt64)
     (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s') :
@@ -1601,7 +1644,7 @@ theorem sysInvokeSignedC_preserves_non_writable
       let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
         s.callerProgramId s.txDataAllocated
       let proposedMem := (s.cpiHandler s.mem inv).2
-      cpiAddrWritable proposedMem inv.infos a = false →
+      cpiAddrWritable s.mem proposedMem inv a = false →
       s'.mem a = s.mem a) := by
   unfold sysInvokeSignedC at hstep
   split at hstep
@@ -1641,7 +1684,34 @@ theorem sysInvokeSignedC_readonly_account_preserved
   unfold cpiAddrWritable
   rw [List.any_eq_false]
   intro info hmem
-  simp [cpiAccountWritable, hro info hmem]
+  simp [cpiAccountWritable, cpiMetaAllowsWrite, hro info hmem]
+
+/-- **THEOREM (`sysInvokeSignedC_callee_readonly_meta_preserved`)**:
+    Even when the caller holds `info.isWritable = true`, if EVERY `SolAccountMeta` passed to the
+    callee has `isWritable = false` (or `metasLen = 0` / `metasPtr = 0`), then `s'.mem = s.mem`
+    for ALL `cpiHandler`s (including adversarial callees)! -/
+theorem sysInvokeSignedC_callee_readonly_meta_preserved
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState) (rc : UInt64)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s')
+    (hroMeta :
+      let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        s.callerProgramId s.txDataAllocated
+      ∀ m ∈ decodeCpiMetas s.mem inv.metasPtr inv.metasLen.toNat, m.isWritable = false) :
+    ∀ a : UInt64, s'.mem a = s.mem a := by
+  intro a
+  have hframe := (sysInvokeSignedC_preserves_non_writable ixPtr infosPtr infosLen seedsPtr seedsLen s s' rc hstep).2 a
+  apply hframe
+  unfold cpiAddrWritable
+  rw [List.any_eq_false]
+  intro info _
+  have hAllF : (decodeCpiMetas s.mem
+      (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen s.callerProgramId s.txDataAllocated).metasPtr
+      (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen s.callerProgramId s.txDataAllocated).metasLen.toNat).any
+      (fun m => m.isWritable && memEq32 s.mem info.keyPtr m.pubkeyPtr) = false := by
+    rw [List.any_eq_false]
+    intro m hm
+    simp [hroMeta m hm]
+  simp [cpiAccountWritable, cpiMetaAllowsWrite, hAllF]
 
 private def readLeU64Byte (v : UInt64) (off : UInt64) : UInt8 :=
   (v >>> (off * 8)).toUInt8
@@ -1651,6 +1721,19 @@ private def readTokProgByte (off : UInt64) : UInt8 :=
   else if off < 16 then readLeU64Byte 0xac79ebce46e1cbd9 (off - 8)
   else if off < 24 then readLeU64Byte 0x91375b5fed85b41c (off - 16)
   else if off < 32 then readLeU64Byte 0xa900ff7e85f58c3a (off - 24)
+  else 0
+
+private def readTok2022ProgByte (off : UInt64) : UInt8 :=
+  if off < 8 then readLeU64Byte 0xde8f75eee1f6dd06 off
+  else if off < 16 then readLeU64Byte 0xdacd6ce4bc5d4218 (off - 8)
+  else if off < 24 then readLeU64Byte 0x270db9834dfc1ab6 (off - 16)
+  else if off < 32 then readLeU64Byte 0xfc8ba1d828f9bdfe (off - 24)
+  else 0
+
+private def readMetaByte (keyPtr : UInt64) (w sig : UInt8) (off : UInt64) : UInt8 :=
+  if off < 8 then readLeU64Byte keyPtr off
+  else if off == 8 then w
+  else if off == 9 then sig
   else 0
 
 private def readInfoByte (acc len : UInt64) (sig w : UInt8) (off : UInt64) : UInt8 :=
@@ -1664,15 +1747,20 @@ private def readInfoByte (acc len : UInt64) (sig w : UInt8) (off : UInt64) : UIn
   else 0
 
 /-- Helper constructing a parameterized SPL Token v1 `TransferChecked` CPI test state
-    with O(1) page-dispatched raw memory (for fast kernel reduction). -/
+    with O(1) page-dispatched raw memory and explicit `SolAccountMeta` table at `0x200000200`. -/
 def mkSplV1TransferTestState (srcOwnOk : Bool) (srcLen : UInt64) (dstMint : UInt64)
-    (srcSt dstSt : UInt8) (authKey : UInt64) (delOpt : UInt32) (delKey delAmt : UInt64) : SvmState :=
+    (srcSt dstSt : UInt8) (authKey : UInt64) (delOpt : UInt32) (delKey delAmt : UInt64)
+    (metasPtr : UInt64 := 0x200000200) (dstKey : UInt64 := 3) (isNative : UInt32 := 0)
+    (useTok2022 : Bool := false) : SvmState :=
+  let progByte (off : UInt64) : UInt8 :=
+    if useTok2022 then readTok2022ProgByte off else readTokProgByte off
   let mem : UInt64 → UInt8 := fun a =>
     let page := a >>> 8
     let off  := a &&& 0xFF
     if page == 0x2000000 then
-      if off < 32 then readTokProgByte off
+      if off < 32 then progByte off
       else if off >= 64 && off < 72 then readLeU64Byte 0x200000000 (off - 64)
+      else if off >= 72 && off < 80 then readLeU64Byte metasPtr (off - 72)
       else if off >= 80 && off < 88 then readLeU64Byte 4 (off - 80)
       else if off >= 88 && off < 96 then readLeU64Byte 0x200000080 (off - 88)
       else if off >= 96 && off < 104 then readLeU64Byte 10 (off - 96)
@@ -1686,29 +1774,39 @@ def mkSplV1TransferTestState (srcOwnOk : Bool) (srcLen : UInt64) (dstMint : UInt
       else if off < 168 then readInfoByte 0x400000500 165 0 1 (off - 112)
       else if off < 224 then readInfoByte 0x400000700 0 1 0 (off - 168)
       else 0
+    else if page == 0x2000002 then
+      if off < 16 then readMetaByte 0x400000108 1 0 off
+      else if off < 32 then readMetaByte 0x400000308 0 0 (off - 16)
+      else if off < 48 then readMetaByte 0x400000508 1 0 (off - 32)
+      else if off < 64 then readMetaByte 0x400000708 0 1 (off - 48)
+      else 0
     else if page == 0x4000001 then
       if off >= 8 && off < 16 then readLeU64Byte 1 (off - 8)
-      else if off >= 40 && off < 72 then if srcOwnOk then readTokProgByte (off - 40) else 0
+      else if off >= 40 && off < 72 then if srcOwnOk then progByte (off - 40) else 0
+      else if off >= 72 && off < 80 then readLeU64Byte 5000 (off - 72)
       else if off >= 88 && off < 96 then readLeU64Byte 2 (off - 88)
       else if off >= 120 && off < 128 then readLeU64Byte 4 (off - 120)
       else if off >= 152 && off < 160 then readLeU64Byte 1000 (off - 152)
       else if off >= 160 && off < 164 then readLeU64Byte delOpt.toUInt64 (off - 160)
       else if off >= 164 && off < 172 then readLeU64Byte delKey (off - 164)
       else if off == 196 then srcSt
+      else if off >= 197 && off < 201 then readLeU64Byte isNative.toUInt64 (off - 197)
       else if off >= 209 && off < 217 then readLeU64Byte delAmt (off - 209)
       else 0
     else if page == 0x4000003 then
       if off >= 8 && off < 16 then readLeU64Byte 2 (off - 8)
-      else if off >= 40 && off < 72 then readTokProgByte (off - 40)
+      else if off >= 40 && off < 72 then progByte (off - 40)
       else if off == 132 then 6
       else if off == 133 then 1
       else 0
     else if page == 0x4000005 then
-      if off >= 8 && off < 16 then readLeU64Byte 3 (off - 8)
-      else if off >= 40 && off < 72 then readTokProgByte (off - 40)
+      if off >= 8 && off < 16 then readLeU64Byte dstKey (off - 8)
+      else if off >= 40 && off < 72 then progByte (off - 40)
+      else if off >= 72 && off < 80 then readLeU64Byte 2000 (off - 72)
       else if off >= 88 && off < 96 then readLeU64Byte dstMint (off - 88)
       else if off >= 152 && off < 160 then readLeU64Byte 50 (off - 152)
       else if off == 196 then dstSt
+      else if off >= 197 && off < 201 then readLeU64Byte isNative.toUInt64 (off - 197)
       else 0
     else if page == 0x4000007 then
       if off >= 8 && off < 16 then readLeU64Byte authKey (off - 8)
@@ -1761,14 +1859,171 @@ theorem sysInvokeSignedC_spl_v1_valid_delegate_succeeds :
         s'.readU64 (0x400000100 + 88 + 64) == 700 &&
         s'.readU64 (0x400000500 + 88 + 64) == 350 &&
         s'.readU64 (0x400000100 + 88 + 121) == 0 &&
-        s'.readU32 (0x400000100 + 88 + 72) == 0
+        s'.readU32 (0x400000100 + 88 + 72) == 0 &&
+        s'.readU64 (0x400000100 + 88 + 76) == 0
+      | _ => false) = true := rfl
+
+/-- Null `metasPtr == 0` with `metasLen > 0` is strictly rejected (`rc = 1`), closing the
+    `metasPtr == 0` privilege-check bypass! -/
+theorem sysInvokeSignedC_rejects_null_metasPtr :
+    splV1TransferRejected (mkSplV1TransferTestState true 165 2 1 1 4 0 0 0 (metasPtr := 0)) = true := rfl
+
+/-- `splToken2022ProgramId` is strictly rejected by the SPL Token v1 default CPI handler (`rc = 1`). -/
+theorem sysInvokeSignedC_spl_v1_rejects_token2022 :
+    splV1TransferRejected (mkSplV1TransferTestState true 165 2 1 1 4 0 0 0 (useTok2022 := true)) = true := rfl
+
+/-- Delegate self-transfer (`src.key == dst.key`) succeeds WITHOUT decrementing `delegated_amount`
+    or clearing `delegateOption`, matching real `spl-token`! -/
+theorem sysInvokeSignedC_spl_v1_delegate_self_transfer_preserves_allowance :
+    (match sysInvokeSignedC 0x200000040 0x200000100 4 0 0
+        (mkSplV1TransferTestState true 165 2 1 1 9 1 9 300 (dstKey := 1)) with
+      | .ok 0 s' =>
+        s'.readU64 (0x400000100 + 88 + 64) == 1000 &&
+        s'.readU64 (0x400000100 + 88 + 121) == 300 &&
+        s'.readU32 (0x400000100 + 88 + 72) == 1 &&
+        s'.readU64 (0x400000100 + 88 + 76) == 9
+      | _ => false) = true := rfl
+
+/-- Native wSOL (`is_native = 1`) transfer moves BOTH token `amount` AND account `lamports`! -/
+theorem sysInvokeSignedC_spl_v1_native_wsol_transfer_moves_lamports :
+    (match sysInvokeSignedC 0x200000040 0x200000100 4 0 0
+        (mkSplV1TransferTestState true 165 2 1 1 4 0 0 0 (isNative := 1)) with
+      | .ok 0 s' =>
+        s'.readU64 (0x400000100 + 88 + 64) == 700 &&
+        s'.readU64 (0x400000500 + 88 + 64) == 350 &&
+        s'.readU64 (0x400000100 + 72) == 4700 &&
+        s'.readU64 (0x400000500 + 72) == 2300
+      | _ => false) = true := rfl
+
+/-- Native wSOL (`is_native = 1`) `Burn` is strictly rejected (`TokenError::NativeNotSupported`)! -/
+theorem sysInvokeSignedC_spl_v1_native_wsol_burn_rejected :
+    let mem : UInt64 → UInt8 := fun a =>
+      let page := a >>> 8
+      let off  := a &&& 0xFF
+      if page == 0x2000000 then
+        if off < 32 then readTokProgByte off
+        else if off >= 64 && off < 72 then readLeU64Byte 0x200000000 (off - 64)
+        else if off >= 72 && off < 80 then readLeU64Byte 0x200000200 (off - 72)
+        else if off >= 80 && off < 88 then readLeU64Byte 3 (off - 80)
+        else if off >= 88 && off < 96 then readLeU64Byte 0x200000080 (off - 88)
+        else if off >= 96 && off < 104 then readLeU64Byte 9 (off - 96)
+        else if off == 128 then 8
+        else if off >= 129 && off < 137 then readLeU64Byte 100 (off - 129)
+        else 0
+      else if page == 0x2000001 then
+        if off < 56 then readInfoByte 0x400000100 165 0 1 off
+        else if off < 112 then readInfoByte 0x400000300 82 0 1 (off - 56)
+        else if off < 168 then readInfoByte 0x400000700 0 1 0 (off - 112)
+        else 0
+      else if page == 0x2000002 then
+        if off < 16 then readMetaByte 0x400000108 1 0 off
+        else if off < 32 then readMetaByte 0x400000308 1 0 (off - 16)
+        else if off < 48 then readMetaByte 0x400000708 0 1 (off - 32)
+        else 0
+      else if page == 0x4000001 then
+        if off >= 8 && off < 16 then readLeU64Byte 1 (off - 8)
+        else if off >= 40 && off < 72 then readTokProgByte (off - 40)
+        else if off >= 88 && off < 96 then readLeU64Byte 2 (off - 88)
+        else if off >= 120 && off < 128 then readLeU64Byte 4 (off - 120)
+        else if off >= 152 && off < 160 then readLeU64Byte 1000 (off - 152)
+        else if off == 196 then 1
+        else if off >= 197 && off < 201 then readLeU64Byte 1 (off - 197) -- is_native = 1!
+        else 0
+      else if page == 0x4000003 then
+        if off >= 8 && off < 16 then readLeU64Byte 2 (off - 8)
+        else if off >= 40 && off < 72 then readTokProgByte (off - 40)
+        else if off >= 124 && off < 132 then readLeU64Byte 1000 (off - 124)
+        else if off == 133 then 1
+        else 0
+      else if page == 0x4000007 then
+        if off >= 8 && off < 16 then readLeU64Byte 4 (off - 8)
+        else 0
+      else 0
+    (match sysInvokeSignedC 0x200000040 0x200000100 3 0 0 { SvmState.empty with mem := mem } with
+      | .ok 1 _ => true | _ => false) = true := rfl
+
+/-- `InitializeAccount3` on a dirty 165-byte buffer zeroes ALL remaining bytes `+72..165`
+    (`delegate_option`, `delegate`, `is_native`, `delegated_amount`, `close_authority`) before
+    setting `state := 1` at `+108`! -/
+theorem sysInvokeSignedC_spl_v1_initAccount3_zeroes_dirty_tail :
+    let mem : UInt64 → UInt8 := fun a =>
+      let page := a >>> 8
+      let off  := a &&& 0xFF
+      if page == 0x2000000 then
+        if off < 32 then readTokProgByte off
+        else if off >= 64 && off < 72 then readLeU64Byte 0x200000000 (off - 64)
+        else if off >= 72 && off < 80 then readLeU64Byte 0x200000200 (off - 72)
+        else if off >= 80 && off < 88 then readLeU64Byte 2 (off - 80)
+        else if off >= 88 && off < 96 then readLeU64Byte 0x200000080 (off - 88)
+        else if off >= 96 && off < 104 then readLeU64Byte 33 (off - 96)
+        else if off == 128 then 18
+        else if off >= 129 && off < 137 then readLeU64Byte 77 (off - 129)
+        else 0
+      else if page == 0x2000001 then
+        if off < 56 then readInfoByte 0x400000100 165 0 1 off
+        else if off < 112 then readInfoByte 0x400000300 82 0 0 (off - 56)
+        else 0
+      else if page == 0x2000002 then
+        if off < 16 then readMetaByte 0x400000108 1 0 off
+        else if off < 32 then readMetaByte 0x400000308 0 0 (off - 16)
+        else 0
+      else if page == 0x4000001 then
+        if off >= 8 && off < 16 then readLeU64Byte 1 (off - 8)
+        else if off >= 40 && off < 72 then readTokProgByte (off - 40)
+        -- Dirty pre-existing bytes across +72..165 (except state@108=0 so init is allowed)
+        else if off == 196 then 0
+        else if off >= 160 && off < 253 then 0xAB
+        else 0
+      else if page == 0x4000003 then
+        if off >= 8 && off < 16 then readLeU64Byte 2 (off - 8)
+        else if off >= 40 && off < 72 then readTokProgByte (off - 40)
+        else if off == 133 then 1
+        else 0
+      else 0
+    (match sysInvokeSignedC 0x200000040 0x200000100 2 0 0 { SvmState.empty with mem := mem } with
+      | .ok 0 s' =>
+        s'.readU64 (0x400000100 + 88) == 2 &&
+        s'.readU64 (0x400000100 + 88 + 32) == 77 &&
+        s'.readU64 (0x400000100 + 88 + 64) == 0 &&
+        s'.readU32 (0x400000100 + 88 + 72) == 0 &&
+        s'.readU64 (0x400000100 + 88 + 76) == 0 &&
+        s'.readU8  (0x400000100 + 88 + 108) == 1 &&
+        s'.readU32 (0x400000100 + 88 + 109) == 0 &&
+        s'.readU64 (0x400000100 + 88 + 121) == 0 &&
+        s'.readU32 (0x400000100 + 88 + 129) == 0 &&
+        s'.readU8  (0x400000100 + 88 + 164) == 0
+      | _ => false) = true := rfl
+
+/-- An adversarial callee CANNOT mutate an account passed read-only in `SolAccountMeta`
+    (`meta.isWritable = 0`), EVEN when the caller holds `info.isWritable = 1`! -/
+theorem sysInvokeSignedC_callee_readonly_meta_blocks_adversarial_write :
+    let mem : UInt64 → UInt8 := fun a =>
+      let page := a >>> 8
+      let off  := a &&& 0xFF
+      if page == 0x2000000 then
+        if off >= 64 && off < 72 then readLeU64Byte 0x200000000 (off - 64)
+        else if off >= 72 && off < 80 then readLeU64Byte 0x200000200 (off - 72)
+        else if off >= 80 && off < 88 then readLeU64Byte 1 (off - 80)
+        else 0
+      else if page == 0x2000001 then
+        if off < 56 then readInfoByte 0x400000100 8 0 1 off else 0 -- caller info.isWritable = 1
+      else if page == 0x2000002 then
+        if off < 16 then readMetaByte 0x400000108 0 0 off else 0   -- callee meta.isWritable = 0!
+      else if page == 0x4000001 then
+        if off >= 8 && off < 16 then readLeU64Byte 1 (off - 8) else 0
+      else 0
+    let advHandler : (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8) :=
+      fun m _ => (0, memWriteU64 m (0x400000100 + 88) 0xDEADBEEF)
+    (match sysInvokeSignedC 0x200000040 0x200000100 1 0 0
+        { SvmState.empty with mem := mem, cpiHandler := advHandler } with
+      | .ok 0 s' => s'.readU64 (0x400000100 + 88) == 0
       | _ => false) = true := rfl
 
 /-- **THEOREM (`sysInvokeSignedC_spl_v1_security_checks`)**:
     Combined verification of all 8 real SPL Token v1 checks at the raw `SvmState.mem` byte level
     under `defaultCpiHandler`: wrong owner, spoofed/Token-2022 size (`170 ≠ 165`), mint mismatch,
     frozen (`state = 2`), uninitialized (`state = 0`), unauthorized signer, insufficient delegate
-    allowance, and valid delegate transfer with allowance decrement & `delegateOption` clear. -/
+    allowance, and valid delegate transfer with allowance decrement & full 36-byte `COption::None` clear. -/
 theorem sysInvokeSignedC_spl_v1_security_checks :
     splV1TransferRejected (mkSplV1TransferTestState false 165 2 1 1 4 0 0 0) = true ∧
     splV1TransferRejected (mkSplV1TransferTestState true  170 2 1 1 4 0 0 0) = true ∧
@@ -1782,7 +2037,8 @@ theorem sysInvokeSignedC_spl_v1_security_checks :
         s'.readU64 (0x400000100 + 88 + 64) == 700 &&
         s'.readU64 (0x400000500 + 88 + 64) == 350 &&
         s'.readU64 (0x400000100 + 88 + 121) == 0 &&
-        s'.readU32 (0x400000100 + 88 + 72) == 0
+        s'.readU32 (0x400000100 + 88 + 72) == 0 &&
+        s'.readU64 (0x400000100 + 88 + 76) == 0
       | _ => false) = true :=
   ⟨sysInvokeSignedC_spl_v1_rejects_wrong_owner,
    sysInvokeSignedC_spl_v1_rejects_bad_size,
@@ -1802,6 +2058,7 @@ theorem sysInvokeSignedC_system_allocate_and_assign :
     let sysKeyPtr : UInt64 := 0x200000000 -- 32 zero bytes = System Program
     let ixPtr     : UInt64 := 0x200000040
     let dataPtr   : UInt64 := 0x200000080
+    let metasPtr  : UInt64 := 0x2000000C0
     let infosPtr  : UInt64 := 0x200000100
     let pdaAcc    : UInt64 := 0x400000200
     -- Write dirty byte at pdaAcc.data[0] to confirm Allocate zeroes it
@@ -1810,8 +2067,10 @@ theorem sysInvokeSignedC_system_allocate_and_assign :
     let s1 := ((((((s0.writeU64 infosPtr (pdaAcc + 8)).writeU64 (infosPtr + 8) (pdaAcc + 72)).writeU64
       (infosPtr + 16) 0).writeU64 (infosPtr + 24) (pdaAcc + 88)).writeU64 (infosPtr + 32) (pdaAcc + 40)).writeU8
       (infosPtr + 48) 1).writeU8 (infosPtr + 49) 1
+    -- Write SolAccountMeta: [pubkey = pdaAcc+8, isWritable = 1, isSigner = 1]
+    let s1m := ((s1.writeU64 metasPtr (pdaAcc + 8)).writeU8 (metasPtr + 8) 1).writeU8 (metasPtr + 9) 1
     -- Allocate(space = 8): ixData = [8u32, 8u64] (12 bytes)
-    let sAlloc := (((((s1.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 16) 1).writeU64
+    let sAlloc := ((((((s1m.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 8) metasPtr).writeU64 (ixPtr + 16) 1).writeU64
       (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32 dataPtr 8).writeU64 (dataPtr + 4) 8
     (match sysInvokeSignedC ixPtr infosPtr 1 0 0 sAlloc with
     | .ok 0 sAfterAlloc =>
@@ -1840,19 +2099,23 @@ theorem sysInvokeSignedC_system_transfer_agave_preconditions :
     let sysKeyPtr : UInt64 := 0x200000000 -- 32 zero bytes = System Program
     let ixPtr     : UInt64 := 0x200000040
     let dataPtr   : UInt64 := 0x200000080
+    let metasPtr  : UInt64 := 0x2000000C0
     let infosPtr  : UInt64 := 0x200000100
     let fromAcc   : UInt64 := 0x400000100
     let toAcc     : UInt64 := 0x400000300
     let mkState (fromDataLen : UInt64) (fromOwnerW0 : UInt64) (fromSig : UInt8) : SvmState :=
-      let s0 := (((SvmState.empty.writeU64 (fromAcc + 72) 5000).writeU64 (toAcc + 72) 100).writeU64
-        (fromAcc + 40) fromOwnerW0)
+      let s0 := ((((SvmState.empty.writeU64 (fromAcc + 8) 1).writeU64 (toAcc + 8) 2).writeU64
+        (fromAcc + 72) 5000).writeU64 (toAcc + 72) 100).writeU64 (fromAcc + 40) fromOwnerW0
       let s1 := ((((((s0.writeU64 infosPtr (fromAcc + 8)).writeU64 (infosPtr + 8) (fromAcc + 72)).writeU64
         (infosPtr + 16) fromDataLen).writeU64 (infosPtr + 24) (fromAcc + 88)).writeU64
         (infosPtr + 32) (fromAcc + 40)).writeU8 (infosPtr + 48) fromSig).writeU8 (infosPtr + 49) 1
       let s2 := (((((s1.writeU64 (infosPtr + 56) (toAcc + 8)).writeU64 (infosPtr + 64) (toAcc + 72)).writeU64
         (infosPtr + 72) 0).writeU64 (infosPtr + 80) (toAcc + 88)).writeU64
         (infosPtr + 88) (toAcc + 40)).writeU8 (infosPtr + 105) 1
-      (((((s2.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 16) 2).writeU64
+      let s2m := (((((s2.writeU64 metasPtr (fromAcc + 8)).writeU8 (metasPtr + 8) 1).writeU8
+        (metasPtr + 9) fromSig).writeU64 (metasPtr + 16) (toAcc + 8)).writeU8 (metasPtr + 24) 1).writeU8
+        (metasPtr + 25) 0
+      ((((((s2m.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 8) metasPtr).writeU64 (ixPtr + 16) 2).writeU64
         (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32 dataPtr 2).writeU64 (dataPtr + 4) 1000
     (match sysInvokeSignedC ixPtr infosPtr 2 0 0 (mkState 1 0 1) with | .ok 1 _ => true | _ => false) = true ∧
     (match sysInvokeSignedC ixPtr infosPtr 2 0 0 (mkState 0 1 1) with | .ok 1 _ => true | _ => false) = true ∧
@@ -1872,6 +2135,7 @@ theorem sysInvokeSignedC_system_allocate_agave_preconditions :
     let sysKeyPtr : UInt64 := 0x200000000
     let ixPtr     : UInt64 := 0x200000040
     let dataPtr   : UInt64 := 0x200000080
+    let metasPtr  : UInt64 := 0x2000000C0
     let infosPtr  : UInt64 := 0x200000100
     let acc       : UInt64 := 0x400000200
     let mkAlloc (ownerW0 : UInt64) (sig : UInt8) (prevAlloc : UInt64) : SvmState :=
@@ -1879,7 +2143,8 @@ theorem sysInvokeSignedC_system_allocate_agave_preconditions :
       let s1 := ((((((s0.writeU64 infosPtr (acc + 8)).writeU64 (infosPtr + 8) (acc + 72)).writeU64
         (infosPtr + 16) 0).writeU64 (infosPtr + 24) (acc + 88)).writeU64
         (infosPtr + 32) (acc + 40)).writeU8 (infosPtr + 48) sig).writeU8 (infosPtr + 49) 1
-      (((((s1.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 16) 1).writeU64
+      let s1m := ((s1.writeU64 metasPtr (acc + 8)).writeU8 (metasPtr + 8) 1).writeU8 (metasPtr + 9) sig
+      ((((((s1m.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 8) metasPtr).writeU64 (ixPtr + 16) 1).writeU64
         (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32 dataPtr 8).writeU64 (dataPtr + 4) 8
     (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAlloc 0 0 0) with | .ok 1 _ => true | _ => false) = true ∧
     (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAlloc 7 1 0) with | .ok 1 _ => true | _ => false) = true ∧
@@ -1897,6 +2162,7 @@ theorem sysInvokeSignedC_system_assign_agave_preconditions_and_noop :
     let sysKeyPtr : UInt64 := 0x200000000
     let ixPtr     : UInt64 := 0x200000040
     let dataPtr   : UInt64 := 0x200000080
+    let metasPtr  : UInt64 := 0x2000000C0
     let infosPtr  : UInt64 := 0x200000100
     let acc       : UInt64 := 0x400000200
     let mkAssign (curOwner newOwner : UInt64) (dLen : UInt64) (dByte : UInt8) (sig wr : UInt8) : SvmState :=
@@ -1904,7 +2170,8 @@ theorem sysInvokeSignedC_system_assign_agave_preconditions_and_noop :
       let s1 := ((((((s0.writeU64 infosPtr (acc + 8)).writeU64 (infosPtr + 8) (acc + 72)).writeU64
         (infosPtr + 16) dLen).writeU64 (infosPtr + 24) (acc + 88)).writeU64
         (infosPtr + 32) (acc + 40)).writeU8 (infosPtr + 48) sig).writeU8 (infosPtr + 49) wr
-      (((((s1.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 16) 1).writeU64
+      let s1m := ((s1.writeU64 metasPtr (acc + 8)).writeU8 (metasPtr + 8) wr).writeU8 (metasPtr + 9) sig
+      ((((((s1m.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 8) metasPtr).writeU64 (ixPtr + 16) 1).writeU64
         (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 36).writeU32 dataPtr 1).writeU64 (dataPtr + 4) newOwner
     (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAssign 0 99 4 0 0 1) with | .ok 1 _ => true | _ => false) = true ∧
     (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (mkAssign 42 99 4 0 1 1) with | .ok 1 _ => true | _ => false) = true ∧

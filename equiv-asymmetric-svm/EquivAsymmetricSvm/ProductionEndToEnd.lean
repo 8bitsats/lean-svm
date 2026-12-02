@@ -1313,7 +1313,7 @@ theorem prod_solanaM_exact_equiv_all_inputs
   refine ⟨hMeta, hOpt, ?_⟩
   rcases hOpt CompileProofs.solanaSyscallSem s.toMeta with ⟨fuelOpt, hOptSol⟩
   exact (validateOptProgram_sound CompileProofs.solanaSyscallSem solanaSyscallSem_memsetSpec
-    prodRawProg prodOptProg prodOptCert prod_validate_opt).2
+    prodRawProg prodOptProg prodOptCert prod_validate_opt).2.1
     fuelOpt inputPtr s.mem sp 0 s.toMeta _ _ _ (by rw [hMeta]; exact hOptSol)
 
 /-- **HEADLINE REAL-`SolanaM` → SHIPPED 1,160-BYTE ELF THEOREM (`prod_elf_matches_solanaM_all_inputs`)**:

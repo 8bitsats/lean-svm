@@ -25,6 +25,20 @@ open LeanSVM
 
 namespace Examples.CompilerRegression
 
+/-- Custom 1-field wrapper with non-structural `BEq` (compares parity bit only!).
+    Used to verify `bne` (`!=`) respects custom `BEq` instances instead of lowering to raw `cmp .ne`. -/
+structure ParityId where
+  val : UInt64
+
+@[noinline] def parityBeq (a b : ParityId) : Bool :=
+  (a.val &&& 1) == (b.val &&& 1)
+
+instance : BEq ParityId where
+  beq := parityBeq
+
+@[noinline] def polyBne {α : Type} [BEq α] (a b : α) : Bool :=
+  a != b
+
 /-- Custom 3-field struct used to test multi-register struct crossing join points & outlined helpers. -/
 structure Triplet where
   x : UInt64
@@ -134,6 +148,48 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
       let b2 : Bool := (y != 0)
       let eqRes : UInt64 := if decide (b1 = b2) then 1 else 0
       AccountView.writeDataU64 outAcc 0 eqRes
+    else if tag == 8 then
+      -- `UInt{8,16,32,64}.ofNatClamp` (alias of `ofNatTruncate`) saturating clamping regression (dynamic + literal!):
+      -- Previously miscompiled as modular wraparound (`300 &&& 0xFF = 44` instead of `255`!).
+      AccountView.writeDataU64 outAcc 0  (UInt8.ofNatClamp x.toNat).toUInt64
+      AccountView.writeDataU64 outAcc 8  (UInt16.ofNatClamp x.toNat).toUInt64
+      AccountView.writeDataU64 outAcc 16 (UInt32.ofNatClamp x.toNat).toUInt64
+      AccountView.writeDataU64 outAcc 24 (UInt64.ofNatClamp y.toNat)
+      AccountView.writeDataU64 outAcc 32 (UInt8.ofNatClamp 300).toUInt64
+      AccountView.writeDataU64 outAcc 40 (UInt16.ofNatClamp 70000).toUInt64
+      AccountView.writeDataU64 outAcc 48 (UInt32.ofNatClamp 5000000000).toUInt64
+      AccountView.writeDataU64 outAcc 56 (UInt64.ofNatClamp 18446744073709551699)
+    else if tag == 9 then
+      -- Custom `BEq` with `bne` (`!=`) regression: `ParityId` compares only bit 0 (`val &&& 1`).
+      -- Raw register `cmp .ne` would wrongly report `ParityId.mk 2 != ParityId.mk 4` as `true`!
+      let a : ParityId := ⟨x⟩
+      let b : ParityId := ⟨y⟩
+      let directRes : UInt64 := if (a != b) then 1 else 0
+      let polyRes   : UInt64 := if polyBne a b then 1 else 0
+      AccountView.writeDataU64 outAcc 0 directRes
+      AccountView.writeDataU64 outAcc 8 polyRes
+    else if tag == 10 then
+      -- CPI `metasPtr == 0` with `metasLen = 1` regression: real Agave/LiteSVM MUST reject!
+      let ixBuf ← stackAlloc 40
+      LeanSVM.CPI.writeInstruction ixBuf progId 0 1 0 0
+      let rc ← sysInvokeSignedC ixBuf 0 0 0 0
+      SolanaM.require (rc == 0) rc
+    else if tag == 11 then
+      -- CPI callee `SolAccountMeta.isWritable` downgrade test (caller holds `outAcc` writable!):
+      -- Self-CPI invoking `tag = 0` (`Nat.add 10 20` -> writes `30` to `outAcc[0..8]`) with
+      -- `meta.isWritable = x.toUInt8` (`0` = callee read-only MUST fail; `1` = writable succeeds!).
+      let ixBuf ← stackAlloc 40
+      let metaBuf ← stackAlloc 16
+      let infoBuf ← stackAlloc 56
+      let dataBuf ← stackAlloc 17
+      storeU8  dataBuf 0 0
+      storeU64 dataBuf 1 10
+      storeU64 dataBuf 9 20
+      LeanSVM.CPI.writeMeta metaBuf outAcc x.toUInt8 0
+      LeanSVM.CPI.writeAccountInfo infoBuf outAcc
+      LeanSVM.CPI.writeInstruction ixBuf progId metaBuf 1 dataBuf 17
+      let rc ← sysInvokeSignedC ixBuf infoBuf 1 0 0
+      SolanaM.require (rc == 0) rc
     else
       SolanaM.fail Err.invalidInstructionData
   else
