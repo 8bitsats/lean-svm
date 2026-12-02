@@ -1326,6 +1326,16 @@ fn test_compiler_optimizations() {
         "self-CPI with callee SolAccountMeta.isWritable = 1 must write 10 + 20 = 30"
     );
 
+    // 17. Ascending counting-loop regression (`tag = 12`, mirrors `clearAllOrdersLoop d 0`):
+    //     writes `0, 1, ..., 7` into `outAcc[0..64]` and certifies cleanly under `--certify`!
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(12, 0, 0))
+        .expect("ascending counting-loop regression (tag = 12) must succeed");
+    let loop_data = svm.get_account(&out_addr).unwrap().data;
+    for i in 0u64..8 {
+        let got = u64::from_le_bytes(loop_data[(i as usize * 8)..(i as usize * 8 + 8)].try_into().unwrap());
+        assert_eq!(got, i, "counting-loop slot {i} must equal {i}");
+    }
+
     println!(
         "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat + ofNatTruncate clamp + custom BEq bne + CPI meta guards + validator!)",
         so.len(), meta.compute_units_consumed

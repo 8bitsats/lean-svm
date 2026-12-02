@@ -92,6 +92,25 @@ decreasing_by
     · exact UInt64.le_iff_toNat_le.mpr (Nat.succ_le_of_lt (Nat.pos_of_ne_zero hne))
   omega
 
+/-- Ascending counting loop starting at constant `0` (regression test for
+    `computeForwardFactCert` `VRange` widening on loop-counter induction variables!). -/
+@[noinline] def writeSlotZero (base : Ptr) (idx : UInt64) : SolanaM Unit :=
+  storeU64 base (idx * 8) idx
+
+def fillCountingLoop (base : Ptr) (idx : UInt64) : SolanaM Unit := do
+  if idx < 8 then
+    writeSlotZero base idx
+    fillCountingLoop base (idx + 1)
+  else
+    pure ()
+termination_by 8 - idx.toNat
+decreasing_by
+  have hlt : idx.toNat < 8 := UInt64.lt_iff_toNat_lt.mp ‹_›
+  have h1n : (1 : UInt64).toNat = 1 := rfl
+  have h1 : (idx + 1).toNat = idx.toNat + 1 := by
+    rw [UInt64.toNat_add, h1n, Nat.mod_eq_of_lt (by omega)]
+  omega
+
 /-- Unreachable helper that MUST be stripped by `removeDeadHelpers` after `VRange` folds the
     impossible `u8 > 500` branch! -/
 @[noinline] def unreachableHelper (acc : AccountView) (v : UInt64) : SolanaM Unit := do
@@ -190,6 +209,10 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
       LeanSVM.CPI.writeInstruction ixBuf progId metaBuf 1 dataBuf 17
       let rc ← sysInvokeSignedC ixBuf infoBuf 1 0 0
       SolanaM.require (rc == 0) rc
+    else if tag == 12 then
+      -- Ascending counting-loop regression (`i := 0; while i < 8: writeSlotZero(base, i); i += 1`):
+      -- exercises `computeForwardFactCert` Phase 2 `VRange` widening under `lean-svm build --certify`!
+      fillCountingLoop (AccountView.dataPtr outAcc) 0
     else
       SolanaM.fail Err.invalidInstructionData
   else

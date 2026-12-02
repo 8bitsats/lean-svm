@@ -2569,14 +2569,19 @@ def computeForwardFactCert (f f' : Func) :
       if let some so := factsStackOff? endF a then acc := .isStackOff p so :: acc
       return acc
     paramFacts ++ kept
-  let joinFacts (cur edge : List SymFact) : List SymFact :=
+  let joinFacts (widen : Bool) (cur edge : List SymFact) : List SymFact :=
     cur.filterMap fun fact =>
       match fact with
       | .inRange r rng =>
         let rEdge := factsRange edge r
         let joined := VRange.join rng rEdge
-        if joined.lo == 0 && joined.hi == VRange.top.hi then none
-        else some (.inRange r joined)
+        if widen then
+          -- Widening phase: keep `.inRange` only when already a fixpoint (`rEdge ⊆ rng`),
+          -- otherwise widen immediately to `top` (`none`) so loops converge in finite steps.
+          if joined == rng then some (.inRange r rng) else none
+        else
+          if joined.lo == 0 && joined.hi == VRange.top.hi then none
+          else some (.inRange r joined)
       | .isConst r v =>
         match factsConst? edge r with
         | some v2 => if v == v2 then some (.isConst r v) else none
@@ -2596,6 +2601,8 @@ def computeForwardFactCert (f f' : Func) :
         | some (op2, l2, r2) =>
           if decide (op = op2) && factsEq edge l l2 && factsEq edge rhs r2 then some (.isCmp r op l rhs) else none
         | none => none
+  -- Phase 1: exact `VRange.join` fixpoint (preserves exact DAG-joined ranges).
+  let mut phase1Converged := false
   for _ in [0:f.blocks.size + 4] do
     let mut changed := false
     for bid in reach do
@@ -2611,11 +2618,38 @@ def computeForwardFactCert (f f' : Func) :
                   inMap := inMap.insert tgt (some edgeF)
                   changed := true
                 | some curF =>
-                  let joined := joinFacts curF edgeF
+                  let joined := joinFacts false curF edgeF
                   if joined != curF then
                     inMap := inMap.insert tgt (some joined)
                     changed := true
-    if !changed then break
+    if !changed then
+      phase1Converged := true
+      break
+  -- Phase 2 (widening): if exact `VRange.join` did not stabilize (e.g. ascending/descending
+  -- counting loops like `i := 0; i := i + 1`), widen any still-growing `.inRange` immediately
+  -- to `top` (`none`) while preserving all already-converged DAG ranges and alias/const facts.
+  -- Every update strictly shrinks `inMap` fact lists, guaranteeing a true fixpoint!
+  if !phase1Converged then
+    for _ in [0:f.blocks.size * 4 + 32] do
+      let mut changed := false
+      for bid in reach do
+        if let some inF := inMap.getD bid none then
+          if let (some b, some b') := (blkMap.get? bid, blkMap'.get? bid) then
+            let endF := stepBlockEnd inF b b'
+            for (tgt, args) in b'.term.edges do
+              if let some tb := blkMap.get? tgt then
+                if tb.params.size == args.size then
+                  let edgeF := transferEdge endF tb args
+                  match inMap.getD tgt none with
+                  | none =>
+                    inMap := inMap.insert tgt (some edgeF)
+                    changed := true
+                  | some curF =>
+                    let joined := joinFacts true curF edgeF
+                    if joined != curF then
+                      inMap := inMap.insert tgt (some joined)
+                      changed := true
+      if !changed then break
   let factMap : List (BlockId × List SymFact) :=
     reach.map fun bid => (bid, (inMap.getD bid none).getD [])
   return (factMap, reach)
@@ -3100,5 +3134,80 @@ theorem witnessRawProg_opt_equiv :
     witnessRawProg.rodata = witnessOptProg.rodata ∧
     witnessRawProg.entry.stackAllocBytes = witnessOptProg.entry.stackAllocBytes :=
   validateOptProgram_solana_sound witnessRawProg witnessOptProg witnessOptCert witnessRawProg_validateOpt.1
+
+/-- **NON-VACUITY REGRESSION WITNESS 4 (DAG `VRange` Join + Ascending Counting Loop)**:
+    Combines:
+    - A DAG join producing `v4 ∈ [3, 5]` (folding `v4 < 10` to an unconditional jump!), AND
+    - An ascending counting loop `v7 := 0; while v7 < 8: call fn_body(v6, v7); v7 := v7 + 1`
+      (mirroring `Percolator.LimitMatcher.handleCancelAll`'s `clearAllOrdersLoop d 0`), where
+      `forwardOptPass` aliases loop-invariant `v6 ↦ v0`, fuses `cmp .ult + brCmpImm .eq 0 → brCmpImm .uge 8`,
+      and folds `add64 v7 1 → binImm .add64 v7 1`.
+    Regression-guards `computeForwardFactCert`'s Phase 2 `VRange` widening so exact DAG ranges are
+    preserved while oscillating loop-counter ranges widen cleanly to `top` and converge! -/
+def witnessLoopDagBefore : Func :=
+  { name := "witnessLoopDag"
+    params := #[0]
+    blocks := #[
+      { id := 0, params := #[], stmts := #[.constImm 1 3, .constImm 2 5],
+        term := .br 0 1 #[1] 2 #[2] },
+      { id := 1, params := #[3], stmts := #[],
+        term := .jmp 3 #[3] },
+      { id := 2, params := #[4], stmts := #[],
+        term := .jmp 3 #[4] },
+      { id := 3, params := #[5], stmts := #[.constImm 6 10, .cmp .ult 7 5 6, .constImm 8 0],
+        term := .brCmpImm .eq 7 0 5 #[] 4 #[0, 8] },
+      { id := 4, params := #[9, 10], stmts := #[.constImm 11 8, .cmp .ult 12 10 11],
+        term := .brCmpImm .eq 12 0 5 #[] 6 #[] },
+      { id := 5, params := #[], stmts := #[.constImm 13 0],
+        term := .ret 13 },
+      { id := 6, params := #[], stmts := #[.call none "fn_body" #[9, 10], .constImm 14 1, .binOp .add64 15 10 14],
+        term := .jmp 4 #[9, 15] }
+    ] }
+
+def witnessLoopDagAfter : Func :=
+  { witnessLoopDagBefore with
+    blocks := #[
+      { id := 0, params := #[], stmts := #[.constImm 1 3, .constImm 2 5],
+        term := .br 0 1 #[1] 2 #[2] },
+      { id := 1, params := #[3], stmts := #[],
+        term := .jmp 3 #[3] },
+      { id := 2, params := #[4], stmts := #[],
+        term := .jmp 3 #[4] },
+      { id := 3, params := #[5], stmts := #[.constImm 6 10, .constImm 7 1, .constImm 8 0],
+        term := .jmp 4 #[0, 8] },
+      { id := 4, params := #[9, 10], stmts := #[.constImm 11 8, .cmp .ult 12 10 11],
+        term := .brCmpImm .uge 10 8 5 #[] 6 #[] },
+      { id := 5, params := #[], stmts := #[.constImm 13 0],
+        term := .ret 13 },
+      { id := 6, params := #[], stmts := #[.call none "fn_body" #[0, 10], .constImm 14 1, .binImm .add64 15 10 1],
+        term := .jmp 4 #[0, 15] }
+    ] }
+
+def witnessLoopDagFacts : List (BlockId × List SymFact) :=
+  [ (0, []),
+    (1, [.isConst 3 3, .inRange 3 ⟨3, 3⟩]),
+    (2, [.isConst 4 5, .inRange 4 ⟨5, 5⟩]),
+    (3, [.inRange 5 ⟨3, 5⟩]),
+    (4, [.isAlias 9 0]),
+    (5, []),
+    (6, [.isAlias 9 0]) ]
+
+/-- Kernel-verified `checkForwardOptStep` acceptance of `witnessLoopDagBefore → witnessLoopDagAfter`
+    (preserves DAG range `v5 ∈ [3, 5]` while loop header `4` carries only the true invariant `v9 = v0`). -/
+theorem witnessLoopDag_checkForwardOpt :
+    checkForwardOptStep witnessLoopDagBefore witnessLoopDagAfter witnessLoopDagFacts [0, 1, 2, 3, 4, 5, 6] = true := by
+  decide
+
+/-- Concrete end-to-end single-function semantic equivalence on `witnessLoopDagBefore → witnessLoopDagAfter`. -/
+theorem witnessLoopDag_opt_equiv :
+    FuncSameProgEquiv CompileProofs.solanaSyscallSem witnessLoopDagBefore witnessLoopDagAfter :=
+  checkForwardOptStep_sound CompileProofs.solanaSyscallSem solanaSyscallSem_memsetSpec
+    witnessLoopDagBefore witnessLoopDagAfter witnessLoopDagFacts [0, 1, 2, 3, 4, 5, 6]
+    witnessLoopDag_checkForwardOpt
+
+-- Compile-time guard verifying `computeForwardFactCert` itself (the untrusted certificate producer!)
+-- converges and certifies BOTH the DAG `VRange` join AND the ascending counting loop!
+#guard validateOptStep { kind := .forwardOpt, before := witnessLoopDagBefore, after := witnessLoopDagAfter }
+#guard (optimizeFuncWithTrace witnessLoopDagBefore).2.all validateOptStep
 
 end LeanSVM.Compiler.OptimizeProofs
