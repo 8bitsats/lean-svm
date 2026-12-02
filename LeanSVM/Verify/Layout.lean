@@ -564,6 +564,142 @@ theorem ValidSerializedInput.parse4_valid {s : SvmState} {input : Ptr}
     ixLen, s, ⟨hv.ixLenEq.symm, rfl⟩, ?_, rfl⟩
   rw [h0]
 
+private theorem ValidSerializedInput.parse_helpers {s : SvmState} {input : Ptr}
+    {accs : List SerializedAccSpec} {ixLen : UInt64}
+    (hv : ValidSerializedInput s input accs ixLen) {k : Nat} (hk : k ≤ accs.length) :
+    UInt64.ofNat accs.length ≥ UInt64.ofNat k ∧
+    accPtr input accs 0 = Input.firstAccount input ∧
+    UInt64.ofNat accs.length - UInt64.ofNat k = UInt64.ofNat (accs.length - k) := by
+  have hlt := hv.lenLt64
+  have hge : UInt64.ofNat accs.length ≥ UInt64.ofNat k := by
+    apply UInt64.le_iff_toNat_le.mpr
+    rw [UInt64.toNat_ofNat', UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt hlt]
+    exact hk
+  have h0 : accPtr input accs 0 = Input.firstAccount input := by
+    unfold accPtr Input.firstAccount
+    have : accOffsetNat accs 0 = 0 := by cases accs <;> rfl
+    rw [this]; exact u64_add_0 _
+  have hSub : UInt64.ofNat accs.length - UInt64.ofNat k = UInt64.ofNat (accs.length - k) := by
+    apply UInt64.toNat_inj.mp
+    rw [u64_sub_toNat_noWrap, UInt64.toNat_ofNat', UInt64.toNat_ofNat', UInt64.toNat_ofNat',
+        Nat.mod_eq_of_lt hlt, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+    rw [UInt64.toNat_ofNat', UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt hlt]
+    exact hk
+  exact ⟨hge, h0, hSub⟩
+
+/-- **THEOREM (`parse5_valid`, C7)**:
+    One-call spec for `Input.parse5` under `ValidSerializedInput`. -/
+theorem ValidSerializedInput.parse5_valid {s : SvmState} {input : Ptr}
+    {accs : List SerializedAccSpec} {ixLen : UInt64}
+    (hv : ValidSerializedInput s input accs ixLen) (h5 : 5 ≤ accs.length) :
+    Input.parse5 input s =
+      .ok (accPtr input accs 0, accPtr input accs 1, accPtr input accs 2, accPtr input accs 3,
+           accPtr input accs 4,
+           { ptr := afterAccsPtr input accs + 8, len := ixLen },
+           afterAccsPtr input accs + 8 + ixLen) s := by
+  have ⟨hge, h0, hSub⟩ := hv.parse_helpers h5
+  unfold Input.parse5 Input.numAccounts
+  simp only [bind_ok_iff, rawLoadU64_ok_iff, require_ok_iff, pure_ok_iff]
+  refine ⟨UInt64.ofNat accs.length, s, ⟨hv.numAccsEq.symm, rfl⟩,
+    (), s, ⟨by simpa using hge, rfl⟩,
+    accPtr input accs 1, s, by rw [← h0]; exact hv.nextCursor_at (by omega),
+    accPtr input accs 2, s, hv.nextCursor_at (by omega),
+    accPtr input accs 3, s, hv.nextCursor_at (by omega),
+    accPtr input accs 4, s, hv.nextCursor_at (by omega),
+    accPtr input accs 5, s, hv.nextCursor_at (by omega),
+    afterAccsPtr input accs, s, by rw [show (5 : UInt64) = UInt64.ofNat 5 from rfl, hSub]; exact hv.skipAccounts_valid 5 h5,
+    ixLen, s, ⟨hv.ixLenEq.symm, rfl⟩, ?_, rfl⟩
+  rw [h0]
+
+/-- **THEOREM (`parse6_valid`, C7)**:
+    One-call spec for `Input.parse6` under `ValidSerializedInput`. -/
+theorem ValidSerializedInput.parse6_valid {s : SvmState} {input : Ptr}
+    {accs : List SerializedAccSpec} {ixLen : UInt64}
+    (hv : ValidSerializedInput s input accs ixLen) (h6 : 6 ≤ accs.length) :
+    Input.parse6 input s =
+      .ok (accPtr input accs 0, accPtr input accs 1, accPtr input accs 2, accPtr input accs 3,
+           accPtr input accs 4, accPtr input accs 5,
+           { ptr := afterAccsPtr input accs + 8, len := ixLen },
+           afterAccsPtr input accs + 8 + ixLen) s := by
+  have ⟨hge, h0, hSub⟩ := hv.parse_helpers h6
+  unfold Input.parse6 Input.numAccounts
+  simp only [bind_ok_iff, rawLoadU64_ok_iff, require_ok_iff, pure_ok_iff]
+  refine ⟨UInt64.ofNat accs.length, s, ⟨hv.numAccsEq.symm, rfl⟩,
+    (), s, ⟨by simpa using hge, rfl⟩,
+    accPtr input accs 1, s, by rw [← h0]; exact hv.nextCursor_at (by omega),
+    accPtr input accs 2, s, hv.nextCursor_at (by omega),
+    accPtr input accs 3, s, hv.nextCursor_at (by omega),
+    accPtr input accs 4, s, hv.nextCursor_at (by omega),
+    accPtr input accs 5, s, hv.nextCursor_at (by omega),
+    accPtr input accs 6, s, hv.nextCursor_at (by omega),
+    afterAccsPtr input accs, s, by rw [show (6 : UInt64) = UInt64.ofNat 6 from rfl, hSub]; exact hv.skipAccounts_valid 6 h6,
+    ixLen, s, ⟨hv.ixLenEq.symm, rfl⟩, ?_, rfl⟩
+  rw [h0]
+
+/-- **THEOREM (`parse7_valid`, C7)**:
+    One-call spec for `Input.parse7` under `ValidSerializedInput`. -/
+theorem ValidSerializedInput.parse7_valid {s : SvmState} {input : Ptr}
+    {accs : List SerializedAccSpec} {ixLen : UInt64}
+    (hv : ValidSerializedInput s input accs ixLen) (h7 : 7 ≤ accs.length) :
+    Input.parse7 input s =
+      .ok (accPtr input accs 0, accPtr input accs 1, accPtr input accs 2, accPtr input accs 3,
+           accPtr input accs 4, accPtr input accs 5, accPtr input accs 6,
+           { ptr := afterAccsPtr input accs + 8, len := ixLen },
+           afterAccsPtr input accs + 8 + ixLen) s := by
+  have ⟨hge, h0, hSub⟩ := hv.parse_helpers h7
+  unfold Input.parse7 Input.numAccounts
+  simp only [bind_ok_iff, rawLoadU64_ok_iff, require_ok_iff, pure_ok_iff]
+  refine ⟨UInt64.ofNat accs.length, s, ⟨hv.numAccsEq.symm, rfl⟩,
+    (), s, ⟨by simpa using hge, rfl⟩,
+    accPtr input accs 1, s, by rw [← h0]; exact hv.nextCursor_at (by omega),
+    accPtr input accs 2, s, hv.nextCursor_at (by omega),
+    accPtr input accs 3, s, hv.nextCursor_at (by omega),
+    accPtr input accs 4, s, hv.nextCursor_at (by omega),
+    accPtr input accs 5, s, hv.nextCursor_at (by omega),
+    accPtr input accs 6, s, hv.nextCursor_at (by omega),
+    accPtr input accs 7, s, hv.nextCursor_at (by omega),
+    afterAccsPtr input accs, s, by rw [show (7 : UInt64) = UInt64.ofNat 7 from rfl, hSub]; exact hv.skipAccounts_valid 7 h7,
+    ixLen, s, ⟨hv.ixLenEq.symm, rfl⟩, ?_, rfl⟩
+  rw [h0]
+
+/-- **THEOREM (`parse8_valid`, C7)**:
+    One-call spec for `Input.parse8` under `ValidSerializedInput`. -/
+theorem ValidSerializedInput.parse8_valid {s : SvmState} {input : Ptr}
+    {accs : List SerializedAccSpec} {ixLen : UInt64}
+    (hv : ValidSerializedInput s input accs ixLen) (h8 : 8 ≤ accs.length) :
+    Input.parse8 input s =
+      .ok (accPtr input accs 0, accPtr input accs 1, accPtr input accs 2, accPtr input accs 3,
+           accPtr input accs 4, accPtr input accs 5, accPtr input accs 6, accPtr input accs 7,
+           { ptr := afterAccsPtr input accs + 8, len := ixLen },
+           afterAccsPtr input accs + 8 + ixLen) s := by
+  have ⟨hge, h0, hSub⟩ := hv.parse_helpers h8
+  unfold Input.parse8 Input.numAccounts
+  simp only [bind_ok_iff, rawLoadU64_ok_iff, require_ok_iff, pure_ok_iff]
+  refine ⟨UInt64.ofNat accs.length, s, ⟨hv.numAccsEq.symm, rfl⟩,
+    (), s, ⟨by simpa using hge, rfl⟩,
+    accPtr input accs 1, s, by rw [← h0]; exact hv.nextCursor_at (by omega),
+    accPtr input accs 2, s, hv.nextCursor_at (by omega),
+    accPtr input accs 3, s, hv.nextCursor_at (by omega),
+    accPtr input accs 4, s, hv.nextCursor_at (by omega),
+    accPtr input accs 5, s, hv.nextCursor_at (by omega),
+    accPtr input accs 6, s, hv.nextCursor_at (by omega),
+    accPtr input accs 7, s, hv.nextCursor_at (by omega),
+    accPtr input accs 8, s, hv.nextCursor_at (by omega),
+    afterAccsPtr input accs, s, by rw [show (8 : UInt64) = UInt64.ofNat 8 from rfl, hSub]; exact hv.skipAccounts_valid 8 h8,
+    ixLen, s, ⟨hv.ixLenEq.symm, rfl⟩, ?_, rfl⟩
+  rw [h0]
+
+/-- Helper: under `ValidSerializedInput`, every non-duplicate slot `k` satisfies `AccountView.requireNonDup`. -/
+theorem ValidSerializedInput.requireNonDup_at {s : SvmState} {input : Ptr}
+    {accs : List SerializedAccSpec} {ixLen : UInt64}
+    (hv : ValidSerializedInput s input accs ixLen) {k : Nat} (hk : k < accs.length)
+    (hNonDup : (accs[k]'hk).isDup = false) (err : UInt64 := Err.invalidAccountData) :
+    AccountView.requireNonDup (accPtr input accs k) err s = .ok () s := by
+  have hslot := hv.slotsValid k hk
+  unfold ValidAccSlot at hslot
+  simp only [hNonDup, Bool.false_eq_true, ↓reduceIte] at hslot
+  exact (AccountView.requireNonDup_ok_iff _ err s s).mpr ⟨hslot.1, rfl⟩
+
 /-! ### 3. Declarative Struct-Field Layout & `decide`-Powered Disjointness (C8) -/
 
 /-- A struct field located at byte offset `off` with byte width `size`. -/

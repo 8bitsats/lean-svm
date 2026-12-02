@@ -64,7 +64,7 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 |---|---|
 | `align8Mask_toNat`, `accStride_bounds` | Exact Solana 8-byte alignment & stride bounds (`88 + dataLen + 10240 + 8 ≤ stride`). |
 | `SerializedAccSpec`, `ValidAccSlot`, `ValidSerializedInput`, `accPtr`, `afterAccsPtr`, `cursorAt` | Generic Solana sBPF v1 input-buffer specification for arbitrary `accs : List SerializedAccSpec`. |
-| `ValidSerializedInput.{accPtr_toNat,nextCursor_at,cursorAt_valid,skipAccounts_valid,slots_disjoint,data_disjoint,slot_above_stack,parse1_valid..parse4_valid}` | Exact pointers, pairwise disjoint `[dataPtr, +dataLen+10240)` spans, zero wrap, and stack separation (`≥ ACC_MEM_LO > STACK_MEM_HI`). |
+| `ValidSerializedInput.{accPtr_toNat,nextCursor_at,cursorAt_valid,skipAccounts_valid,slots_disjoint,data_disjoint,slot_above_stack,parse1_valid..parse8_valid,requireNonDup_at}` | Exact pointers (up to 8 accounts), pairwise disjoint `[dataPtr, +dataLen+10240)` spans, zero wrap, non-dup check, and stack separation (`≥ ACC_MEM_LO > STACK_MEM_HI`). |
 | `FieldSpan`, `FieldSpan.disjoint`, `FieldSpan.disjoint_sound`, `StructLayout.pairwiseDisjoint`, `StructLayout.pairwiseDisjoint_sound` | Declarative struct-field layout disjointness checked by `decide`. |
 | `read{U64,U8,Pubkey}_write{U64,U8,Pubkey}_field_disj` | One-liner read-over-write preservation for distinct struct fields. |
 
@@ -77,9 +77,13 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 | `memReadU64_eq_readU64`, `memWriteU64_eq_writeU64_mem`, `memWriteU64_outside`, `memReadU64_writeU64_{same,disjoint}`, `memEq32_iff_readPubkey`, `memIsZero32_iff_readPubkey`, `memZeroBytes_{outside,inside}`, `memCopyBytes_outside` | Clean bridges between `Runtime.lean` raw byte maps and `SvmState`. |
 | `sysInvokeSignedC_preserves_caller_meta`, `sysInvokeSignedC_preserves_caller_frame`, `sysInvokeSignedC_preserves_foreign_account_data` | Universal Agave CPI isolation (quantified over ALL `cpiHandler`s): caller stack/metadata preserved, foreign-owned `data`/`data_len`/`owner` untouchable, foreign `lamports` non-decreasing. |
 | `defaultCpiHandler_splTransferChecked_ok`, `defaultCpiHandler_splTransferChecked_succeeds` | General safety + liveness + exact balance transition & byte frame for SPL Token v1 `TransferChecked` (op 12). |
+| `defaultCpiHandler_splInitializeAccount3_ok`, `defaultCpiHandler_splInitializeAccount3_succeeds` | General safety + liveness + dirty-buffer zeroing (`+72..165`) + exact mint/owner/state=1/amount=0 & byte frame for SPL Token v1 `InitializeAccount3` (op 18). |
 | `defaultCpiHandler_systemTransfer_ok`, `defaultCpiHandler_systemTransfer_succeeds` | General safety + liveness + lamport conservation & frame for `SystemProgram::Transfer` (op 2). |
 | `defaultCpiHandler_systemAllocate_ok`, `defaultCpiHandler_systemAssign_ok` | General safety + zeroing / owner-update frame for `SystemProgram::Allocate` & `Assign`. |
-| `pdaDerive`, `PdaInjective`, `pda3SeedsBytes`, `pda3_unique_of_injective`, `pda_domain_separation` | Shared canonical SHA-256 PDA derivation & collision-resistance assumption (one auditable TCB entry). |
+| `pdaDerive`, `pda3SeedsBytes`, `not_global_pda_injective` | Canonical SHA-256 PDA derivation + pigeonhole refutation proving global injectivity over `List UInt8` is false! |
+| `pdaListDistinct`, `PdaListDistinct`, `pdaListDistinct_sound` | Decidable finite concrete PDA pairwise distinctness (`by decide`/`rfl`, ZERO crypto assumption!). |
+| `PdaTargetSeedUnique`, `pda3_target_seed_unique` | Satisfiable fixed-target second-preimage uniqueness for ONE concrete deployed PDA (`seeds.length ≤ 512`, NOT refutable by pigeonhole; prefer `IsOffCurvePda` / `PdaListDistinct` wherever they suffice). |
+| `IsOffCurvePda`, `UserSignersOnCurve`, `offCurve_ne_onCurve`, `offCurve_not_in_signers` | Ed25519 off-curve PDA vs on-curve user-signer separation (`pda ≠ user`, `pda ∉ signers`, ZERO hash assumption!). |
 
 ---
 
@@ -87,8 +91,10 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 
 | Symbol | Purpose |
 |---|---|
-| `executeTxn`, `executeTxn_preserves` | Atomic Solana transaction wrapper (commit on `.ok ()`, full revert on `.err _`). |
+| `executeTxn`, `executeTxn_preserves` | Atomic `SvmState` transaction wrapper (commit on `.ok ()`, full revert on `.err _`). |
 | `dispatchTag`, `dispatchTag_preserves_of_handlers`, `parseAndDispatch_preserves` | Generic opcode-dispatch invariant preservation (handles unknown opcodes automatically). |
-| `WorldConfig`, `WorldStep` (`targetTx`, `tick`, `externalTx`), `WorldTrace` | Anti-circular multi-transaction Solana world model (arbitrary external txs, oracle writes, slot jumps, SPL donations; enforced ownership + PDA non-debit). |
-| `worldTrace_preserves`, `worldTrace_monotonic` | One-call multi-transaction trace induction. |
-| `VaultTransfer`, `netTransferDelta`, `VaultLedgerTrace`, `splBalance_preserved_of_writesWithin`, `vault_delta_eq_signed_transfers`, `vault_delta_single_credit`, `vault_delta_single_debit` | Generic token-ledger conservation: `Δ(splBalance vaultTok) = netTransferDelta transfers`. |
+| `ChainAcct` (`splMint`, `splOwner`, `splAmount`, `splDelegateOpt`, `splDelegate`, `splState`, `isInitSplTokenV1`), `Chain`, `TxAccMeta` | Persistent account-database Solana state (no signer flags stored persistently). |
+| `serializeTx`, `serializeTx_valid_input`, `serializeTx_isSigner_iff`, `serializeTx_resets_runtime`, `serializeTx_data_byte`, `serializeTx_ix_byte` | Per-tx serializer producing a fresh `SvmState` (resets `stackSp`, `txDataAllocated`, `cpiHandler`), PROVING `ValidSerializedInput` AND unforgeable `isSigner ≠ 0 ↔ key ∈ signers`! |
+| `commitTx`, `commitTx_readOnly_eq`, `commitTx_single_writable`, `byteArrayReadU64_readByteArray`, `executeChainTxn`, `executeChainTxn_preserves` | Writes back ALL writable accounts in `metas` from `sPost` (propagating both program-owned state and CPI-mutated SPL/System accounts) and atomically reverts on `.err`. |
+| `ExternalCannotSign`, `ChainStep` (`targetTx`, `tick`, `externalTx`), `ChainTrace`, `chainTrace_preserves`, `chainTrace_monotonic`, `externalTx_pda_vault_non_debit`, `chainTrace_real_handler_witness` | Account-database multi-tx trace model with unforgeable top-level on-curve signers, non-decreasing lamport credits to `progId`-owned accounts, derived PDA vault non-debit, arbitrary external mutations/donations/slot jumps, and a real `SolanaM` handler non-vacuity witness! |
+| `VaultTransfer`, `netTransferDelta`, `VaultLedgerTrace`, `splBalance_preserved_of_writesWithin`, `vaultLedger_of_splTransferChecked_credit`, `vaultLedger_of_splTransferChecked_debit`, `vault_delta_eq_signed_transfers`, `vault_delta_single_credit`, `vault_delta_single_debit` | Generic token-ledger conservation + direct CPI → `VaultLedgerTrace` bridges: `Δ(splBalance vaultTok) = netTransferDelta transfers`. |

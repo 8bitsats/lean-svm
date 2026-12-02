@@ -24,6 +24,15 @@ Use this checklist whenever writing, reviewing, or testing any `lean-svm` progra
 - **Error paths need zero cleanup:** When a Solana instruction returns a nonzero error code (`SolanaM.fail` / failed `SolanaM.require`), the SVM discards **all** account and lamport mutations across the entire transaction. Never spend CUs zeroing or rolling back state before returning an error.
 - **Success paths persist within the transaction:** Any account mutated by a *succeeding* instruction — including an account drained to `0` lamports — remains alive with its exact bytes for subsequent instructions in the **same transaction**. Garbage collection only happens at the end of the transaction if lamports are still `0`.
 
+## Mandatory Workflow: Proof-Driven Development (PDD) for ALL Smart Contract Bug Fixes
+
+Follow this exact 4-step workflow for **ALL** smart contract bug fixes — **both internally discovered AND especially externally reported** (NEVER trust external reporter patches without independent first-principles audit!):
+
+1. **Independently audit from first principles:** Verify the exact root cause and check for griefing, DoS, account aliasing, rounding, and cross-instruction edge cases. Never blindly accept or copy an external patch.
+2. **Prove the bug first:** Construct a concrete Lean counterexample / refutation theorem reproducing the exact invariant violation on the unfixed code AND a live failing LiteSVM/sBPF exploit test against the unfixed `.so` ELF.
+3. **Implement a minimal clean-room fix:** Close the root cause cleanly while preserving on-chain ABI compatibility where possible.
+4. **Prove the invariant & re-run the exploit test:** Prove the invariant on the fixed code (strictly `[propext, Classical.choice, Quot.sound]` ONLY — 0 `sorry`, 0 `bv_decide`, 0 custom axioms) and confirm the **exact same** LiteSVM/sBPF exploit test now rejects!
+
 ---
 
 ## Vulnerability Classes, `lean-svm` Fixes, Proofs & LiteSVM Tests
@@ -361,7 +370,7 @@ In multi-account / cross-margin protocols, allowing withdrawals, risk-increasing
 
 Before deploying any `lean-svm` program to devnet or mainnet:
 
-1. **Zero `sorry`, zero custom axioms:** Run `#print axioms` on every theorem — only standard Lean axioms (`propext`, `Quot.sound`, `Classical.choice`, `Lean.ofReduceBool` / `bv_decide`).
+1. **Zero `sorry`, zero custom axioms, zero `bv_decide`:** Run `Lean.collectAxioms` / `#print axioms` on every theorem — strictly `[propext, Classical.choice, Quot.sound]` ONLY (no `Lean.ofReduceBool`, no `Lean.trustCompiler`, no `native_decide`). Before naming any assumption, try to prove its negation — a false hypothesis makes every theorem using it vacuous!
 2. **Audit every handler's account header checks:**
    - `isSigner` on all authorities
    - `isWritable` on all mutated accounts

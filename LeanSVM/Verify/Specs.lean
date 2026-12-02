@@ -921,14 +921,17 @@ private def sampleFeeCredit (authAcc vaultAcc : AccountView) (expectedAuth : Ptr
   return total
 
 set_option linter.deprecated.syntax false in
-/-- Proves safety, fee computation, vault update, AND memory frame for a DeFi handler via `mvcgen`! -/
+/-- Proves safety, fee computation, exact `old + fee` vault total, AND memory frame for a DeFi handler via `mvcgen`! -/
 theorem mvcgen_demo_fee_credit (authAcc vaultAcc : AccountView) (expectedAuth amt feeBps : UInt64)
     (s0 : SvmState) :
-    ⦃fun s => ⌜s = s0 ∧ 8 ≤ s0.stackSp.toNat ∧ (vaultAcc + 88).toNat + 8 ≤ 2 ^ 64⌝⦄
+    ⦃fun s => ⌜s = s0 ∧ 8 ≤ s0.stackSp.toNat ∧
+               s0.stackSp.toNat ≤ (vaultAcc + 88).toNat ∧
+               (vaultAcc + 88).toNat + 8 ≤ 2 ^ 64⌝⦄
       sampleFeeCredit authAcc vaultAcc expectedAuth amt feeBps
     ⦃post⟨fun r s => ⌜s0.readU8 (authAcc + ABI.accIsSignerOffset) ≠ 0 ∧
                       readPubkey s0 (AccountView.keyPtr authAcc) = readPubkey s0 expectedAuth ∧
                       (∃ fee : UInt64, fee.toNat = amt.toNat * feeBps.toNat / 10000 ∧
+                        r.toNat = (s0.readU64 (vaultAcc + 88)).toNat + fee.toNat ∧
                         r = s.readU64 (vaultAcc + 88) ∧
                         (∀ x, (x < s0.stackSp - 8 ∨ s0.stackSp ≤ x) → ¬ inSpan (vaultAcc + 88) 8 x →
                           s.mem x = s0.mem x))⌝,
@@ -937,12 +940,21 @@ theorem mvcgen_demo_fee_credit (authAcc vaultAcc : AccountView) (expectedAuth am
   mvcgen
   all_goals simp_all
   intro _ _ _
-  rename_i fee s1 _ _ hPre _ _ hMd _ _ _
-  refine ⟨⟨fee, hMd.1⟩, fun x hxsp hxout => ?_⟩
+  rename_i fee s1 _ _ hPre _ _ hMd hAdd _ _
   have hNoWrap : (vaultAcc + 88).toNat + 8 ≤ 2 ^ 64 := by
     have h88 : (88 : UInt64).toNat = 88 := rfl
     rw [UInt64.toNat_add, h88]; omega
-  rw [mem_writeU64_outside_span _ _ x _ hNoWrap hxout]
-  exact hMd.2.2 x hxsp
+  have hOldEq : s1.readU64 (vaultAcc + 88) = s0.readU64 (vaultAcc + 88) := by
+    apply readU64_eq_of_memEqRange hNoWrap
+    intro x hx
+    apply hMd.2.2 x
+    right
+    exact UInt64.le_iff_toNat_le.mpr (by
+      have h88 : (88 : UInt64).toNat = 88 := rfl
+      unfold inSpan at hx; rw [UInt64.toNat_add, h88] at hx; omega)
+  refine ⟨fee, hMd.1, ?_, fun x hxsp hxout => ?_⟩
+  · rw [Nat.mod_eq_of_lt hAdd, hOldEq, hMd.1]
+  · rw [mem_writeU64_outside_span _ _ x _ hNoWrap hxout]
+    exact hMd.2.2 x hxsp
 
 end LeanSVM.Verify

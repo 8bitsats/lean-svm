@@ -1,8 +1,9 @@
 /-
   LeanSVM.Verify.Cpi
   Enforced CPI isolation & ownership theorems (A3/C10), general `defaultCpiHandler`
-  safety & liveness specs for SPL Token v1 & System Program (A1/C9), and shared
-  PDA derivation & `PdaInjective` uniqueness theorems (A4/C11).
+  safety & liveness specs for SPL Token v1 (`TransferChecked`, `InitializeAccount3`) &
+  System Program (`Transfer`, `Allocate`, `Assign`) (A1/C9), and satisfiable PDA
+  abstractions (`PdaListDistinct`, `PdaTargetSeedUnique`, Ed25519 `IsOffCurvePda`) (A4/C11).
 
   Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only).
 -/
@@ -741,25 +742,442 @@ theorem defaultCpiHandler_systemAssign_ok
     · cases hOk
       exact Or.inr (fun ⟨_, _, _, _, hNW⟩ x hx => memCopyBytes_outside mem acc.ownerPtr (inv.dataPtr + 4) x 32 hNW hx)
 
-/-! ### 4. Shared PDA Derivation & `PdaInjective` Uniqueness (A4/C11) -/
+private theorem memCopyBytes_inside_offset (mem : UInt64 → UInt8) (dst src : UInt64) (len i : Nat)
+    (hi : i < len) (hdst : dst.toNat + len ≤ 2 ^ 64) :
+    memCopyBytes mem dst src len (dst + UInt64.ofNat i) = mem (src + UInt64.ofNat i) := by
+  unfold memCopyBytes
+  have hiLt64 : i < 2 ^ 64 := by omega
+  have hAdd : (dst + UInt64.ofNat i).toNat = dst.toNat + i :=
+    u64_add_ofNat_toNat_noWrap (by omega)
+  have hDiff : dst + UInt64.ofNat i - dst = UInt64.ofNat i := by
+    apply UInt64.toNat_inj.mp
+    rw [u64_sub_toNat_noWrap (by omega), hAdd, UInt64.toNat_ofNat', Nat.mod_eq_of_lt hiLt64]
+    omega
+  rw [hDiff]
+  simp [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hiLt64, hi]
 
-/-- Exact Solana SHA-256 PDA derivation: `SHA256(seeds || programId || "ProgramDerivedAddress")`.
-    Note on ed25519 off-curve check: real Solana `find_program_address` additionally requires
-    that the 32-byte digest is NOT a valid compressed ed25519 point (off-curve). Because off-curve
-    PDAs are a strict subset of SHA-256 outputs, every safety/uniqueness theorem proved over
-    `pdaDerive` holds a fortiori for all valid on-chain off-curve PDAs! -/
+private theorem memReadU32_zero_of_bytes (mem : UInt64 → UInt8) (p : UInt64)
+    (h0 : mem p = 0) (h1 : mem (p + 1) = 0) (h2 : mem (p + 2) = 0) (h3 : mem (p + 3) = 0) :
+    memReadU32 mem p = 0 := by
+  unfold memReadU32
+  rw [h0, h1, h2, h3]
+  decide
+
+private theorem memReadU64_eq_of_eqRange (m1 m2 : UInt64 → UInt8) (p : UInt64)
+    (hp : p.toNat + 8 ≤ 2 ^ 64) (h : ∀ x, inSpan p 8 x → m1 x = m2 x) :
+    memReadU64 m1 p = memReadU64 m2 p := by
+  have hc : ∀ c : UInt64, c.toNat < 8 → m1 (p + c) = m2 (p + c) := fun c hc =>
+    h (p + c) (by unfold inSpan; have h8 : (8 : UInt64).toNat = 8 := rfl; rw [u64_add_toNat_noWrap (by omega), h8]; omega)
+  have h0 : m1 p = m2 p := h p (by unfold inSpan; have h8 : (8 : UInt64).toNat = 8 := rfl; omega)
+  have h41 : p + 4 + 1 = p + 5 := u64_add_assoc p 4 1
+  have h42 : p + 4 + 2 = p + 6 := u64_add_assoc p 4 2
+  have h43 : p + 4 + 3 = p + 7 := u64_add_assoc p 4 3
+  unfold memReadU64 memReadU32
+  rw [h41, h42, h43, h0, hc 1 (by decide), hc 2 (by decide), hc 3 (by decide),
+      hc 4 (by decide), hc 5 (by decide), hc 6 (by decide), hc 7 (by decide)]
+
+/-- **THEOREM (`defaultCpiHandler_splInitializeAccount3_ok`, A1/C9)**:
+    General safety, exact initialization, dirty-buffer zeroing, and frame theorem for
+    SPL Token v1 `InitializeAccount3` (op 18) under `defaultCpiHandler`:
+    Whenever `defaultCpiHandler mem inv = (0, mem')` on an `InitializeAccount3` invocation
+    with `infos = [acc, mint]` and `dataLen ≥ 33`:
+    1. All real SPL Token v1 preconditions hold: callee-writable `acc`, Token-v1-owned `acc` and
+       `mint`, `acc.dataLen = 165`, `mint.dataLen = 82`, `acc.state = 0` (uninitialized),
+       and `mint.is_initialized = 1`.
+    2. `mem' (acc.dataPtr + 108) = 1` (`state := Initialized`).
+    3. Assuming `acc.dataPtr + 165 ≤ 2^64`:
+       - `amount` at `+64` is `0` (`memReadU64 mem' (acc.dataPtr + 64) = 0`),
+       - `delegate_option` at `+72` is `0` and `is_native` at `+109` is `0`,
+       - EVERY remaining byte in `[acc.dataPtr + 72, acc.dataPtr + 165)` except `+108` is `0`
+         (zeroing dirty buffers so no stale delegate / native / close_authority survives!),
+       - `mint` bytes `[0..32)` equal `mem[mint.keyPtr + i]` (for every `i < 32`),
+       - `owner` bytes `[32..64)` equal `mem[inv.dataPtr + 1 + i]` (whenever `acc.data[0..32)` is
+         disjoint from `inv.data[1..33)`),
+       - EVERY byte outside `[acc.dataPtr, acc.dataPtr + 165)` is IDENTICAL to `mem`! -/
+theorem defaultCpiHandler_splInitializeAccount3_ok
+    (mem mem' : UInt64 → UInt8) (inv : CpiInvocation)
+    (acc mint : CpiAccountInfo) (rest : List CpiAccountInfo)
+    (hProg : isSplTokenV1Inv mem inv)
+    (hLen : inv.dataLen ≥ 33)
+    (hOp : mem inv.dataPtr = 18)
+    (hInfos : inv.infos = acc :: mint :: rest)
+    (hOk : defaultCpiHandler mem inv = (0, mem')) :
+    cpiCalleeIsWritable mem inv 0 acc = true ∧
+    memEq32 mem acc.ownerPtr inv.progKeyPtr = true ∧
+    memEq32 mem mint.ownerPtr inv.progKeyPtr = true ∧
+    acc.dataLen = 165 ∧
+    mint.dataLen = 82 ∧
+    mem (acc.dataPtr + 108) = 0 ∧
+    mem (mint.dataPtr + 45) = 1 ∧
+    mem' (acc.dataPtr + 108) = 1 ∧
+    (acc.dataPtr.toNat + 165 ≤ 2 ^ 64 →
+      memReadU64 mem' (acc.dataPtr + 64) = 0 ∧
+      memReadU32 mem' (acc.dataPtr + 72) = 0 ∧
+      memReadU32 mem' (acc.dataPtr + 109) = 0 ∧
+      (∀ x, inSpanNat (acc.dataPtr + 72) 93 x → x ≠ acc.dataPtr + 108 → mem' x = 0) ∧
+      (∀ i : Nat, i < 32 → mem' (acc.dataPtr + UInt64.ofNat i) = mem (mint.keyPtr + UInt64.ofNat i)) ∧
+      (spansDisjoint acc.dataPtr 32 (inv.dataPtr + 1) 32 →
+        (inv.dataPtr + 1).toNat + 32 ≤ 2 ^ 64 →
+        ∀ i : Nat, i < 32 →
+          mem' (acc.dataPtr + 32 + UInt64.ofNat i) = mem (inv.dataPtr + 1 + UInt64.ofNat i)) ∧
+      (∀ x, ¬ inSpanNat acc.dataPtr 165 x → mem' x = mem x)) := by
+  rcases hProg with ⟨hw0, hw1, hw2, hw3⟩
+  have hNotSys : ((memReadU64 mem inv.progKeyPtr ||| memReadU64 mem (inv.progKeyPtr + 8) |||
+      memReadU64 mem (inv.progKeyPtr + 16) ||| memReadU64 mem (inv.progKeyPtr + 24)) == 0) = false := by
+    rw [hw0, hw1, hw2, hw3]; decide
+  have hIsTok : (memReadU64 mem inv.progKeyPtr == 0x93a165d7e1f6dd06 &&
+      memReadU64 mem (inv.progKeyPtr + 8) == 0xac79ebce46e1cbd9 &&
+      memReadU64 mem (inv.progKeyPtr + 16) == 0x91375b5fed85b41c &&
+      memReadU64 mem (inv.progKeyPtr + 24) == 0xa900ff7e85f58c3a) = true := by
+    rw [hw0, hw1, hw2, hw3]; decide
+  have hLen1 : ¬ (inv.dataLen < 1) := by
+    intro hlt; have h1 := UInt64.lt_iff_toNat_lt.mp hlt; have h2 := UInt64.le_iff_toNat_le.mp hLen
+    have : (1 : UInt64).toNat = 1 := rfl; have : (33 : UInt64).toNat = 33 := rfl; omega
+  have hLen33 : ¬ (inv.dataLen < 33) := by
+    intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
+  unfold defaultCpiHandler at hOk
+  simp only [hNotSys, hIsTok, hLen1, hLen33, hOp, hInfos, Bool.false_eq_true, ↓reduceIte,
+    show ((18 : UInt8) == 3) = false by decide,
+    show ((18 : UInt8) == 12) = false by decide,
+    show ((18 : UInt8) == 7) = false by decide,
+    show ((18 : UInt8) == 8) = false by decide,
+    show ((18 : UInt8) == 18) = true by decide] at hOk
+  by_cases hBad : (!cpiCalleeIsWritable mem inv 0 acc ||
+      !memEq32 mem acc.ownerPtr inv.progKeyPtr ||
+      !memEq32 mem mint.ownerPtr inv.progKeyPtr ||
+      !(acc.dataLen == 165) ||
+      !(mint.dataLen == 82) ||
+      mem (acc.dataPtr + 108) != 0 ||
+      mem (mint.dataPtr + 45) != 1) = true
+  · simp only [hBad, ↓reduceIte] at hOk; cases hOk
+  · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at hOk
+    cases hOk
+    simp only [Bool.or_eq_true, Bool.not_eq_true', bne_iff_ne, not_or] at hBad
+    rcases hBad with ⟨⟨⟨⟨⟨⟨hW0, hAccOwn⟩, hMintOwn⟩, hAccSz⟩, hMintSz⟩, hAccSt⟩, hMintInit⟩
+    have hBoolT : ∀ b : Bool, ¬ b = false → b = true := fun b hb => by
+      cases b with | false => exact absurd rfl hb | true => rfl
+    have hW0T : cpiCalleeIsWritable mem inv 0 acc = true := hBoolT _ hW0
+    have hAccOwnT : memEq32 mem acc.ownerPtr inv.progKeyPtr = true := hBoolT _ hAccOwn
+    have hMintOwnT : memEq32 mem mint.ownerPtr inv.progKeyPtr = true := hBoolT _ hMintOwn
+    have hAccSzEq : acc.dataLen = 165 := beq_iff_eq.mp (hBoolT _ hAccSz)
+    have hMintSzEq : mint.dataLen = 82 := beq_iff_eq.mp (hBoolT _ hMintSz)
+    have hAccStEq : mem (acc.dataPtr + 108) = 0 := Classical.byContradiction hAccSt
+    have hMintInitEq : mem (mint.dataPtr + 45) = 1 := Classical.byContradiction hMintInit
+    refine ⟨hW0T, hAccOwnT, hMintOwnT, hAccSzEq, hMintSzEq, hAccStEq, hMintInitEq, ?_, ?_⟩
+    · unfold memWriteU8; simp
+    · intro hNW
+      have h32 : (32 : UInt64).toNat = 32 := rfl
+      have h64 : (64 : UInt64).toNat = 64 := rfl
+      have h72 : (72 : UInt64).toNat = 72 := rfl
+      have h108 : (108 : UInt64).toNat = 108 := rfl
+      have h109 : (109 : UInt64).toNat = 109 := rfl
+      have h32NW : (acc.dataPtr + 32).toNat = acc.dataPtr.toNat + 32 := by rw [u64_add_toNat_noWrap (by omega), h32]
+      have h64NW : (acc.dataPtr + 64).toNat = acc.dataPtr.toNat + 64 := by rw [u64_add_toNat_noWrap (by omega), h64]
+      have h72NW : (acc.dataPtr + 72).toNat = acc.dataPtr.toNat + 72 := by rw [u64_add_toNat_noWrap (by omega), h72]
+      have h108NW : (acc.dataPtr + 108).toNat = acc.dataPtr.toNat + 108 := by rw [u64_add_toNat_noWrap (by omega), h108]
+      have h109NW : (acc.dataPtr + 109).toNat = acc.dataPtr.toNat + 109 := by rw [u64_add_toNat_noWrap (by omega), h109]
+      let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
+      let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32
+      let m3 := memWriteU64 m2 (acc.dataPtr + 64) 0
+      let m4 := memZeroBytes m3 (acc.dataPtr + 72) 93
+      let m5 := memWriteU8 m4 (acc.dataPtr + 108) 1
+      have hm5_eq_zero : ∀ x, inSpanNat (acc.dataPtr + 72) 93 x → x ≠ acc.dataPtr + 108 → m5 x = 0 := by
+        intro x hx hne
+        unfold m5 memWriteU8
+        simp only [beq_iff_eq, hne, ↓reduceIte]
+        exact memZeroBytes_inside m3 (acc.dataPtr + 72) x 93 hx
+      have hm5_before72 : ∀ x, x.toNat < acc.dataPtr.toNat + 72 → m5 x = m3 x := by
+        intro x hx
+        have hne108 : x ≠ acc.dataPtr + 108 := fun h => by subst h; omega
+        unfold m5 memWriteU8
+        simp only [beq_iff_eq, hne108, ↓reduceIte]
+        exact memZeroBytes_outside m3 (acc.dataPtr + 72) x 93 (by omega)
+          (by intro hin; unfold inSpanNat at hin; omega)
+      have hOff72 : ∀ c : UInt64, c.toNat ≤ 3 → (acc.dataPtr + 72 + c).toNat = acc.dataPtr.toNat + 72 + c.toNat :=
+        fun c hc => by rw [u64_add_toNat_noWrap (by omega), h72NW]
+      have hOff109 : ∀ c : UInt64, c.toNat ≤ 3 → (acc.dataPtr + 109 + c).toNat = acc.dataPtr.toNat + 109 + c.toNat :=
+        fun c hc => by rw [u64_add_toNat_noWrap (by omega), h109NW]
+      refine ⟨?_, ?_, ?_, hm5_eq_zero, ?_, ?_, ?_⟩
+      · -- memReadU64 m5 (acc.dataPtr + 64) = 0
+        show memReadU64 m5 (acc.dataPtr + 64) = 0
+        rw [memReadU64_eq_of_eqRange m5 m3 (acc.dataPtr + 64) (by omega) fun x hx =>
+              hm5_before72 x (by unfold inSpan at hx; have : (8 : UInt64).toNat = 8 := rfl; omega)]
+        exact memReadU64_writeU64_same m2 (acc.dataPtr + 64) 0
+      · -- memReadU32 m5 (acc.dataPtr + 72) = 0
+        show memReadU32 m5 (acc.dataPtr + 72) = 0
+        exact memReadU32_zero_of_bytes m5 (acc.dataPtr + 72)
+          (hm5_eq_zero _ (by unfold inSpanNat; omega) (fun h => by have := congrArg UInt64.toNat h; omega))
+          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff72 1 (by decide)]; have : (1 : UInt64).toNat = 1 := rfl; omega)
+            (fun h => by have := congrArg UInt64.toNat h; rw [hOff72 1 (by decide)] at this; have : (1 : UInt64).toNat = 1 := rfl; omega))
+          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff72 2 (by decide)]; have : (2 : UInt64).toNat = 2 := rfl; omega)
+            (fun h => by have := congrArg UInt64.toNat h; rw [hOff72 2 (by decide)] at this; have : (2 : UInt64).toNat = 2 := rfl; omega))
+          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff72 3 (by decide)]; have : (3 : UInt64).toNat = 3 := rfl; omega)
+            (fun h => by have := congrArg UInt64.toNat h; rw [hOff72 3 (by decide)] at this; have : (3 : UInt64).toNat = 3 := rfl; omega))
+      · -- memReadU32 m5 (acc.dataPtr + 109) = 0
+        show memReadU32 m5 (acc.dataPtr + 109) = 0
+        exact memReadU32_zero_of_bytes m5 (acc.dataPtr + 109)
+          (hm5_eq_zero _ (by unfold inSpanNat; omega) (fun h => by have := congrArg UInt64.toNat h; omega))
+          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff109 1 (by decide)]; have : (1 : UInt64).toNat = 1 := rfl; omega)
+            (fun h => by have := congrArg UInt64.toNat h; rw [hOff109 1 (by decide)] at this; have : (1 : UInt64).toNat = 1 := rfl; omega))
+          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff109 2 (by decide)]; have : (2 : UInt64).toNat = 2 := rfl; omega)
+            (fun h => by have := congrArg UInt64.toNat h; rw [hOff109 2 (by decide)] at this; have : (2 : UInt64).toNat = 2 := rfl; omega))
+          (hm5_eq_zero _ (by unfold inSpanNat; rw [hOff109 3 (by decide)]; have : (3 : UInt64).toNat = 3 := rfl; omega)
+            (fun h => by have := congrArg UInt64.toNat h; rw [hOff109 3 (by decide)] at this; have : (3 : UInt64).toNat = 3 := rfl; omega))
+      · -- mint bytes [0..32)
+        intro i hi
+        show m5 (acc.dataPtr + UInt64.ofNat i) = mem (mint.keyPtr + UInt64.ofNat i)
+        have hxi : (acc.dataPtr + UInt64.ofNat i).toNat = acc.dataPtr.toNat + i :=
+          u64_add_ofNat_toNat_noWrap (by omega)
+        rw [hm5_before72 _ (by omega)]
+        dsimp only [m3]
+        rw [memWriteU64_outside m2 (acc.dataPtr + 64) _ 0 (by omega)
+              (by intro hin; unfold inSpan at hin; omega)]
+        dsimp only [m2]
+        rw [memCopyBytes_outside m1 (acc.dataPtr + 32) (inv.dataPtr + 1) _ 32 (by omega)
+              (by intro hin; unfold inSpanNat at hin; omega)]
+        exact memCopyBytes_inside_offset mem acc.dataPtr mint.keyPtr 32 i hi (by omega)
+      · -- owner bytes [32..64)
+        intro hDisj hInvNW i hi
+        show m5 (acc.dataPtr + 32 + UInt64.ofNat i) = mem (inv.dataPtr + 1 + UInt64.ofNat i)
+        have hxi : (acc.dataPtr + 32 + UInt64.ofNat i).toNat = acc.dataPtr.toNat + 32 + i := by
+          rw [u64_add_ofNat_toNat_noWrap (by omega), h32NW]
+        rw [hm5_before72 _ (by omega)]
+        dsimp only [m3]
+        rw [memWriteU64_outside m2 (acc.dataPtr + 64) _ 0 (by omega)
+              (by intro hin; unfold inSpan at hin; omega)]
+        dsimp only [m2]
+        rw [memCopyBytes_inside_offset m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32 i hi (by omega)]
+        dsimp only [m1]
+        have hOut : ¬ inSpanNat acc.dataPtr 32 (inv.dataPtr + 1 + UInt64.ofNat i) := by
+          intro hin
+          have hInvI : (inv.dataPtr + 1 + UInt64.ofNat i).toNat = (inv.dataPtr + 1).toNat + i :=
+            u64_add_ofNat_toNat_noWrap (by omega)
+          unfold spansDisjoint at hDisj; rw [h32] at hDisj
+          unfold inSpanNat at hin
+          omega
+        exact memCopyBytes_outside mem acc.dataPtr mint.keyPtr _ 32 (by omega) hOut
+      · -- frame outside [acc.dataPtr, acc.dataPtr + 165)
+        intro x hx
+        show m5 x = mem x
+        have hne108 : x ≠ acc.dataPtr + 108 := fun h => by
+          subst h; apply hx; unfold inSpanNat; omega
+        unfold m5 memWriteU8
+        simp only [beq_iff_eq, hne108, ↓reduceIte]
+        dsimp only [m4]
+        rw [memZeroBytes_outside m3 (acc.dataPtr + 72) x 93 (by omega)
+              (by intro hin; apply hx; unfold inSpanNat at hin ⊢; omega)]
+        dsimp only [m3]
+        rw [memWriteU64_outside m2 (acc.dataPtr + 64) x 0 (by omega)
+              (by intro hin; apply hx; unfold inSpan at hin; unfold inSpanNat; have : (8 : UInt64).toNat = 8 := rfl; omega)]
+        dsimp only [m2]
+        rw [memCopyBytes_outside m1 (acc.dataPtr + 32) (inv.dataPtr + 1) x 32 (by omega)
+              (by intro hin; apply hx; unfold inSpanNat at hin ⊢; omega)]
+        exact memCopyBytes_outside mem acc.dataPtr mint.keyPtr x 32 (by omega)
+          (by intro hin; apply hx; unfold inSpanNat at hin ⊢; omega)
+
+/-- **THEOREM (`defaultCpiHandler_splInitializeAccount3_succeeds`, A1/C9 — Liveness)**:
+    Converse liveness theorem for SPL Token v1 `InitializeAccount3` (op 18) under `defaultCpiHandler`. -/
+theorem defaultCpiHandler_splInitializeAccount3_succeeds
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (acc mint : CpiAccountInfo) (rest : List CpiAccountInfo)
+    (hProg : isSplTokenV1Inv mem inv)
+    (hLen : inv.dataLen ≥ 33)
+    (hOp : mem inv.dataPtr = 18)
+    (hInfos : inv.infos = acc :: mint :: rest)
+    (hW0 : cpiCalleeIsWritable mem inv 0 acc = true)
+    (hAccOwn : memEq32 mem acc.ownerPtr inv.progKeyPtr = true)
+    (hMintOwn : memEq32 mem mint.ownerPtr inv.progKeyPtr = true)
+    (hAccSz : acc.dataLen = 165)
+    (hMintSz : mint.dataLen = 82)
+    (hAccSt : mem (acc.dataPtr + 108) = 0)
+    (hMintInit : mem (mint.dataPtr + 45) = 1) :
+    let m1 := memCopyBytes mem acc.dataPtr mint.keyPtr 32
+    let m2 := memCopyBytes m1 (acc.dataPtr + 32) (inv.dataPtr + 1) 32
+    let m3 := memWriteU64 m2 (acc.dataPtr + 64) 0
+    let m4 := memZeroBytes m3 (acc.dataPtr + 72) 93
+    defaultCpiHandler mem inv = (0, memWriteU8 m4 (acc.dataPtr + 108) 1) := by
+  rcases hProg with ⟨hw0, hw1, hw2, hw3⟩
+  have hNotSys : ((memReadU64 mem inv.progKeyPtr ||| memReadU64 mem (inv.progKeyPtr + 8) |||
+      memReadU64 mem (inv.progKeyPtr + 16) ||| memReadU64 mem (inv.progKeyPtr + 24)) == 0) = false := by
+    rw [hw0, hw1, hw2, hw3]; decide
+  have hIsTok : (memReadU64 mem inv.progKeyPtr == 0x93a165d7e1f6dd06 &&
+      memReadU64 mem (inv.progKeyPtr + 8) == 0xac79ebce46e1cbd9 &&
+      memReadU64 mem (inv.progKeyPtr + 16) == 0x91375b5fed85b41c &&
+      memReadU64 mem (inv.progKeyPtr + 24) == 0xa900ff7e85f58c3a) = true := by
+    rw [hw0, hw1, hw2, hw3]; decide
+  have hLen1 : ¬ (inv.dataLen < 1) := by
+    intro hlt; have h1 := UInt64.lt_iff_toNat_lt.mp hlt; have h2 := UInt64.le_iff_toNat_le.mp hLen
+    have : (1 : UInt64).toNat = 1 := rfl; have : (33 : UInt64).toNat = 33 := rfl; omega
+  have hLen33 : ¬ (inv.dataLen < 33) := by
+    intro hlt; have := UInt64.lt_iff_toNat_lt.mp hlt; have := UInt64.le_iff_toNat_le.mp hLen; omega
+  unfold defaultCpiHandler
+  simp only [hNotSys, hIsTok, hLen1, hLen33, hOp, hInfos, hW0, hAccOwn, hMintOwn,
+    hAccSz, hMintSz, hAccSt, hMintInit,
+    Bool.not_true, Bool.false_or, Bool.false_eq_true, bne_self_eq_false, beq_self_eq_true, ↓reduceIte,
+    show ((18 : UInt8) == 3) = false by decide,
+    show ((18 : UInt8) == 12) = false by decide,
+    show ((18 : UInt8) == 7) = false by decide,
+    show ((18 : UInt8) == 8) = false by decide]
+
+/-! ### 4. Satisfiable PDA Abstractions (A4/C11)
+
+Note: Global SHA-256 injectivity (`∀ s1 p1 s2 p2, pdaDerive s1 p1 = pdaDerive s2 p2 → ...`) is
+PROVABLY FALSE by pigeonhole (`List UInt8` is infinite while SHA-256 outputs `2^256` digests),
+so any theorem assuming global injectivity would be vacuous!
+Instead, we provide three **satisfiable, non-vacuous** PDA abstractions:
+1. **`PdaListDistinct`**: decidable pairwise distinctness for a finite deployment table of concrete
+   `(seeds, progId)` pairs — provable by `decide`/`rfl` with ZERO cryptographic assumption!
+2. **`PdaTargetSeedUnique`**: fixed-target second-preimage uniqueness for ONE concrete deployed PDA
+   — satisfiable (NOT refutable by pigeonhole!).
+3. **`IsOffCurvePda` / `UserSignersOnCurve`**: Ed25519 off-curve vs on-curve separation proving
+   `pda ≠ userSigner` and `pda ∉ signers` with ZERO cryptographic hash assumption! -/
+
+/-- Exact Solana SHA-256 PDA derivation: `SHA256(seeds || programId || "ProgramDerivedAddress")`. -/
 def pdaDerive (seeds : List UInt8) (progId : List UInt8) : List UInt8 :=
   LeanSVM.Sha256.hash (seeds ++ progId ++ pdaMarkerBytes)
 
-/-- **Shared Cryptographic Collision-Resistance Assumption (`PdaInjective`, A4/C11)**:
-    Canonical SHA-256 PDA collision resistance — declared ONCE in `LeanSVM.Verify` so
-    downstream repos (`percolator-lean`, `jup-lend-lean`, etc.) share one auditable TCB entry
-    and never duplicate PDA injectivity axioms. -/
-def PdaInjective : Prop :=
-  ∀ (s1 p1 s2 p2 : List UInt8),
-    p1.length = 32 → p2.length = 32 →
-    pdaDerive s1 p1 = pdaDerive s2 p2 →
-    s1 = s2 ∧ p1 = p2
+private def bytesToNat : List UInt8 → Nat
+  | [] => 0
+  | b :: rest => b.toNat + 256 * bytesToNat rest
+
+private theorem bytesToNat_lt : ∀ bs : List UInt8, bytesToNat bs < 256 ^ bs.length
+  | [] => by simp [bytesToNat]
+  | b :: rest => by
+    have ih := bytesToNat_lt rest
+    have hb : b.toNat < 256 := b.toNat_lt
+    simp only [bytesToNat, List.length_cons, Nat.pow_succ]
+    omega
+
+private theorem bytesToNat_inj :
+    ∀ {bs1 bs2 : List UInt8}, bs1.length = bs2.length → bytesToNat bs1 = bytesToNat bs2 → bs1 = bs2
+  | [], [], _, _ => rfl
+  | _ :: _, [], h, _ => by simp at h
+  | [], _ :: _, h, _ => by simp at h
+  | b1 :: r1, b2 :: r2, hlen, hval => by
+    simp only [bytesToNat] at hval
+    have hb1 : b1.toNat < 256 := b1.toNat_lt
+    have hb2 : b2.toNat < 256 := b2.toNat_lt
+    have hbEq : b1 = b2 := UInt8.toNat_inj.mp (by omega)
+    have hrEq : r1 = r2 := bytesToNat_inj (by simpa using hlen) (by omega)
+    rw [hbEq, hrEq]
+
+private theorem nat_pigeonhole :
+    ∀ (n : Nat) (f : Nat → Nat),
+      (∀ i, i < n + 1 → f i < n) →
+      ∃ i j, i < j ∧ j < n + 1 ∧ f i = f j
+  | 0, f, hf => by have := hf 0 (by omega); omega
+  | n + 1, f, hf => by
+    by_cases hHit : ∃ i, i < n + 1 ∧ f i = f (n + 1)
+    · rcases hHit with ⟨i, hi, heq⟩
+      exact ⟨i, n + 1, hi, by omega, heq⟩
+    · have hNe : ∀ i, i < n + 1 → f i ≠ f (n + 1) := fun i hi heq => hHit ⟨i, hi, heq⟩
+      let g : Nat → Nat := fun i => if f i < f (n + 1) then f i else f i - 1
+      have hg : ∀ i, i < n + 1 → g i < n := by
+        intro i hi
+        have hfi := hf i (by omega)
+        have hfn := hf (n + 1) (by omega)
+        have hne := hNe i hi
+        dsimp only [g]
+        split <;> omega
+      rcases nat_pigeonhole n g hg with ⟨i, j, hij, hj, hgeq⟩
+      refine ⟨i, j, hij, by omega, ?_⟩
+      have hnei := hNe i (by omega)
+      have hnej := hNe j (by omega)
+      dsimp only [g] at hgeq
+      split at hgeq <;> split at hgeq <;> omega
+
+/-- **PDD Refutation (`not_global_pda_injective`, A4/C11)**:
+    Proves by pigeonhole (`2^256 + 1` distinct seed lists vs `2^256` possible 32-byte SHA-256
+    outputs) that global injectivity of `pdaDerive` over `List UInt8` is **PROVABLY FALSE**!
+    Any theorem assuming global SHA-256 injectivity would be vacuous; use `PdaListDistinct`,
+    `PdaTargetSeedUnique`, or `IsOffCurvePda` instead. -/
+theorem not_global_pda_injective :
+    ¬ (∀ (s1 p1 s2 p2 : List UInt8),
+        p1.length = 32 → p2.length = 32 →
+        pdaDerive s1 p1 = pdaDerive s2 p2 →
+        s1 = s2 ∧ p1 = p2) := by
+  intro hInj
+  let p0 : List UInt8 := List.replicate 32 0
+  have hp0 : p0.length = 32 := List.length_replicate
+  let f : Nat → Nat := fun i => bytesToNat (pdaDerive (List.replicate i 0) p0)
+  have hf : ∀ i, i < 2 ^ 256 + 1 → f i < 2 ^ 256 := by
+    intro i _
+    have hlen : (pdaDerive (List.replicate i 0) p0).length = 32 := LeanSVM.Sha256.hash_length _
+    have hlt := bytesToNat_lt (pdaDerive (List.replicate i 0) p0)
+    rw [hlen] at hlt
+    have hpow : 256 ^ 32 = 2 ^ 256 := by decide
+    omega
+  rcases nat_pigeonhole (2 ^ 256) f hf with ⟨i, j, hij, _, hfeq⟩
+  have hDerEq : pdaDerive (List.replicate i 0) p0 = pdaDerive (List.replicate j 0) p0 :=
+    bytesToNat_inj
+      ((LeanSVM.Sha256.hash_length _).trans (LeanSVM.Sha256.hash_length _).symm)
+      hfeq
+  have hSeedEq : List.replicate i (0 : UInt8) = List.replicate j (0 : UInt8) :=
+    (hInj _ _ _ _ hp0 hp0 hDerEq).1
+  have hLenEq := congrArg List.length hSeedEq
+  simp only [List.length_replicate] at hLenEq
+  omega
+
+/-- Decidable pairwise distinctness check for a finite list. -/
+def listAllDistinct {α : Type} [BEq α] : List α → Bool
+  | [] => true
+  | a :: rest => rest.all (fun b => !(a == b)) && listAllDistinct rest
+
+theorem listAllDistinct_sound {α : Type} [BEq α] [LawfulBEq α] :
+    ∀ {xs : List α}, listAllDistinct xs = true →
+      ∀ {i j : Nat} (hi : i < xs.length) (hj : j < xs.length), i ≠ j →
+        xs[i]'hi ≠ xs[j]'hj := by
+  intro xs
+  induction xs with
+  | nil => intro _ i _ hi; simp at hi
+  | cons a rest ih =>
+    intro h i j hi hj hne
+    unfold listAllDistinct at h
+    rw [Bool.and_eq_true] at h
+    rcases h with ⟨hall, hrest⟩
+    cases i with
+    | zero =>
+      cases j with
+      | zero => exact absurd rfl hne
+      | succ j' =>
+        have hj' : j' < rest.length := by simpa using hj
+        simp only [List.getElem_cons_zero, List.getElem_cons_succ]
+        have hmem := List.all_eq_true.mp hall (rest[j']'hj') (List.getElem_mem hj')
+        simpa [Bool.not_eq_true', beq_iff_eq] using hmem
+    | succ i' =>
+      cases j with
+      | zero =>
+        have hi' : i' < rest.length := by simpa using hi
+        simp only [List.getElem_cons_zero, List.getElem_cons_succ]
+        have hmem := List.all_eq_true.mp hall (rest[i']'hi') (List.getElem_mem hi')
+        have hne' : a ≠ rest[i']'hi' := by simpa [Bool.not_eq_true', beq_iff_eq] using hmem
+        exact fun heq => hne' heq.symm
+      | succ j' =>
+        have hi' : i' < rest.length := by simpa using hi
+        have hj' : j' < rest.length := by simpa using hj
+        simp only [List.getElem_cons_succ]
+        exact ih hrest hi' hj' (fun h => hne (congrArg Nat.succ h))
+
+/-- Decidable pairwise distinctness check over a finite deployment list of `(seeds, progId)` pairs.
+    ZERO cryptographic assumption — discharge directly by `decide` / `rfl` on concrete keys! -/
+def pdaListDistinct (entries : List (List UInt8 × List UInt8)) : Bool :=
+  listAllDistinct (entries.map (fun e => pdaDerive e.1 e.2))
+
+/-- Prop wrapper for finite concrete PDA pairwise distinctness. -/
+def PdaListDistinct (entries : List (List UInt8 × List UInt8)) : Prop :=
+  pdaListDistinct entries = true
+
+/-- **THEOREM (`pdaListDistinct_sound`, A4/C11)**:
+    When `PdaListDistinct entries` holds (checked by computation on a finite deployment list),
+    every pair `i ≠ j` in `entries` derives strictly distinct 32-byte PDA addresses! -/
+theorem pdaListDistinct_sound {entries : List (List UInt8 × List UInt8)}
+    (h : PdaListDistinct entries)
+    {i j : Nat} (hi : i < entries.length) (hj : j < entries.length) (hne : i ≠ j) :
+    pdaDerive (entries[i]'hi).1 (entries[i]'hi).2 ≠
+    pdaDerive (entries[j]'hj).1 (entries[j]'hj).2 := by
+  have hlen : (entries.map (fun e => pdaDerive e.1 e.2)).length = entries.length := List.length_map ..
+  have hneMap := listAllDistinct_sound h (i := i) (j := j) (by omega) (by omega) hne
+  simpa only [List.getElem_map] using hneMap
 
 /-- Serialize a 32-bit little-endian integer into 4 bytes. -/
 def u32ToLeBytes (v : UInt32) : List UInt8 :=
@@ -865,25 +1283,58 @@ theorem pda3SeedsBytes_injective {t1 t2 : UInt32} {k1 k2 : Pubkey} {b1 b2 : UInt
   have hb : b1 = b2 := by injection h1.2
   exact ⟨u32ToLeBytes_injective h2.1, pubkeyToBytes_injective h2.2, hb⟩
 
-/-- **THEOREM (`pda3_unique_of_injective`, A4/C11)**:
-    Under `PdaInjective`, two 3-seed PDAs `[tag, keySeed, bump]` derive the same address
-    iff their tag, keySeed, bump, AND program ID are ALL identical! -/
-theorem pda3_unique_of_injective (hInj : PdaInjective)
-    {t1 t2 : UInt32} {k1 k2 : Pubkey} {b1 b2 : UInt8} {p1 p2 : List UInt8}
-    (hp1 : p1.length = 32) (hp2 : p2.length = 32)
-    (heq : pdaDerive (pda3SeedsBytes t1 k1 b1) p1 = pdaDerive (pda3SeedsBytes t2 k2 b2) p2) :
-    t1 = t2 ∧ k1 = k2 ∧ b1 = b2 ∧ p1 = p2 := by
-  rcases hInj _ _ _ _ hp1 hp2 heq with ⟨hs, hp⟩
-  rcases pda3SeedsBytes_injective hs with ⟨ht, hk, hb⟩
-  exact ⟨ht, hk, hb, hp⟩
+/-- **Satisfiable Fixed-Target Cryptographic Assumption (`PdaTargetSeedUnique`, A4/C11)**:
+    Second-preimage resistance for ONE concrete deployed PDA `targetPda` (e.g., a protocol's
+    vault authority PDA) restricted to Solana's actual maximum PDA seed length
+    (`seeds.length ≤ 512`, i.e., `≤ 16` seeds × `≤ 32` bytes): any valid seed list deriving
+    `targetPda` under `progId` must equal `expectedSeeds`. Unlike global injectivity, this
+    fixed-target bounded-seed assumption is NOT refutable by the pigeonhole principle.
+    Prefer `IsOffCurvePda` and `PdaListDistinct` wherever they suffice! -/
+def PdaTargetSeedUnique (targetPda : Pubkey) (expectedSeeds progId : List UInt8) : Prop :=
+  ∀ seeds : List UInt8,
+    seeds.length ≤ 512 →
+    pdaDerive seeds progId = pubkeyToBytes targetPda →
+    seeds = expectedSeeds
 
-/-- **THEOREM (`pda_domain_separation`, A4/C11)**:
-    Distinct 4-byte domain-separation tags (`t1 ≠ t2`, e.g., `"valt"` vs `"auth"`)
-    can NEVER collide on a PDA address under `PdaInjective`! -/
-theorem pda_domain_separation (hInj : PdaInjective)
-    {t1 t2 : UInt32} {k1 k2 : Pubkey} {b1 b2 : UInt8} {p1 p2 : List UInt8}
-    (hp1 : p1.length = 32) (hp2 : p2.length = 32) (hne : t1 ≠ t2) :
-    pdaDerive (pda3SeedsBytes t1 k1 b1) p1 ≠ pdaDerive (pda3SeedsBytes t2 k2 b2) p2 :=
-  fun heq => hne (pda3_unique_of_injective hInj hp1 hp2 heq).1
+/-- **THEOREM (`pda3_target_seed_unique`, A4/C11)**:
+    Under fixed-target second-preimage uniqueness for `targetPda` with expected 3-seed tuple
+    `(tagExp, keyExp, bumpExp)`, any 3-seed derivation (37 bytes `≤ 512`) hitting `targetPda`
+    MUST use the exact same tag, keySeed, and bump! -/
+theorem pda3_target_seed_unique
+    {targetPda : Pubkey} {tagExp : UInt32} {keyExp : Pubkey} {bumpExp : UInt8}
+    {progId : List UInt8}
+    (hUniq : PdaTargetSeedUnique targetPda (pda3SeedsBytes tagExp keyExp bumpExp) progId)
+    {tag : UInt32} {key : Pubkey} {bump : UInt8}
+    (hDer : pdaDerive (pda3SeedsBytes tag key bump) progId = pubkeyToBytes targetPda) :
+    tag = tagExp ∧ key = keyExp ∧ bump = bumpExp := by
+  have hLen37 : (pda3SeedsBytes tag key bump).length ≤ 512 := by
+    have h4 : (u32ToLeBytes tag).length = 4 := rfl
+    have h32 : (pubkeyToBytes key).length = 32 := rfl
+    unfold pda3SeedsBytes
+    simp [h4, h32]
+  exact pda3SeedsBytes_injective (hUniq _ hLen37 hDer)
+
+/-- Predicate identifying Ed25519 off-curve public keys (valid Solana PDAs produced by
+    `find_program_address`). Real Ed25519 transaction signers are always on-curve (`¬ isOffCurve k`). -/
+abbrev IsOffCurvePda := Pubkey → Prop
+
+/-- All transaction signers in `signers` are on-curve Ed25519 keys (none is an off-curve PDA). -/
+def UserSignersOnCurve (isOffCurve : IsOffCurvePda) (signers : List Pubkey) : Prop :=
+  ∀ k ∈ signers, ¬ isOffCurve k
+
+/-- **THEOREM (`offCurve_ne_onCurve`, A4/C11 — ZERO Cryptographic Hash Assumption!)**:
+    An off-curve PDA can NEVER equal an on-curve user public key. -/
+theorem offCurve_ne_onCurve {isOffCurve : IsOffCurvePda} {pda user : Pubkey}
+    (hOff : isOffCurve pda) (hOn : ¬ isOffCurve user) :
+    pda ≠ user :=
+  fun h => hOn (h ▸ hOff)
+
+/-- **THEOREM (`offCurve_not_in_signers`, A4/C11 — ZERO Cryptographic Hash Assumption!)**:
+    An off-curve PDA can NEVER appear in a valid on-curve transaction signer list. -/
+theorem offCurve_not_in_signers {isOffCurve : IsOffCurvePda} {pda : Pubkey}
+    {signers : List Pubkey} (hOff : isOffCurve pda)
+    (hOn : UserSignersOnCurve isOffCurve signers) :
+    pda ∉ signers :=
+  fun hmem => hOn pda hmem hOff
 
 end LeanSVM.Verify
