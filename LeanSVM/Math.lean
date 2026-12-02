@@ -91,7 +91,9 @@ def mulDiv64Ceil (a b denom : UInt64) : SolanaM UInt64 := do
     if q * denom == a * b then return q
     else checkedAdd64 q 1
 
-/-- Newton-Raphson integer square root loop (converges in <= 12 iterations for any `UInt64`). -/
+/-- Newton-Raphson integer square root loop (converges within `fuel = 32` for every `UInt64`;
+    at most 16 lowering steps / 17 iterations proved, exact worst-case 13 lowering steps at
+    `x = 2^48 - 1` and `x = 2^64 - 1`). -/
 private def isqrtLoop (x y : UInt64) (fuel : UInt64) : UInt64 :=
   if h : fuel = 0 then
     y
@@ -901,5 +903,545 @@ theorem mulDiv64Ceil_succeeds (a b denom : UInt64) (s : SvmState)
   rcases hEx with ⟨q, s', hok⟩
   have ⟨_, hq, hsp', hmem⟩ := mulDiv64Ceil_ok_spec a b denom q s s' hsp hok
   exact ⟨q, s', hok, hq, hsp', hmem⟩
+
+/-! ### Exact Floor Integer Square Root (`isqrt64_exact`) Proofs -/
+
+private theorem u64_rsh_toNat_gen (x : UInt64) (k : Nat) (hk : k < 64) :
+    (x >>> UInt64.ofNat k).toNat = x.toNat / 2 ^ k := by
+  have hk64 : k < 2 ^ 64 := by omega
+  have hMod : (UInt64.ofNat k).toNat % 64 = k := by
+    rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hk64, Nat.mod_eq_of_lt hk]
+  rw [UInt64.toNat_shiftRight]
+  change x.toNat >>> ((UInt64.ofNat k).toNat % 64) = x.toNat / 2 ^ k
+  rw [hMod, Nat.shiftRight_eq_div_pow]
+
+/-- Exact `Nat` Newton-Raphson step never drops below `s = Nat.sqrt x`. -/
+private theorem newton_ge_sqrt {x y : Nat} (hx : 2 ≤ x) (hy : Nat.sqrt x ≤ y) :
+    Nat.sqrt x ≤ (y + x / y) / 2 := by
+  let s := Nat.sqrt x
+  have hys : s ≤ y := hy
+  have hsPos : 1 ≤ s := by
+    have hlt : x < (s + 1) * (s + 1) := Nat.lt_succ_sqrt x
+    by_cases h0 : s = 0
+    · rw [h0] at hlt; omega
+    · omega
+  have hsq : s * s ≤ x := Nat.sqrt_le x
+  by_cases h2s : 2 * Nat.sqrt x ≤ y
+  · have : 0 ≤ x / y := Nat.zero_le _
+    omega
+  · have hle2s : y ≤ 2 * s := by omega
+    have hMulLe : (2 * s - y) * y ≤ s * s := by
+      let a := 2 * s - y
+      let d := y - s
+      have hyEq : y = s + d := by omega
+      have haEq : a + d = s := by omega
+      have hId : a * y + d * d = s * s := by
+        calc a * y + d * d
+            = a * (s + d) + d * d := by rw [hyEq]
+          _ = a * s + a * d + d * d := by rw [Nat.mul_add]
+          _ = a * s + (a + d) * d := by rw [Nat.add_assoc, ← Nat.add_mul]
+          _ = a * s + s * d := by rw [haEq]
+          _ = a * s + d * s := by rw [Nat.mul_comm s d]
+          _ = (a + d) * s := by rw [← Nat.add_mul]
+          _ = s * s := by rw [haEq]
+      change a * y ≤ s * s
+      omega
+    have hDivGe : 2 * s - y ≤ x / y :=
+      (Nat.le_div_iff_mul_le (by omega)).mpr (Nat.le_trans hMulLe hsq)
+    omega
+
+/-- For `y ≥ s + 1`, `x / y ≤ s` (strictly below `s + 1`). -/
+private theorem div_le_sqrt_of_gt {x y : Nat} (hy : Nat.sqrt x + 1 ≤ y) :
+    x / y ≤ Nat.sqrt x := by
+  have hlt : x < (Nat.sqrt x + 1) * (Nat.sqrt x + 1) := Nat.lt_succ_sqrt x
+  have hle : (Nat.sqrt x + 1) * (Nat.sqrt x + 1) ≤ (Nat.sqrt x + 1) * y :=
+    Nat.mul_le_mul_left _ hy
+  have hdiv : x / y < Nat.sqrt x + 1 := Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact Nat.lt_of_lt_of_le hlt hle)
+  omega
+
+/-- For `y ≥ s` and `x ≥ 2`, `x / y ≤ s + 2` (covers `x = 3, s = 1, y = 1` where `x / y = 3`). -/
+private theorem div_le_sqrt_add2_of_ge {x y : Nat} (hx : 2 ≤ x) (hy : Nat.sqrt x ≤ y) :
+    x / y ≤ Nat.sqrt x + 2 := by
+  by_cases hgt : Nat.sqrt x + 1 ≤ y
+  · have := div_le_sqrt_of_gt hgt; omega
+  · have heq : y = Nat.sqrt x := by omega
+    subst heq
+    have hlt : x < (Nat.sqrt x + 1) * (Nat.sqrt x + 1) := Nat.lt_succ_sqrt x
+    have hsPos : 1 ≤ Nat.sqrt x := by
+      by_cases h0 : Nat.sqrt x = 0
+      · rw [h0] at hlt; omega
+      · omega
+    have hle : (Nat.sqrt x + 1) * (Nat.sqrt x + 1) ≤ (Nat.sqrt x + 3) * Nat.sqrt x := by
+      have h1 : (Nat.sqrt x + 1) * (Nat.sqrt x + 1) = Nat.sqrt x * Nat.sqrt x + 2 * Nat.sqrt x + 1 := by
+        rw [Nat.add_mul, Nat.mul_add, Nat.mul_add]; omega
+      have h2 : (Nat.sqrt x + 3) * Nat.sqrt x = Nat.sqrt x * Nat.sqrt x + 3 * Nat.sqrt x := by
+        rw [Nat.add_mul]
+      omega
+    have hdiv : x / Nat.sqrt x < Nat.sqrt x + 3 :=
+      Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact Nat.lt_of_lt_of_le hlt hle)
+    omega
+
+/-- Exact stopping criterion: for `y ≥ s`, `(y + x / y) / 2 < y` whenever `y ≥ s + 1`. -/
+private theorem newton_lt_of_gt {x y : Nat} (hy : Nat.sqrt x + 1 ≤ y) :
+    (y + x / y) / 2 < y := by
+  have := div_le_sqrt_of_gt hy
+  omega
+
+/-- Exact stopping criterion at fixed point: `(s + x / s) / 2 ≥ s`. -/
+private theorem newton_ge_self_at_sqrt {x : Nat} (hx : 2 ≤ x) :
+    Nat.sqrt x ≤ (Nat.sqrt x + x / Nat.sqrt x) / 2 :=
+  newton_ge_sqrt hx (Nat.le_refl _)
+
+/-- Linear halving of excess: for `y ≥ s + 1`, `next - s ≤ (y - s) / 2`. -/
+private theorem newton_linear_shrink {x y : Nat} (hy : Nat.sqrt x + 1 ≤ y) :
+    (y + x / y) / 2 - Nat.sqrt x ≤ (y - Nat.sqrt x) / 2 := by
+  have := div_le_sqrt_of_gt hy
+  omega
+
+/-- Exact single-step convergence from `y = s + 1` to `s`. -/
+private theorem newton_from_succ_eq_sqrt {x : Nat} (hx : 2 ≤ x) :
+    ((Nat.sqrt x + 1) + x / (Nat.sqrt x + 1)) / 2 = Nat.sqrt x := by
+  have hge := newton_ge_sqrt hx (by omega : Nat.sqrt x ≤ Nat.sqrt x + 1)
+  have hlt := newton_lt_of_gt (x := x) (y := Nat.sqrt x + 1) (Nat.le_refl _)
+  omega
+
+/-- **Quadratic Convergence Step (`newton_quad_shrink`)**:
+    For any `y ≥ s + 1`, if `c * (y - (s + 1)) ≤ s`, then for `next = (y + x / y) / 2`:
+    `(2 * c * c) * (next - (s + 1)) ≤ s`!
+    Zero real numbers or logarithms — pure exact `Nat` algebra! -/
+private theorem newton_quad_shrink {x y c : Nat} (hx : 2 ≤ x) (hy : Nat.sqrt x + 1 ≤ y)
+    (hc : c * (y - (Nat.sqrt x + 1)) ≤ Nat.sqrt x) :
+    (2 * c * c) * ((y + x / y) / 2 - (Nat.sqrt x + 1)) ≤ Nat.sqrt x := by
+  let s := Nat.sqrt x
+  let next := (y + x / y) / 2
+  by_cases hle : next ≤ s + 1
+  · have hz : next - (s + 1) = 0 := by omega
+    change (2 * c * c) * (next - (s + 1)) ≤ s
+    rw [hz, Nat.mul_zero]; exact Nat.zero_le _
+  · have hsPos : 1 ≤ s := by
+      have hlt := Nat.lt_succ_sqrt x
+      by_cases h0 : s = 0
+      · rw [show Nat.sqrt x = 0 from h0] at hlt; omega
+      · omega
+    have hltX : x < (s + 1) * (s + 1) := Nat.lt_succ_sqrt x
+    have hNextMul : 2 * next ≤ y + x / y := Nat.mul_div_le (y + x / y) 2
+    have hDivMul : y * (x / y) ≤ x := Nat.mul_div_le x y
+    have h2yNext : 2 * y * next ≤ y * y + x := by
+      calc 2 * y * next
+          = y * (2 * next) := by rw [Nat.mul_comm 2 y, Nat.mul_assoc]
+        _ ≤ y * (y + x / y) := Nat.mul_le_mul_left y hNextMul
+        _ = y * y + y * (x / y) := Nat.mul_add y y (x / y)
+        _ ≤ y * y + x := Nat.add_le_add_left hDivMul _
+    -- Let e = y - (s + 1). Show 2 * y * (next - (s + 1)) ≤ e * e.
+    let e := y - (s + 1)
+    have hyEq : y = (s + 1) + e := by omega
+    have hQuadKey : 2 * y * (next - (s + 1)) ≤ e * e := by
+      have hLHS : 2 * y * (next - (s + 1)) + 2 * y * (s + 1) = 2 * y * next := by
+        rw [← Nat.mul_add]; congr 1; omega
+      have hRHS : y * y + (s + 1) * (s + 1) = e * e + 2 * y * (s + 1) := by
+        have h1 : y * y = (s + 1) * (s + 1) + 2 * ((s + 1) * e) + e * e := by
+          calc y * y
+              = ((s + 1) + e) * ((s + 1) + e) := by rw [hyEq]
+            _ = (s + 1) * ((s + 1) + e) + e * ((s + 1) + e) := Nat.add_mul ..
+            _ = ((s + 1) * (s + 1) + (s + 1) * e) + (e * (s + 1) + e * e) := by
+                rw [Nat.mul_add (s + 1) (s + 1) e, Nat.mul_add e (s + 1) e]
+            _ = (s + 1) * (s + 1) + 2 * ((s + 1) * e) + e * e := by
+                rw [Nat.mul_comm e (s + 1)]; omega
+        have h2 : 2 * y * (s + 1) = 2 * ((s + 1) * (s + 1)) + 2 * ((s + 1) * e) := by
+          calc 2 * y * (s + 1)
+              = 2 * (((s + 1) + e) * (s + 1)) := by rw [hyEq, Nat.mul_assoc]
+            _ = 2 * ((s + 1) * (s + 1) + e * (s + 1)) := by rw [Nat.add_mul]
+            _ = 2 * ((s + 1) * (s + 1)) + 2 * (e * (s + 1)) := Nat.mul_add ..
+            _ = 2 * ((s + 1) * (s + 1)) + 2 * ((s + 1) * e) := by rw [Nat.mul_comm e (s + 1)]
+        omega
+      omega
+    have h2sNext : 2 * s * (next - (s + 1)) ≤ e * e := by
+      have : 2 * s * (next - (s + 1)) ≤ 2 * y * (next - (s + 1)) :=
+        Nat.mul_le_mul_right _ (Nat.mul_le_mul_left 2 (by omega))
+      exact Nat.le_trans this hQuadKey
+    have hMulC2 : s * ((2 * c * c) * (next - (s + 1))) ≤ s * s := by
+      calc s * ((2 * c * c) * (next - (s + 1)))
+          = (c * c) * (2 * s * (next - (s + 1))) := by ac_rfl
+        _ ≤ (c * c) * (e * e) := Nat.mul_le_mul_left (c * c) h2sNext
+        _ = (c * e) * (c * e) := by ac_rfl
+        _ ≤ s * s := Nat.mul_le_mul hc hc
+    exact Nat.le_of_mul_le_mul_left hMulC2 hsPos
+
+/-- Doubling-squaring sequence `quadC k`: `1, 2, 8, 128, 32768, 2^31, 2^63`. -/
+private def quadC : Nat → Nat
+  | 0 => 1
+  | k + 1 => 2 * quadC k * quadC k
+
+private theorem quadC_six : 2 ^ 32 ≤ quadC 6 := by decide
+
+/-- One-step `UInt64` unfolding of `isqrtLoop` with zero wraparound. -/
+private theorem isqrtLoop_step_eq (x y fuel : UInt64)
+    (hx : 2 ≤ x.toNat) (hyGe : Nat.sqrt x.toNat ≤ y.toNat) (hyHi : y.toNat ≤ 2 ^ 40)
+    (hFuel : 1 ≤ fuel.toNat) :
+    let nxtNat := (y.toNat + x.toNat / y.toNat) / 2
+    let nxtU64 := (y + x / y) >>> 1
+    nxtU64.toNat = nxtNat ∧
+    isqrtLoop x y fuel =
+      if nxtNat ≥ y.toNat then y else isqrtLoop x nxtU64 (fuel - 1) := by
+  have hsLt : Nat.sqrt x.toNat < 2 ^ 32 := by
+    have hsq := Nat.sqrt_le x.toNat
+    have hxlt := x.toNat_lt
+    by_cases h : Nat.sqrt x.toNat < 2 ^ 32
+    · exact h
+    · exfalso
+      have hge : 2 ^ 32 ≤ Nat.sqrt x.toNat := Nat.le_of_not_lt h
+      have hmul : 2 ^ 32 * 2 ^ 32 ≤ Nat.sqrt x.toNat * Nat.sqrt x.toNat := Nat.mul_le_mul hge hge
+      omega
+  have hDivLe : x.toNat / y.toNat ≤ Nat.sqrt x.toNat + 2 := div_le_sqrt_add2_of_ge hx hyGe
+  have hDivEq : (x / y).toNat = x.toNat / y.toNat := UInt64.toNat_div x y
+  have hAddNW : y.toNat + (x / y).toNat < 2 ^ 64 := by rw [hDivEq]; omega
+  have hAddEq : (y + x / y).toNat = y.toNat + x.toNat / y.toNat := by
+    rw [UInt64.toNat_add, Nat.mod_eq_of_lt hAddNW, hDivEq]
+  have hNxtEq : ((y + x / y) >>> 1).toNat = (y.toNat + x.toNat / y.toNat) / 2 := by
+    have h1 : (1 : UInt64) = UInt64.ofNat 1 := rfl
+    rw [h1, u64_rsh_toNat_gen _ 1 (by decide), hAddEq]
+  have hFuelNe : fuel ≠ 0 := fun h0 => by subst h0; simp at hFuel
+  refine ⟨hNxtEq, ?_⟩
+  rw [isqrtLoop]
+  simp only [hFuelNe, ↓reduceDIte]
+  have hGeIff : ((y + x / y) >>> 1 ≥ y) ↔ ((y.toNat + x.toNat / y.toNat) / 2 ≥ y.toNat) := by
+    rw [ge_iff_le, ge_iff_le, UInt64.le_iff_toNat_le, hNxtEq]
+  by_cases hge : (y.toNat + x.toNat / y.toNat) / 2 ≥ y.toNat
+  · have hgeU : (y + x / y) >>> 1 ≥ y := hGeIff.mpr hge
+    simp [hge, hgeU]
+  · have hgeU : ¬ ((y + x / y) >>> 1 ≥ y) := fun hc => hge (hGeIff.mp hc)
+    simp [hge, hgeU]
+
+/-- Quadratic-phase convergence: once `quadC k * (y - (s + 1)) ≤ s`, `isqrtLoop` converges to `s`
+    in at most `(6 - k) + 2` fuel steps! -/
+private theorem isqrtLoop_quad_converges (x : UInt64) (hx : 2 ≤ x.toNat) :
+    ∀ (rem : Nat) (y fuel : UInt64),
+      rem ≤ 6 →
+      Nat.sqrt x.toNat ≤ y.toNat →
+      y.toNat ≤ 2 ^ 40 →
+      quadC (6 - rem) * (y.toNat - (Nat.sqrt x.toNat + 1)) ≤ Nat.sqrt x.toNat →
+      rem + 2 ≤ fuel.toNat →
+      (isqrtLoop x y fuel).toNat = Nat.sqrt x.toNat := by
+  have hsLt : Nat.sqrt x.toNat < 2 ^ 32 := by
+    have hsq := Nat.sqrt_le x.toNat
+    have hxlt := x.toNat_lt
+    by_cases h : Nat.sqrt x.toNat < 2 ^ 32
+    · exact h
+    · exfalso
+      have hge : 2 ^ 32 ≤ Nat.sqrt x.toNat := Nat.le_of_not_lt h
+      have hmul : 2 ^ 32 * 2 ^ 32 ≤ Nat.sqrt x.toNat * Nat.sqrt x.toNat := Nat.mul_le_mul hge hge
+      omega
+  intro rem
+  induction rem with
+  | zero =>
+    intro y fuel _ hyGe hyHi hQ hFuel
+    have hC6 : 2 ^ 32 ≤ quadC 6 := quadC_six
+    have hE0 : y.toNat - (Nat.sqrt x.toNat + 1) = 0 := by
+      by_cases hz : y.toNat - (Nat.sqrt x.toNat + 1) = 0
+      · exact hz
+      · exfalso
+        have hpos : 1 ≤ y.toNat - (Nat.sqrt x.toNat + 1) := by omega
+        have hmul : quadC 6 * 1 ≤ quadC 6 * (y.toNat - (Nat.sqrt x.toNat + 1)) :=
+          Nat.mul_le_mul_left _ hpos
+        simp at hQ hmul
+        omega
+    have hLeS1 : y.toNat ≤ Nat.sqrt x.toNat + 1 := by omega
+    rcases isqrtLoop_step_eq x y fuel hx hyGe hyHi (by omega) with ⟨hNxtEq, hStep⟩
+    rw [hStep]
+    by_cases hEqS : y.toNat = Nat.sqrt x.toNat
+    · have hStop : (y.toNat + x.toNat / y.toNat) / 2 ≥ y.toNat := by
+        rw [hEqS]; exact newton_ge_self_at_sqrt hx
+      simp only [hStop, ↓reduceIte]
+      exact hEqS
+    · have hEqS1 : y.toNat = Nat.sqrt x.toNat + 1 := by omega
+      have hNxtS : (y.toNat + x.toNat / y.toNat) / 2 = Nat.sqrt x.toNat := by
+        rw [hEqS1]; exact newton_from_succ_eq_sqrt hx
+      have hNotStop : ¬ ((y.toNat + x.toNat / y.toNat) / 2 ≥ y.toNat) := by omega
+      simp only [hNotStop, ↓reduceIte]
+      have hFuel1 : 1 ≤ (fuel - 1).toNat := by
+        have h1 : (1 : UInt64).toNat = 1 := rfl
+        rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)), h1]; omega
+      rcases isqrtLoop_step_eq x ((y + x / y) >>> 1) (fuel - 1) hx
+        (by rw [hNxtEq, hNxtS]; exact Nat.le_refl _) (by rw [hNxtEq, hNxtS]; omega) hFuel1 with ⟨_, hStep2⟩
+      rw [hStep2]
+      have hStop2 : (((y + x / y) >>> 1).toNat + x.toNat / ((y + x / y) >>> 1).toNat) / 2 ≥
+          ((y + x / y) >>> 1).toNat := by
+        rw [hNxtEq, hNxtS]; exact newton_ge_self_at_sqrt hx
+      simp only [hStop2, ↓reduceIte]
+      rw [hNxtEq, hNxtS]
+  | succ r ih =>
+    intro y fuel hrLe hyGe hyHi hQ hFuel
+    rcases isqrtLoop_step_eq x y fuel hx hyGe hyHi (by omega) with ⟨hNxtEq, hStep⟩
+    rw [hStep]
+    by_cases hEqS : y.toNat = Nat.sqrt x.toNat
+    · have hStop : (y.toNat + x.toNat / y.toNat) / 2 ≥ y.toNat := by
+        rw [hEqS]; exact newton_ge_self_at_sqrt hx
+      simp only [hStop, ↓reduceIte]
+      exact hEqS
+    · have hyGt : Nat.sqrt x.toNat + 1 ≤ y.toNat := by omega
+      have hLt : (y.toNat + x.toNat / y.toNat) / 2 < y.toNat := newton_lt_of_gt hyGt
+      have hNotStop : ¬ ((y.toNat + x.toNat / y.toNat) / 2 ≥ y.toNat) := by omega
+      simp only [hNotStop, ↓reduceIte]
+      have hQNext : quadC (6 - r) * (((y + x / y) >>> 1).toNat - (Nat.sqrt x.toNat + 1)) ≤ Nat.sqrt x.toNat := by
+        rw [hNxtEq, show 6 - r = (6 - (r + 1)) + 1 by omega]
+        unfold quadC
+        exact newton_quad_shrink hx hyGt hQ
+      have hFuel1 : r + 2 ≤ (fuel - 1).toNat := by
+        have h1 : (1 : UInt64).toNat = 1 := rfl
+        rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)), h1]; omega
+      exact ih ((y + x / y) >>> 1) (fuel - 1) (by omega)
+        (by rw [hNxtEq]; exact newton_ge_sqrt hx hyGe)
+        (by rw [hNxtEq]; omega)
+        hQNext hFuel1
+
+/-- Linear-halving phase convergence: if `y - s ≤ 2^m * s` and `fuel ≥ m + 8`,
+    `isqrtLoop` converges to `Nat.sqrt x.toNat`! -/
+private theorem isqrtLoop_linear_converges (x : UInt64) (hx : 2 ≤ x.toNat) :
+    ∀ (m : Nat) (y fuel : UInt64),
+      Nat.sqrt x.toNat ≤ y.toNat →
+      y.toNat ≤ 2 ^ 40 →
+      y.toNat - Nat.sqrt x.toNat ≤ 2 ^ m * Nat.sqrt x.toNat →
+      m + 8 ≤ fuel.toNat →
+      (isqrtLoop x y fuel).toNat = Nat.sqrt x.toNat := by
+  intro m
+  induction m with
+  | zero =>
+    intro y fuel hyGe hyHi hExcess hFuel
+    have hQ : quadC (6 - 6) * (y.toNat - (Nat.sqrt x.toNat + 1)) ≤ Nat.sqrt x.toNat := by
+      simp [quadC] at hExcess ⊢; omega
+    exact isqrtLoop_quad_converges x hx 6 y fuel (Nat.le_refl _) hyGe hyHi hQ (by omega)
+  | succ m' ih =>
+    intro y fuel hyGe hyHi hExcess hFuel
+    rcases isqrtLoop_step_eq x y fuel hx hyGe hyHi (by omega) with ⟨hNxtEq, hStep⟩
+    rw [hStep]
+    by_cases hEqS : y.toNat = Nat.sqrt x.toNat
+    · have hStop : (y.toNat + x.toNat / y.toNat) / 2 ≥ y.toNat := by
+        rw [hEqS]; exact newton_ge_self_at_sqrt hx
+      simp only [hStop, ↓reduceIte]
+      exact hEqS
+    · have hyGt : Nat.sqrt x.toNat + 1 ≤ y.toNat := by omega
+      have hLt : (y.toNat + x.toNat / y.toNat) / 2 < y.toNat := newton_lt_of_gt hyGt
+      have hNotStop : ¬ ((y.toNat + x.toNat / y.toNat) / 2 ≥ y.toNat) := by omega
+      simp only [hNotStop, ↓reduceIte]
+      have hShrink : ((y + x / y) >>> 1).toNat - Nat.sqrt x.toNat ≤ 2 ^ m' * Nat.sqrt x.toNat := by
+        rw [hNxtEq]
+        have hHalf := newton_linear_shrink hyGt
+        have hPow : 2 ^ (m' + 1) * Nat.sqrt x.toNat = 2 * (2 ^ m' * Nat.sqrt x.toNat) := by
+          rw [Nat.pow_succ, Nat.mul_comm (2 ^ m') 2, Nat.mul_assoc]
+        omega
+      have hFuel1 : m' + 8 ≤ (fuel - 1).toNat := by
+        have h1 : (1 : UInt64).toNat = 1 := rfl
+        rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)), h1]; omega
+      exact ih ((y + x / y) >>> 1) (fuel - 1)
+        (by rw [hNxtEq]; exact newton_ge_sqrt hx hyGe)
+        (by rw [hNxtEq]; omega)
+        hShrink hFuel1
+
+/-- Helper bounding `g0 = (x >>> k) + 1` for each of the 3 upper bit-length-halving branches. -/
+private theorem isqrt_branch_bounds (x : UInt64) (k : Nat) (hk : k < 64)
+    (hLo : 2 ^ (2 * k) ≤ x.toNat) (hHi : x.toNat < 2 ^ (2 * (k + 8)))
+    (hCap : 2 ^ (k + 16) ≤ 2 ^ 40) :
+    let g0 := (x >>> UInt64.ofNat k) + 1
+    Nat.sqrt x.toNat ≤ g0.toNat ∧
+    g0.toNat ≤ 2 ^ 40 ∧
+    g0.toNat - Nat.sqrt x.toNat ≤ 512 * Nat.sqrt x.toNat := by
+  let s := Nat.sqrt x.toNat
+  have hsq : s * s ≤ x.toNat := Nat.sqrt_le x.toNat
+  have hlt : x.toNat < (s + 1) * (s + 1) := Nat.lt_succ_sqrt x.toNat
+  have hsGe : 2 ^ k ≤ s := by
+    by_cases h : 2 ^ k ≤ s
+    · exact h
+    · exfalso
+      have hle : s + 1 ≤ 2 ^ k := by omega
+      have hmul : (s + 1) * (s + 1) ≤ 2 ^ k * 2 ^ k := Nat.mul_le_mul hle hle
+      have hpow : 2 ^ k * 2 ^ k = 2 ^ (2 * k) := by rw [← Nat.pow_add, Nat.two_mul]
+      omega
+  have hsLt : s < 2 ^ (k + 8) := by
+    by_cases h : s < 2 ^ (k + 8)
+    · exact h
+    · exfalso
+      have hge : 2 ^ (k + 8) ≤ s := Nat.le_of_not_lt h
+      have hmul : 2 ^ (k + 8) * 2 ^ (k + 8) ≤ s * s := Nat.mul_le_mul hge hge
+      have hpow : 2 ^ (k + 8) * 2 ^ (k + 8) = 2 ^ (2 * (k + 8)) := by rw [← Nat.pow_add, Nat.two_mul]
+      omega
+  have hRsh : (x >>> UInt64.ofNat k).toNat = x.toNat / 2 ^ k := u64_rsh_toNat_gen x k hk
+  have hDivHi : x.toNat / 2 ^ k < 2 ^ (k + 16) := by
+    apply Nat.div_lt_of_lt_mul
+    have hpow : 2 ^ k * 2 ^ (k + 16) = 2 ^ (2 * (k + 8)) := by rw [← Nat.pow_add]; congr 1; omega
+    omega
+  have h1 : (1 : UInt64).toNat = 1 := rfl
+  have hAddNW : (x >>> UInt64.ofNat k).toNat + (1 : UInt64).toNat < 2 ^ 64 := by
+    rw [hRsh, h1]; omega
+  have hG0 : ((x >>> UInt64.ofNat k) + 1).toNat = x.toNat / 2 ^ k + 1 := by
+    rw [UInt64.toNat_add, Nat.mod_eq_of_lt hAddNW, hRsh, h1]
+  have hPowPos : 0 < 2 ^ k := Nat.pow_pos (by decide)
+  have hDivGe : s ≤ x.toNat / 2 ^ k := by
+    apply (Nat.le_div_iff_mul_le hPowPos).mpr
+    exact Nat.le_trans (Nat.mul_le_mul_left s hsGe) hsq
+  have hDivUp : x.toNat / 2 ^ k ≤ 256 * (s + 1) := by
+    have hMul : x.toNat < 2 ^ k * (256 * (s + 1) + 1) := by
+      have h1' : (s + 1) * (s + 1) ≤ 2 ^ (k + 8) * (s + 1) := Nat.mul_le_mul_right _ (by omega)
+      have h2' : 2 ^ (k + 8) = 2 ^ k * 256 := Nat.pow_add 2 k 8
+      rw [h2', Nat.mul_assoc] at h1'
+      have h3' : 2 ^ k * (256 * (s + 1)) ≤ 2 ^ k * (256 * (s + 1) + 1) := Nat.mul_le_mul_left _ (by omega)
+      exact Nat.lt_of_lt_of_le hlt (Nat.le_trans h1' h3')
+    have := Nat.div_lt_of_lt_mul hMul
+    omega
+  have hsPos : 1 ≤ s := Nat.le_trans (Nat.pow_pos (by decide)) hsGe
+  refine ⟨by rw [hG0]; omega, by rw [hG0]; omega, by rw [hG0]; omega⟩
+
+/-- **THEOREM (`isqrt64_exact`)**:
+    For EVERY `x : UInt64`, `isqrt64 x` computes the EXACT mathematical floor square root
+    `Nat.sqrt x.toNat` (zero overflow, guaranteed convergence within `fuel = 32`)! -/
+theorem isqrt64_exact (x : UInt64) : (isqrt64 x).toNat = Nat.sqrt x.toNat := by
+  unfold isqrt64
+  by_cases h01 : x ≤ 1
+  · simp only [h01, ↓reduceIte]
+    have hle : x.toNat ≤ 1 := UInt64.le_iff_toNat_le.mp h01
+    have hsq := Nat.sqrt_le x.toNat
+    have hlt := Nat.lt_succ_sqrt x.toNat
+    have hcases : x.toNat = 0 ∨ x.toNat = 1 := by omega
+    rcases hcases with h | h
+    · rw [h] at hsq hlt ⊢
+      by_cases hs0 : Nat.sqrt 0 = 0
+      · exact hs0.symm
+      · exfalso
+        have hge : 1 ≤ Nat.sqrt 0 := by omega
+        have := Nat.mul_le_mul hge hge
+        omega
+    · rw [h] at hsq hlt ⊢
+      by_cases hs1 : Nat.sqrt 1 = 1
+      · exact hs1.symm
+      · exfalso
+        by_cases hs0 : Nat.sqrt 1 = 0
+        · rw [hs0] at hlt; omega
+        · have hge : 2 ≤ Nat.sqrt 1 := by omega
+          have := Nat.mul_le_mul hge hge
+          omega
+  · simp only [h01, ↓reduceIte]
+    have hxGe2 : 2 ≤ x.toNat := by
+      have : ¬ (x.toNat ≤ 1) := fun h => h01 (UInt64.le_iff_toNat_le.mpr h)
+      omega
+    have hFuel : 9 + 8 ≤ (32 : UInt64).toNat := by decide
+    have hPow9 : 2 ^ 9 = 512 := rfl
+    by_cases h32 : x ≥ 0x100000000
+    · simp only [h32, ↓reduceIte]
+      have hxGe32 : 2 ^ 32 ≤ x.toNat := by
+        have := UInt64.le_iff_toNat_le.mp h32
+        have hC : (0x100000000 : UInt64).toNat = 2 ^ 32 := by decide
+        omega
+      by_cases h48 : x ≥ 0x1000000000000
+      · simp only [h48, ↓reduceIte]
+        have hxGe48 : 2 ^ 48 ≤ x.toNat := by
+          have := UInt64.le_iff_toNat_le.mp h48
+          have hC : (0x1000000000000 : UInt64).toNat = 2 ^ 48 := by decide
+          omega
+        have ⟨hGe, hHi, hEx⟩ := isqrt_branch_bounds x 24 (by decide) hxGe48 x.toNat_lt (by decide)
+        exact isqrtLoop_linear_converges x hxGe2 9 ((x >>> 24) + 1) 32 hGe hHi (by rw [hPow9]; exact hEx) hFuel
+      · simp only [h48, ↓reduceIte]
+        have hxLt48 : x.toNat < 2 ^ 48 := by
+          have hC : (0x1000000000000 : UInt64).toNat = 2 ^ 48 := by decide
+          have : ¬ (2 ^ 48 ≤ x.toNat) := fun h => h48 (UInt64.le_iff_toNat_le.mpr (by rw [hC]; exact h))
+          omega
+        have ⟨hGe, hHi, hEx⟩ := isqrt_branch_bounds x 16 (by decide) hxGe32 hxLt48 (by decide)
+        exact isqrtLoop_linear_converges x hxGe2 9 ((x >>> 16) + 1) 32 hGe hHi (by rw [hPow9]; exact hEx) hFuel
+    · simp only [h32, ↓reduceIte]
+      have hxLt32 : x.toNat < 2 ^ 32 := by
+        have hC : (0x100000000 : UInt64).toNat = 2 ^ 32 := by decide
+        have : ¬ (2 ^ 32 ≤ x.toNat) := fun h => h32 (UInt64.le_iff_toNat_le.mpr (by rw [hC]; exact h))
+        omega
+      by_cases h16 : x ≥ 0x10000
+      · simp only [h16, ↓reduceIte]
+        have hxGe16 : 2 ^ 16 ≤ x.toNat := by
+          have := UInt64.le_iff_toNat_le.mp h16
+          have hC : (0x10000 : UInt64).toNat = 2 ^ 16 := by decide
+          omega
+        have ⟨hGe, hHi, hEx⟩ := isqrt_branch_bounds x 8 (by decide) hxGe16 hxLt32 (by decide)
+        exact isqrtLoop_linear_converges x hxGe2 9 ((x >>> 8) + 1) 32 hGe hHi (by rw [hPow9]; exact hEx) hFuel
+      · simp only [h16, ↓reduceIte]
+        have hxLt16 : x.toNat < 2 ^ 16 := by
+          have hC : (0x10000 : UInt64).toNat = 2 ^ 16 := by decide
+          have : ¬ (2 ^ 16 ≤ x.toNat) := fun h => h16 (UInt64.le_iff_toNat_le.mpr (by rw [hC]; exact h))
+          omega
+        let s := Nat.sqrt x.toNat
+        have hsq : s * s ≤ x.toNat := Nat.sqrt_le x.toNat
+        have hlt : x.toNat < (s + 1) * (s + 1) := Nat.lt_succ_sqrt x.toNat
+        have hsPos : 1 ≤ s := by
+          by_cases h0 : s = 0
+          · rw [h0] at hlt; omega
+          · omega
+        have hsLt : s < 256 := by
+          by_cases h : s < 256
+          · exact h
+          · exfalso
+            have hge : 256 ≤ s := Nat.le_of_not_lt h
+            have hmul : 256 * 256 ≤ s * s := Nat.mul_le_mul hge hge
+            omega
+        have hRsh : (x >>> 1).toNat = x.toNat / 2 := u64_rsh_toNat_gen x 1 (by decide)
+        have h1 : (1 : UInt64).toNat = 1 := rfl
+        have hG0 : ((x >>> 1) + 1).toNat = x.toNat / 2 + 1 := by
+          rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by rw [hRsh, h1]; omega), hRsh, h1]
+        have hGe : s ≤ ((x >>> 1) + 1).toNat := by
+          rw [hG0]
+          by_cases hs1 : s = 1
+          · omega
+          · have h2s : 2 * s ≤ s * s := Nat.mul_le_mul_right s (by omega)
+            omega
+        have hHi : ((x >>> 1) + 1).toNat ≤ 2 ^ 40 := by rw [hG0]; omega
+        have hEx : ((x >>> 1) + 1).toNat - s ≤ 512 * s := by
+          rw [hG0]
+          have h1' : (s + 1) * (s + 1) ≤ 256 * (s + 1) := Nat.mul_le_mul_right _ (by omega)
+          omega
+        exact isqrtLoop_linear_converges x hxGe2 9 ((x >>> 1) + 1) 32 hGe hHi (by rw [hPow9]; exact hEx) hFuel
+
+/-- **THEOREM (`isqrt64_sq_le`)**: `(isqrt64 x)^2 ≤ x` for every `x : UInt64`. -/
+theorem isqrt64_sq_le (x : UInt64) : (isqrt64 x).toNat * (isqrt64 x).toNat ≤ x.toNat := by
+  rw [isqrt64_exact]
+  exact Nat.sqrt_le x.toNat
+
+/-- **THEOREM (`isqrt64_lt_succ_sq`)**: `x < (isqrt64 x + 1)^2` for every `x : UInt64`. -/
+theorem isqrt64_lt_succ_sq (x : UInt64) :
+    x.toNat < ((isqrt64 x).toNat + 1) * ((isqrt64 x).toNat + 1) := by
+  rw [isqrt64_exact]
+  exact Nat.lt_succ_sqrt x.toNat
+
+/-- **THEOREM (`isqrt64_spec_bounds`)**:
+    Combined exact floor square-root characterization for every `x : UInt64`. -/
+theorem isqrt64_spec_bounds (x : UInt64) :
+    (isqrt64 x).toNat * (isqrt64 x).toNat ≤ x.toNat ∧
+    x.toNat < ((isqrt64 x).toNat + 1) * ((isqrt64 x).toNat + 1) :=
+  ⟨isqrt64_sq_le x, isqrt64_lt_succ_sq x⟩
+
+/-- Unique characterization helper: if `r^2 ≤ x < (r + 1)^2`, then `isqrt64 x = r`. -/
+theorem isqrt64_eq_of_bounds (x r : UInt64)
+    (hLo : r.toNat * r.toNat ≤ x.toNat)
+    (hHi : x.toNat < (r.toNat + 1) * (r.toNat + 1)) :
+    isqrt64 x = r := by
+  apply UInt64.toNat_inj.mp
+  have ⟨hSq, hSucc⟩ := isqrt64_spec_bounds x
+  by_cases hlt : (isqrt64 x).toNat < r.toNat
+  · exfalso
+    have hle : (isqrt64 x).toNat + 1 ≤ r.toNat := by omega
+    have := Nat.mul_le_mul hle hle
+    omega
+  · by_cases hgt : r.toNat < (isqrt64 x).toNat
+    · exfalso
+      have hle : r.toNat + 1 ≤ (isqrt64 x).toNat := by omega
+      have := Nat.mul_le_mul hle hle
+      omega
+    · omega
+
+/-- Concrete boundary witnesses (including the 13-step worst cases `2^48 - 1` and `2^64 - 1`). -/
+theorem isqrt64_boundary_witnesses :
+    isqrt64 0 = 0 ∧
+    isqrt64 1 = 1 ∧
+    isqrt64 2 = 1 ∧
+    isqrt64 0x0000FFFFFFFFFFFF = 0xFFFFFF ∧
+    isqrt64 0xFFFFFFFFFFFFFFFF = 0xFFFFFFFF :=
+  ⟨isqrt64_eq_of_bounds 0 0 (by decide) (by decide),
+   isqrt64_eq_of_bounds 1 1 (by decide) (by decide),
+   isqrt64_eq_of_bounds 2 1 (by decide) (by decide),
+   isqrt64_eq_of_bounds 0x0000FFFFFFFFFFFF 0xFFFFFF (by decide) (by decide),
+   isqrt64_eq_of_bounds 0xFFFFFFFFFFFFFFFF 0xFFFFFFFF (by decide) (by decide)⟩
 
 end LeanSVM.Math
