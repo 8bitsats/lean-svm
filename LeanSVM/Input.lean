@@ -771,9 +771,81 @@ theorem Input.parseStrict8_sound (input : Ptr) (dupErr : UInt64) (s s' : SvmStat
   SolanaM.require (sum >= a) Err.arithmeticOverflow
   return sum
 
-/-- Checked `UInt64` subtraction: fails with `Err.insufficientFunds` (or custom error) on underflow. -/
+/-- Checked `UInt64` subtraction: fails with `Err.arithmeticOverflow` (or custom error) on underflow. -/
 @[inline] def checkedSub64 (a b : UInt64) (errCode : UInt64 := Err.arithmeticOverflow) : SolanaM UInt64 := do
   SolanaM.require (a >= b) errCode
   return a - b
+
+/-- Checked `UInt64` multiplication: fails with `Err.arithmeticOverflow` on 64-bit overflow. -/
+@[inline] def checkedMul64 (a b : UInt64) : SolanaM UInt64 := do
+  if a == 0 then
+    return 0
+  else
+    let prod := a * b
+    SolanaM.require (prod / a == b) Err.arithmeticOverflow
+    return prod
+
+/-! ### Ergonomic Account, Pubkey, In-Place Arithmetic & Clock Helpers -/
+
+/-- Require that `acc` signed the transaction (`[acc + 1] != 0`), else fail with `err`. -/
+@[inline] def AccountView.requireSigner (acc : AccountView)
+    (err : UInt64 := Err.missingRequiredSignature) : SolanaM Unit := do
+  let ok ← AccountView.isSigner acc
+  SolanaM.require ok err
+
+/-- Require that `acc` is writable (`[acc + 2] != 0`), else fail with `err`. -/
+@[inline] def AccountView.requireWritable (acc : AccountView)
+    (err : UInt64 := Err.invalidAccountData) : SolanaM Unit := do
+  let ok ← AccountView.isWritable acc
+  SolanaM.require ok err
+
+/-- Top-level alias for `AccountView.requireSigner`. -/
+@[inline] def requireSigner (acc : AccountView)
+    (err : UInt64 := Err.missingRequiredSignature) : SolanaM Unit :=
+  AccountView.requireSigner acc err
+
+/-- Top-level alias for `AccountView.requireWritable`. -/
+@[inline] def requireWritable (acc : AccountView)
+    (err : UInt64 := Err.invalidAccountData) : SolanaM Unit :=
+  AccountView.requireWritable acc err
+
+/-- Top-level alias for `AccountView.requireNonDup`. -/
+@[inline] def requireNonDup (acc : AccountView)
+    (err : UInt64 := Err.invalidAccountData) : SolanaM Unit :=
+  AccountView.requireNonDup acc err
+
+/-- Require that two 32-byte Pubkeys at `p1` and `p2` are equal, else fail with `err`. -/
+@[inline] def requireKeyEq (p1 p2 : Ptr)
+    (err : UInt64 := Err.invalidAccountData) : SolanaM Unit := do
+  let eq ← pubkeyEq p1 p2
+  SolanaM.require eq err
+
+/-- Require that two 32-byte Pubkeys at `p1` and `p2` are distinct, else fail with `err`. -/
+@[inline] def requireKeyNe (p1 p2 : Ptr)
+    (err : UInt64 := Err.invalidAccountData) : SolanaM Unit := do
+  let eq ← pubkeyEq p1 p2
+  SolanaM.require (!eq) err
+
+/-- Overflow-checked in-place `UInt64` addition at `ptr + off`; returns the updated value. -/
+@[inline] def addU64At (ptr : Ptr) (off : UInt64) (delta : UInt64) : SolanaM UInt64 := do
+  let cur ← loadU64 ptr off
+  let nxt ← checkedAdd64 cur delta
+  storeU64 ptr off nxt
+  return nxt
+
+/-- Underflow-checked in-place `UInt64` subtraction at `ptr + off`; returns the updated value. -/
+@[inline] def subU64At (ptr : Ptr) (off : UInt64) (delta : UInt64)
+    (errCode : UInt64 := Err.arithmeticOverflow) : SolanaM UInt64 := do
+  let cur ← loadU64 ptr off
+  let nxt ← checkedSub64 cur delta errCode
+  storeU64 ptr off nxt
+  return nxt
+
+/-- Read the current Solana `Clock.slot` via `sol_get_clock_sysvar` into a 40-byte stack scratch buffer. -/
+@[inline] def getClockSlot : SolanaM UInt64 := do
+  let buf ← stackAlloc 40
+  let rc ← getClock buf
+  SolanaM.require (rc == 0) Err.unsupportedSysvar
+  rawLoadU64 buf
 
 end LeanSVM

@@ -4,6 +4,7 @@ import LeanSVM.Runtime
 import LeanSVM.Input
 import LeanSVM.Math
 import LeanSVM.CPI
+import LeanSVM.Verify
 import LeanSVM.SBPF.ISA
 import LeanSVM.SBPF.Peephole
 import LeanSVM.SBPF.ELF
