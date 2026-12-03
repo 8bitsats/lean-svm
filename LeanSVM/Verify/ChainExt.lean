@@ -174,12 +174,19 @@ def isProgInv (progId : Pubkey) (mem : UInt64 → UInt8) (inv : CpiInvocation) :
     1. **Canonical SPL Token v1 & System Program:** agrees identically with `defaultCpiHandler`
        (so ALL `defaultCpiHandler_*_ok` specs hold automatically with ZERO assumed SPL laws!).
     2. **Arbitrary External Callees (e.g., custom AMM matchers, third-party protocols):**
-       When `inv` targets any external program (`¬ isSplTokenV1Inv mem inv ∧ ¬ isSystemProgInv mem inv`),
-       `h` may run ANY arbitrary code, constrained ONLY by Agave's runtime isolation:
-       - If `h mem inv = (0, mem')`, every byte outside the writable accounts passed in `inv.infos`
-         whose owner equals the callee `inv.progKeyPtr` is UNCHANGED, and caller stack frames
-         (`< ACC_MEM_LO`) are untouched; and non-reentrant callees (`¬ isProgInv progId mem inv`)
-         cannot modify `progId`-owned account data! -/
+       When `inv` targets any external program (`¬ isSplTokenV1Inv mem inv ∧ ¬ isSystemProgInv mem inv ∧
+       ¬ isProgInv progId mem inv`; note self-CPI `isProgInv progId` is unconstrained because callers
+       like Percolator never self-invoke), `h` may run ANY arbitrary code, constrained ONLY by
+       Agave's exact runtime isolation rules:
+       - Read-only infos (`cpiCalleeIsWritable = false`): **ZERO** mutations (neither data, nor
+         lamports, nor dataLen)!
+       - Writable non-callee-owned infos: **ZERO** data or dataLen mutations; lamports may ONLY
+         increase (cannot debit non-owned accounts).
+       - Writable callee-owned infos (`cpiCalleeIsWritable = true ∧ ownerPtr = progKeyPtr`):
+         may modify own data + realloc (`[dataPtr .. dataPtr + dataLen + 10240)`), own lamports
+         (`lamportsPtr .. +8`), and own dataLen (`lamportsPtr + 8 .. +8` and `infoPtr + 16 .. +8`).
+       - Caller stack frames (`< ACC_MEM_LO`) outside writable callee-owned `infoPtr + 16 .. +8`
+         (the callee `AccountInfo.dataLen` slot inside the CPI scratch frame) are untouched! -/
 def CpiPolicy (progId : Pubkey) (h : VerifyCpiHandler) : Prop :=
   (∀ mem inv, (isSplTokenV1Inv mem inv ∨ isSystemProgInv mem inv) →
     h mem inv = defaultCpiHandler mem inv) ∧
@@ -194,17 +201,218 @@ def CpiPolicy (progId : Pubkey) (h : VerifyCpiHandler) : Prop :=
         memEq32 mem info.ownerPtr inv.progKeyPtr = true →
         ¬ inSpanNat info.dataPtr (info.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat) x) →
       (∀ info ∈ inv.infos,
+        cpiCalleeIsWritable mem inv 0 info = true →
         ¬ inSpan info.lamportsPtr 8 x) →
       (∀ info ∈ inv.infos,
-        ¬ inSpan (info.infoPtr + 16) 8 x) →
-      (∀ info ∈ inv.infos,
-        ¬ inSpan (info.lamportsPtr + 8) 8 x) →
+        cpiCalleeIsWritable mem inv 0 info = true →
+        memEq32 mem info.ownerPtr inv.progKeyPtr = true →
+        ¬ inSpan (info.infoPtr + 16) 8 x ∧ ¬ inSpan (info.lamportsPtr + 8) 8 x) →
       mem' x = mem x) ∧
+    (∀ info ∈ inv.infos,
+      cpiCalleeIsWritable mem inv 0 info = true →
+      memEq32 mem info.ownerPtr inv.progKeyPtr = false →
+      (∀ info' ∈ inv.infos,
+        cpiCalleeIsWritable mem inv 0 info' = true →
+        memEq32 mem info'.ownerPtr inv.progKeyPtr = true →
+        ∀ k : Nat, k < 8 →
+          ¬ inSpanNat info'.dataPtr (info'.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat)
+              (info.lamportsPtr + UInt64.ofNat k)) →
+      (memReadU64 mem info.lamportsPtr).toNat ≤ (memReadU64 mem' info.lamportsPtr).toNat) ∧
     ((∀ info ∈ inv.infos,
         ACC_MEM_LO.toNat ≤ info.lamportsPtr.toNat ∧
-        ACC_MEM_LO.toNat ≤ info.infoPtr.toNat ∧
         ACC_MEM_LO.toNat ≤ info.dataPtr.toNat) →
-      ∀ x : UInt64, x.toNat < ACC_MEM_LO.toNat → mem' x = mem x))
+      ∀ x : UInt64, x.toNat < ACC_MEM_LO.toNat →
+        (∀ info ∈ inv.infos,
+          cpiCalleeIsWritable mem inv 0 info = true →
+          memEq32 mem info.ownerPtr inv.progKeyPtr = true →
+          ¬ inSpan (info.infoPtr + 16) 8 x) →
+        mem' x = mem x))
+
+/-- **Generic Single-Writable-Callee CPI Isolation (Derived Directly from `CpiPolicy`!)**:
+    For ANY CPI invocation under `CpiPolicy progId h` targeting a non-SPL, non-System,
+    non-self callee where ONLY `info0` is writable (and all other passed infos are read-only),
+    EVERY byte outside `info0`'s own `[lamports, dataLen, data + realloc)` region and
+    `info0.infoPtr + 16 .. +24` is unconditionally preserved (`mem' x = mem x`)! -/
+theorem cpiPolicy_single_writable_isolation {progId : Pubkey} {h : VerifyCpiHandler}
+    (hp : CpiPolicy progId h)
+    {mem mem' : UInt64 → UInt8} {inv : CpiInvocation} {info0 : CpiAccountInfo}
+    (hNotSpl : ¬ isSplTokenV1Inv mem inv)
+    (hNotSys : ¬ isSystemProgInv mem inv)
+    (hNotSelf : ¬ isProgInv progId mem inv)
+    (hOnlyWrt : ∀ info ∈ inv.infos, cpiCalleeIsWritable mem inv 0 info = true → info = info0)
+    (hOk : h mem inv = (0, mem')) :
+    ∀ x : UInt64,
+      ¬ inSpanNat info0.dataPtr (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat) x →
+      ¬ inSpan info0.lamportsPtr 8 x →
+      ¬ inSpan (info0.lamportsPtr + 8) 8 x →
+      ¬ inSpan (info0.infoPtr + 16) 8 x →
+      mem' x = mem x := by
+  intro x hND hNL hNDL hNI
+  have hMain := (hp.2 mem mem' inv hNotSpl hNotSys hNotSelf hOk).1
+  exact hMain x
+    (fun info hIn hW _ => by rw [hOnlyWrt info hIn hW]; exact hND)
+    (fun info hIn hW => by rw [hOnlyWrt info hIn hW]; exact hNL)
+    (fun info hIn hW _ => by rw [hOnlyWrt info hIn hW]; exact ⟨hNI, hNDL⟩)
+
+/-- **Concrete 0-Hypothesis Succeeding External CPI Handler (`mkSingleWritableWriterCpi`)**:
+    Delegates SPL Token v1 & System Program calls to `defaultCpiHandler`, and for any external
+    callee whose first info `info0` is writable and owned by the callee (`memEq32 ownerPtr progKeyPtr`),
+    writes a concrete `UInt64` value `val` at `info0.dataPtr + off` (within `info0.dataLen`) and
+    returns `(0, mem')`! Proves `CpiPolicy` is 100% NON-VACUOUS for succeeding external callees! -/
+def mkSingleWritableWriterCpi (off val : UInt64) : VerifyCpiHandler := fun mem inv =>
+  if memIsZero32 mem inv.progKeyPtr then defaultCpiHandler mem inv
+  else if (memReadU64 mem inv.progKeyPtr == CPI.TOKEN_PROG_W0 &&
+           memReadU64 mem (inv.progKeyPtr + 8) == CPI.TOKEN_PROG_W1 &&
+           memReadU64 mem (inv.progKeyPtr + 16) == CPI.TOKEN_PROG_W2 &&
+           memReadU64 mem (inv.progKeyPtr + 24) == CPI.TOKEN_PROG_W3) then defaultCpiHandler mem inv
+  else
+    match inv.infos with
+    | info0 :: _ =>
+      if cpiCalleeIsWritable mem inv 0 info0 &&
+         memEq32 mem info0.ownerPtr inv.progKeyPtr &&
+         decide (info0.dataPtr.toNat + off.toNat + 8 ≤ info0.dataPtr.toNat + info0.dataLen.toNat) &&
+         decide (info0.dataPtr.toNat + info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat < 2 ^ 64) then
+        (0, memWriteU64 mem (info0.dataPtr + off) val)
+      else (1, mem)
+    | [] => (1, mem)
+
+private theorem memWriteU64_eq_of_not_inSpanNat (mem : UInt64 → UInt8) (base off val x : UInt64)
+    (len : Nat)
+    (hFit : base.toNat + off.toNat + 8 ≤ base.toNat + len)
+    (hNW : base.toNat + len < 2 ^ 64)
+    (hOut : ¬ inSpanNat base len x) :
+    memWriteU64 mem (base + off) val x = mem x := by
+  have hbo : (base + off).toNat = base.toNat + off.toNat := u64_add_toNat_noWrap (by omega)
+  have hNe : ∀ k : Nat, k < 8 → x ≠ base + off + UInt64.ofNat k := fun k hk heq => by
+    apply hOut; unfold inSpanNat
+    have hpk : (base + off + UInt64.ofNat k).toNat = base.toNat + off.toNat + k := by
+      rw [u64_add_ofNat_toNat_noWrap (by rw [hbo]; omega), hbo]
+    rw [heq, hpk]; omega
+  unfold memWriteU64 memWriteU8
+  have h0 : x ≠ base + off := by simpa [u64_add_0] using hNe 0 (by decide)
+  have h1 : x ≠ base + off + 1 := hNe 1 (by decide)
+  have h2 : x ≠ base + off + 2 := hNe 2 (by decide)
+  have h3 : x ≠ base + off + 3 := hNe 3 (by decide)
+  have h4 : x ≠ base + off + 4 := hNe 4 (by decide)
+  have h5 : x ≠ base + off + 5 := hNe 5 (by decide)
+  have h6 : x ≠ base + off + 6 := hNe 6 (by decide)
+  have h7 : x ≠ base + off + 7 := hNe 7 (by decide)
+  simp [h0, h1, h2, h3, h4, h5, h6, h7]
+
+/-- **0-Hypothesis Non-Vacuity Theorem**: `mkSingleWritableWriterCpi` satisfies `CpiPolicy progId`! -/
+theorem mkSingleWritableWriterCpi_satisfies_cpiPolicy (progId : Pubkey) (off val : UInt64) :
+    CpiPolicy progId (mkSingleWritableWriterCpi off val) := by
+  constructor
+  · intro mem inv hSysOrSpl
+    unfold mkSingleWritableWriterCpi
+    rcases hSysOrSpl with hSpl | hSys
+    · by_cases hz : memIsZero32 mem inv.progKeyPtr = true
+      · simp [hz]
+      · have ht : (memReadU64 mem inv.progKeyPtr == CPI.TOKEN_PROG_W0 &&
+            memReadU64 mem (inv.progKeyPtr + 8) == CPI.TOKEN_PROG_W1 &&
+            memReadU64 mem (inv.progKeyPtr + 16) == CPI.TOKEN_PROG_W2 &&
+            memReadU64 mem (inv.progKeyPtr + 24) == CPI.TOKEN_PROG_W3) = true := by
+          simp [isSplTokenV1Inv] at hSpl; simp [hSpl]
+        simp [hz, ht]
+    · unfold isSystemProgInv at hSys; simp [hSys]
+  · intro mem mem' inv hNotSpl hNotSys _ hOk
+    unfold mkSingleWritableWriterCpi at hOk
+    have hSysF : memIsZero32 mem inv.progKeyPtr = false := by
+      cases hz : memIsZero32 mem inv.progKeyPtr
+      · rfl
+      · exact absurd hz hNotSys
+    have hTokF : (memReadU64 mem inv.progKeyPtr == CPI.TOKEN_PROG_W0 &&
+        memReadU64 mem (inv.progKeyPtr + 8) == CPI.TOKEN_PROG_W1 &&
+        memReadU64 mem (inv.progKeyPtr + 16) == CPI.TOKEN_PROG_W2 &&
+        memReadU64 mem (inv.progKeyPtr + 24) == CPI.TOKEN_PROG_W3) = false := by
+      cases ht : (memReadU64 mem inv.progKeyPtr == CPI.TOKEN_PROG_W0 &&
+          memReadU64 mem (inv.progKeyPtr + 8) == CPI.TOKEN_PROG_W1 &&
+          memReadU64 mem (inv.progKeyPtr + 16) == CPI.TOKEN_PROG_W2 &&
+          memReadU64 mem (inv.progKeyPtr + 24) == CPI.TOKEN_PROG_W3)
+      · rfl
+      · exfalso; apply hNotSpl; simp only [Bool.and_eq_true, beq_iff_eq] at ht
+        exact ⟨ht.1.1.1, ht.1.1.2, ht.1.2, ht.2⟩
+    simp only [hSysF, hTokF, Bool.false_eq_true, ↓reduceIte] at hOk
+    cases hInfos : inv.infos with
+    | nil => rw [hInfos] at hOk; cases hOk
+    | cons info0 rest =>
+      rw [hInfos] at hOk
+      by_cases hCond : (cpiCalleeIsWritable mem inv 0 info0 &&
+          memEq32 mem info0.ownerPtr inv.progKeyPtr &&
+          decide (info0.dataPtr.toNat + off.toNat + 8 ≤ info0.dataPtr.toNat + info0.dataLen.toNat) &&
+          decide (info0.dataPtr.toNat + info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat < 2 ^ 64)) = true
+      · simp only [hCond, ↓reduceIte, Prod.mk.injEq] at hOk
+        obtain ⟨_, rfl⟩ := hOk
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+        obtain ⟨⟨⟨hW0, hO0⟩, hFit⟩, hNW⟩ := hCond
+        have hIn0 : info0 ∈ info0 :: rest := List.mem_cons_self
+        have hFit' : info0.dataPtr.toNat + off.toNat + 8 ≤
+            info0.dataPtr.toNat + (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat) :=
+          Nat.le_trans hFit (Nat.add_le_add_left (Nat.le_add_right _ _) _)
+        have hNW' : info0.dataPtr.toNat + (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat) < 2 ^ 64 := by
+          rw [← Nat.add_assoc]; exact hNW
+        refine ⟨fun x hND _ _ => ?_, fun info _ _ _ hDisj => ?_, fun hAccLo x hxLt _ => ?_⟩
+        · exact memWriteU64_eq_of_not_inSpanNat mem info0.dataPtr off val x
+            (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat)
+            hFit' hNW' (hND info0 hIn0 hW0 hO0)
+        · have hB : ∀ k : Nat, k < 8 →
+              memWriteU64 mem (info0.dataPtr + off) val (info.lamportsPtr + UInt64.ofNat k) =
+                mem (info.lamportsPtr + UInt64.ofNat k) := fun k hk =>
+            memWriteU64_eq_of_not_inSpanNat mem info0.dataPtr off val (info.lamportsPtr + UInt64.ofNat k)
+              (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat)
+              hFit' hNW' (hDisj info0 hIn0 hW0 hO0 k hk)
+          have h0 : memWriteU64 mem (info0.dataPtr + off) val info.lamportsPtr = mem info.lamportsPtr := by
+            simpa [u64_add_0] using hB 0 (by decide)
+          have h1 : memWriteU64 mem (info0.dataPtr + off) val (info.lamportsPtr + 1) = mem (info.lamportsPtr + 1) := hB 1 (by decide)
+          have h2 : memWriteU64 mem (info0.dataPtr + off) val (info.lamportsPtr + 2) = mem (info.lamportsPtr + 2) := hB 2 (by decide)
+          have h3 : memWriteU64 mem (info0.dataPtr + off) val (info.lamportsPtr + 3) = mem (info.lamportsPtr + 3) := hB 3 (by decide)
+          have h4 : memWriteU64 mem (info0.dataPtr + off) val (info.lamportsPtr + 4) = mem (info.lamportsPtr + 4) := hB 4 (by decide)
+          have h5 : memWriteU64 mem (info0.dataPtr + off) val (info.lamportsPtr + 4 + 1) = mem (info.lamportsPtr + 4 + 1) := by
+            rw [u64_add_assoc]; exact hB 5 (by decide)
+          have h6 : memWriteU64 mem (info0.dataPtr + off) val (info.lamportsPtr + 4 + 2) = mem (info.lamportsPtr + 4 + 2) := by
+            rw [u64_add_assoc]; exact hB 6 (by decide)
+          have h7 : memWriteU64 mem (info0.dataPtr + off) val (info.lamportsPtr + 4 + 3) = mem (info.lamportsPtr + 4 + 3) := by
+            rw [u64_add_assoc]; exact hB 7 (by decide)
+          have hEq : memReadU64 (memWriteU64 mem (info0.dataPtr + off) val) info.lamportsPtr =
+              memReadU64 mem info.lamportsPtr := by
+            unfold memReadU64 memReadU32; rw [h0, h1, h2, h3, h4, h5, h6, h7]
+          rw [hEq]; exact Nat.le_refl _
+        · exact memWriteU64_eq_of_not_inSpanNat mem info0.dataPtr off val x
+            (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat)
+            hFit' hNW' (fun hin => by
+              have hLo0 := (hAccLo info0 hIn0).2
+              unfold inSpanNat at hin; omega)
+      · simp only [hCond, Bool.false_eq_true, ↓reduceIte] at hOk; cases hOk
+
+/-- **0-Hypothesis Succeeding External CPI Witness**:
+    When `inv` targets a non-System, non-SPL external callee with writable callee-owned `info0`
+    and in-bounds `off`, `mkSingleWritableWriterCpi off val` SUCCEEDS (`ret = 0`) and writes `val`! -/
+theorem mkSingleWritableWriterCpi_succeeds (off val : UInt64)
+    (mem : UInt64 → UInt8) (inv : CpiInvocation) (info0 : CpiAccountInfo) (rest : List CpiAccountInfo)
+    (hNotSpl : ¬ isSplTokenV1Inv mem inv) (hNotSys : ¬ isSystemProgInv mem inv)
+    (hInfos : inv.infos = info0 :: rest)
+    (hW0 : cpiCalleeIsWritable mem inv 0 info0 = true)
+    (hO0 : memEq32 mem info0.ownerPtr inv.progKeyPtr = true)
+    (hFit : info0.dataPtr.toNat + off.toNat + 8 ≤ info0.dataPtr.toNat + info0.dataLen.toNat)
+    (hNW : info0.dataPtr.toNat + info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat < 2 ^ 64) :
+    mkSingleWritableWriterCpi off val mem inv = (0, memWriteU64 mem (info0.dataPtr + off) val) := by
+  unfold mkSingleWritableWriterCpi
+  have hSysF : memIsZero32 mem inv.progKeyPtr = false := by
+    cases hz : memIsZero32 mem inv.progKeyPtr
+    · rfl
+    · exact absurd hz hNotSys
+  have hTokF : (memReadU64 mem inv.progKeyPtr == CPI.TOKEN_PROG_W0 &&
+      memReadU64 mem (inv.progKeyPtr + 8) == CPI.TOKEN_PROG_W1 &&
+      memReadU64 mem (inv.progKeyPtr + 16) == CPI.TOKEN_PROG_W2 &&
+      memReadU64 mem (inv.progKeyPtr + 24) == CPI.TOKEN_PROG_W3) = false := by
+    cases ht : (memReadU64 mem inv.progKeyPtr == CPI.TOKEN_PROG_W0 &&
+        memReadU64 mem (inv.progKeyPtr + 8) == CPI.TOKEN_PROG_W1 &&
+        memReadU64 mem (inv.progKeyPtr + 16) == CPI.TOKEN_PROG_W2 &&
+        memReadU64 mem (inv.progKeyPtr + 24) == CPI.TOKEN_PROG_W3)
+    · rfl
+    · exfalso; apply hNotSpl; simp only [Bool.and_eq_true, beq_iff_eq] at ht
+      exact ⟨ht.1.1.1, ht.1.1.2, ht.1.2, ht.2⟩
+  simp [hSysF, hTokF, hInfos, hW0, hO0, hFit, hNW]
 
 /-- `defaultCpiHandler` trivially satisfies `CpiPolicy progId` (it rejects external callees with `err ≠ 0`). -/
 theorem defaultCpiHandler_satisfies_cpiPolicy (progId : Pubkey) :
