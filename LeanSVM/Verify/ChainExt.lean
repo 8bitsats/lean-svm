@@ -3,7 +3,7 @@
   High-leverage Account-Database `Chain` extensions & generic step-to-trace lifts:
     1. `byteArrayReadU16`, `ValidSerializedInput.parseIxOnly_valid`, and `commitTx`
        slot characterization (`commitTx_accts_cases`, `readChainAcctFromSlot_byte`, `readChainAcctFromSlot_size`).
-    2. `CpiPolicy (progId : Pubkey) (h : CpiHandler) : Prop`:
+    2. `CpiPolicy (progId : Pubkey) (h : VerifyCpiHandler) : Prop`:
        - Agrees identically with `defaultCpiHandler` on SPL Token v1 & System Program calls.
        - For ANY external callee (e.g., custom AMM matchers, third-party protocols), enforces
          Agave's real CPI isolation (caller frame preserved, foreign/non-writable/caller-owned
@@ -38,8 +38,8 @@ namespace LeanSVM.Verify
 def byteArrayReadU16 (ba : ByteArray) (off : Nat) : UInt16 :=
   (byteArrayRead ba off).toUInt16 ||| ((byteArrayRead ba (off + 1)).toUInt16 <<< 8)
 
-/-- Type alias for `SvmState.cpiHandler`. -/
-abbrev CpiHandler := (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8)
+/-- Type alias for `SvmState.cpiHandler` (collision-free with downstream `CpiHandler` aliases). -/
+abbrev VerifyCpiHandler := (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8)
 
 /-- Under `ValidSerializedInput`, `Input.parseIxOnly` succeeds with exact `(n, acc0, ixSlice, progId)`. -/
 theorem ValidSerializedInput.parseIxOnly_valid {s : SvmState} {input : Ptr}
@@ -180,7 +180,7 @@ def isProgInv (progId : Pubkey) (mem : UInt64 → UInt8) (inv : CpiInvocation) :
          whose owner equals the callee `inv.progKeyPtr` is UNCHANGED, and caller stack frames
          (`< ACC_MEM_LO`) are untouched; and non-reentrant callees (`¬ isProgInv progId mem inv`)
          cannot modify `progId`-owned account data! -/
-def CpiPolicy (progId : Pubkey) (h : CpiHandler) : Prop :=
+def CpiPolicy (progId : Pubkey) (h : VerifyCpiHandler) : Prop :=
   (∀ mem inv, (isSplTokenV1Inv mem inv ∨ isSystemProgInv mem inv) →
     h mem inv = defaultCpiHandler mem inv) ∧
   (∀ mem mem' inv,
@@ -238,7 +238,7 @@ theorem defaultCpiHandler_satisfies_cpiPolicy (progId : Pubkey) :
   cases hOk
 
 /-- Lift SPL Token v1 `TransferChecked` directly to ANY `CpiPolicy progId h`! -/
-theorem cpiPolicy_splTransferChecked_ok {progId : Pubkey} {h : CpiHandler}
+theorem cpiPolicy_splTransferChecked_ok {progId : Pubkey} {h : VerifyCpiHandler}
     (hp : CpiPolicy progId h)
     (mem mem' : UInt64 → UInt8) (inv : CpiInvocation)
     (hProg : isSplTokenV1Inv mem inv)
@@ -247,7 +247,7 @@ theorem cpiPolicy_splTransferChecked_ok {progId : Pubkey} {h : CpiHandler}
   rw [← hp.1 mem inv (Or.inl hProg)]; exact hOk
 
 /-- Lift SPL Token v1 `InitializeAccount3` directly to ANY `CpiPolicy progId h`! -/
-theorem cpiPolicy_splInitializeAccount3_ok {progId : Pubkey} {h : CpiHandler}
+theorem cpiPolicy_splInitializeAccount3_ok {progId : Pubkey} {h : VerifyCpiHandler}
     (hp : CpiPolicy progId h)
     (mem mem' : UInt64 → UInt8) (inv : CpiInvocation)
     (hProg : isSplTokenV1Inv mem inv)
@@ -260,7 +260,7 @@ theorem cpiPolicy_splInitializeAccount3_ok {progId : Pubkey} {h : CpiHandler}
 /-- Serialize transaction `(c, metas, signers, ix)` with an explicit `CpiPolicy`-compliant
     CPI handler `hCpi`. When `hCpi = defaultCpiHandler`, identical to `serializeTx`. -/
 def serializeTxWithCpi (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey)
-    (ix : ByteArray) (progId : Pubkey) (hCpi : CpiHandler) : SvmState :=
+    (ix : ByteArray) (progId : Pubkey) (hCpi : VerifyCpiHandler) : SvmState :=
   { serializeTx c metas signers ix progId with cpiHandler := hCpi }
 
 theorem serializeTxWithCpi_default (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey)
@@ -275,7 +275,7 @@ theorem serializeTxWithCpi_default (c : Chain) (metas : List TxAccMeta) (signers
 /-- Execute one transaction against `entrypoint` with CPI handler `hCpi`, committing writable
     accounts on `.ok () sPost` and reverting atomically on `.err`. -/
 def executeChainTxnWithCpi (c : Chain) (progId : Pubkey) (entrypoint : Ptr → SolanaM Unit)
-    (metas : List TxAccMeta) (signers : List Pubkey) (ix : ByteArray) (hCpi : CpiHandler) : Chain :=
+    (metas : List TxAccMeta) (signers : List Pubkey) (ix : ByteArray) (hCpi : VerifyCpiHandler) : Chain :=
   let sPre := serializeTxWithCpi c metas signers ix progId hCpi
   match entrypoint ACC_MEM_LO sPre with
   | .ok () sPost => commitTx c metas signers sPost
@@ -291,7 +291,7 @@ theorem executeChainTxnWithCpi_default (c : Chain) (progId : Pubkey) (entrypoint
 
 theorem executeChainTxnWithCpi_preserves {progId : Pubkey} {entrypoint : Ptr → SolanaM Unit}
     {Inv : Chain → Prop} {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
-    {ix : ByteArray} {hCpi : CpiHandler}
+    {ix : ByteArray} {hCpi : VerifyCpiHandler}
     (hInv : Inv c)
     (hOk : ∀ sPost, entrypoint ACC_MEM_LO (serializeTxWithCpi c metas signers ix progId hCpi) = .ok () sPost →
       Inv (commitTx c metas signers sPost)) :
@@ -325,13 +325,13 @@ inductive ExtendedChainStep (progId : Pubkey) (entrypoint : Ptr → SolanaM Unit
     (allowedSigners : Pubkey → Prop) (allowedInboundPdas : Pubkey → Prop) :
     Chain → Chain → Prop where
   | targetTx (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey) (ix : ByteArray)
-      (hCpi : CpiHandler)
+      (hCpi : VerifyCpiHandler)
       (hPol  : CpiPolicy progId hCpi)
       (hSign : ∀ k ∈ signers, allowedSigners k ∧ ¬ isOffCurve k) :
       ExtendedChainStep progId entrypoint isOffCurve isProgPda allowedSigners allowedInboundPdas
         c (executeChainTxnWithCpi c progId entrypoint metas signers ix hCpi)
   | inboundCpi (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey) (ix : ByteArray)
-      (hCpi : CpiHandler)
+      (hCpi : VerifyCpiHandler)
       (hPol  : CpiPolicy progId hCpi)
       (hSign : ExtendedSignerOk isOffCurve allowedSigners allowedInboundPdas signers) :
       ExtendedChainStep progId entrypoint isOffCurve isProgPda allowedSigners allowedInboundPdas
@@ -536,21 +536,21 @@ theorem signerGatedField_preserved_over_extendedChainTrace
         by rw [hMetricLamIndep a lam']; exact hLe⟩)
     hTr hInit
 
-/-! ### 5. Generic `CpiFreeSpec` Combinator Library (Reusable Across All Programs) -/
+/-! ### 5. Generic `CpiHandlerFreeSpec` Combinator Library (Reusable Across All Programs) -/
 
-/-- A `SolanaM` computation is `CpiFree` if its `.ok` behavior is invariant under replacing
+/-- A `SolanaM` computation is `CpiHandlerFree` if its `.ok` behavior is invariant under replacing
     `s.cpiHandler` with any other handler `h2`. -/
-def CpiFree {α : Type} (m : SolanaM α) : Prop :=
-  ∀ (h2 : CpiHandler) (s s' : SvmState) (a : α),
+def CpiHandlerFree {α : Type} (m : SolanaM α) : Prop :=
+  ∀ (h2 : VerifyCpiHandler) (s s' : SvmState) (a : α),
     m s = .ok a s' → m { s with cpiHandler := h2 } = .ok a { s' with cpiHandler := h2 }
 
 /-- Unified specification for CPI-free `SolanaM` computations:
-    1. `CpiFree m` (invariant under arbitrary `cpiHandler` swap),
+    1. `CpiHandlerFree m` (invariant under arbitrary `cpiHandler` swap),
     2. `s'.cpiHandler = s.cpiHandler`, `s'.callerProgramId = s.callerProgramId`,
     3. `s'.stackSp ≤ s.stackSp ≤ s'.stackSp + d` (exact stack drop bound `d`),
     4. Every byte `x ≥ ACC_MEM_LO` outside `R` is untouched. -/
-def CpiFreeSpec (R : UInt64 → Prop) (d : Nat) {α : Type} (m : SolanaM α) : Prop :=
-  CpiFree m ∧
+def CpiHandlerFreeSpec (R : UInt64 → Prop) (d : Nat) {α : Type} (m : SolanaM α) : Prop :=
+  CpiHandlerFree m ∧
   ∀ s a s', d ≤ s.stackSp.toNat → s.stackSp.toNat ≤ STACK_MEM_HI.toNat → m s = .ok a s' →
     s'.cpiHandler = s.cpiHandler ∧
     s'.callerProgramId = s.callerProgramId ∧
@@ -558,36 +558,36 @@ def CpiFreeSpec (R : UInt64 → Prop) (d : Nat) {α : Type} (m : SolanaM α) : P
     s.stackSp.toNat ≤ s'.stackSp.toNat + d ∧
     (∀ x : UInt64, ACC_MEM_LO.toNat ≤ x.toNat → ¬ R x → s'.mem x = s.mem x)
 
-theorem CpiFreeSpec.mono {R1 R2 : UInt64 → Prop} {d1 d2 : Nat} {α : Type} {m : SolanaM α}
-    (hm : CpiFreeSpec R1 d1 m) (hR : ∀ x, R1 x → R2 x) (hd : d1 ≤ d2) :
-    CpiFreeSpec R2 d2 m :=
+theorem CpiHandlerFreeSpec.mono {R1 R2 : UInt64 → Prop} {d1 d2 : Nat} {α : Type} {m : SolanaM α}
+    (hm : CpiHandlerFreeSpec R1 d1 m) (hR : ∀ x, R1 x → R2 x) (hd : d1 ≤ d2) :
+    CpiHandlerFreeSpec R2 d2 m :=
   ⟨hm.1, fun s a s' hLo hHi hOk =>
     let ⟨hC, hP, hLe, hDrop, hM⟩ := hm.2 s a s' (Nat.le_trans hd hLo) hHi hOk
     ⟨hC, hP, hLe, Nat.le_trans hDrop (Nat.add_le_add_left hd _),
       fun x hx hNot => hM x hx (fun h1 => hNot (hR x h1))⟩⟩
 
-theorem CpiFreeSpec.pure {R : UInt64 → Prop} {α : Type} (v : α) :
-    CpiFreeSpec R 0 (Pure.pure v) :=
+theorem CpiHandlerFreeSpec.pure {R : UInt64 → Prop} {α : Type} (v : α) :
+    CpiHandlerFreeSpec R 0 (Pure.pure v) :=
   ⟨(fun _ _ _ _ h => by cases h; rfl),
    (fun _ _ _ _ _ h => by cases h; exact ⟨rfl, rfl, Nat.le_refl _, Nat.le_refl _, fun _ _ _ => rfl⟩)⟩
 
-theorem CpiFreeSpec.fail {R : UInt64 → Prop} {α : Type} (e : UInt64) :
-    CpiFreeSpec R 0 (SolanaM.fail e : SolanaM α) :=
+theorem CpiHandlerFreeSpec.fail {R : UInt64 → Prop} {α : Type} (e : UInt64) :
+    CpiHandlerFreeSpec R 0 (SolanaM.fail e : SolanaM α) :=
   ⟨(fun _ _ _ _ h => by cases h),
    (fun _ _ _ _ _ h => by cases h)⟩
 
-theorem CpiFreeSpec.require {R : UInt64 → Prop} (c : Bool) (e : UInt64) :
-    CpiFreeSpec R 0 (SolanaM.require c e) :=
+theorem CpiHandlerFreeSpec.require {R : UInt64 → Prop} (c : Bool) (e : UInt64) :
+    CpiHandlerFreeSpec R 0 (SolanaM.require c e) :=
   ⟨(fun _ _ _ _ h => by unfold SolanaM.require at h; cases c <;> cases h; rfl),
    (fun _ _ _ _ _ h => by
      unfold SolanaM.require at h; cases c
      · cases h
      · cases h; exact ⟨rfl, rfl, Nat.le_refl _, Nat.le_refl _, fun _ _ _ => rfl⟩)⟩
 
-theorem CpiFreeSpec.bind {R : UInt64 → Prop} {d1 d2 : Nat} {α β : Type}
+theorem CpiHandlerFreeSpec.bind {R : UInt64 → Prop} {d1 d2 : Nat} {α β : Type}
     {m : SolanaM α} {f : α → SolanaM β}
-    (hm : CpiFreeSpec R d1 m) (hf : ∀ a, CpiFreeSpec R d2 (f a)) :
-    CpiFreeSpec R (d1 + d2) (m >>= f) :=
+    (hm : CpiHandlerFreeSpec R d1 m) (hf : ∀ a, CpiHandlerFreeSpec R d2 (f a)) :
+    CpiHandlerFreeSpec R (d1 + d2) (m >>= f) :=
   ⟨(fun h2 s s'' b hOk => by
      rcases (bind_ok_iff m f b s s'').mp hOk with ⟨a, s1, h1, h2'⟩
      exact (bind_ok_iff m f b _ _).mpr ⟨a, { s1 with cpiHandler := h2 }, hm.1 h2 s s1 a h1, (hf a).1 h2 s1 s'' b h2'⟩),
