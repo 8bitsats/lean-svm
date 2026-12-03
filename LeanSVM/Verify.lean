@@ -5,3 +5,6 @@ import LeanSVM.Verify.Footprint
 import LeanSVM.Verify.Layout
 import LeanSVM.Verify.Cpi
 import LeanSVM.Verify.World
+import LeanSVM.Verify.ProRata
+import LeanSVM.Verify.UpgradeAuth
+import LeanSVM.Verify.ChainExt
