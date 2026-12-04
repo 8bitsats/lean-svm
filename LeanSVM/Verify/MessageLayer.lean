@@ -446,7 +446,7 @@ theorem execCompiledIxs_refines_extendedChainTrace
     {isOffCurve : IsOffCurvePda} {isProgPda allowedSigners allowedInboundPdas : Pubkey → Prop}
     {hCpi : VerifyCpiHandler}
     {extExec : Pubkey → Chain → List TxAccMeta → List Pubkey → ByteArray → Option Chain}
-    {msg : SolanaMessage} (hPol : CpiPolicy progId hCpi)
+    {msg : SolanaMessage} (hPol : CpiPolicyAgave progId hCpi)
     (hSign : ∀ k ∈ msgSigners msg, allowedSigners k ∧ ¬ isOffCurve k)
     (hExtSound : ∀ extPid c1 metas signers ixData c2,
       extPid ≠ progId → (∀ k ∈ signers, allowedSigners k ∧ ¬ isOffCurve k) →
@@ -487,10 +487,52 @@ theorem execCompiledIxs_refines_extendedChainTrace
             (hExtSound (ixProgramId msg ix) c (toTxAccMetas msg ix) (msgSigners msg) ix.data c1 hNe hSign hOne)
       exact ExtendedChainTrace.trans (ExtendedChainTrace.single hStep) hRest
 
-/-- **MASTER W1+W3 REFINEMENT THEOREM (`multiIxTx_refines_extendedChainTrace`)**:
-    For ANY `SanitizedTx` under `Ed25519CryptoAssumptions`, BOTH rollback (`c' = c`) AND full
-    success (`c₀ → c₁ → ... → cₘ`) of `execMultiIxTx` refine `ExtendedChainTrace`! -/
+/-- Backwards-compatible `execCompiledIxs_refines_extendedChainTrace` accepting strict `CpiPolicy`. -/
+theorem execCompiledIxs_refines_extendedChainTrace_of_cpiPolicy
+    {progId : Pubkey} {entrypoint : Ptr → SolanaM Unit}
+    {isOffCurve : IsOffCurvePda} {isProgPda allowedSigners allowedInboundPdas : Pubkey → Prop}
+    {hCpi : VerifyCpiHandler}
+    {extExec : Pubkey → Chain → List TxAccMeta → List Pubkey → ByteArray → Option Chain}
+    {msg : SolanaMessage} (hPol : CpiPolicy progId hCpi)
+    (hSign : ∀ k ∈ msgSigners msg, allowedSigners k ∧ ¬ isOffCurve k)
+    (hExtSound : ∀ extPid c1 metas signers ixData c2,
+      extPid ≠ progId → (∀ k ∈ signers, allowedSigners k ∧ ¬ isOffCurve k) →
+      extExec extPid c1 metas signers ixData = some c2 →
+      AgaveExternalIxStep extPid isOffCurve isProgPda allowedSigners c1 c2) :
+    ∀ (ixs : List CompiledIx) (c cFinal : Chain),
+      execCompiledIxs progId entrypoint hCpi extExec msg c ixs = some cFinal →
+      ExtendedChainTrace progId entrypoint isOffCurve isProgPda allowedSigners allowedInboundPdas c cFinal :=
+  execCompiledIxs_refines_extendedChainTrace (cpiPolicy_implies_cpiPolicyAgave hPol) hSign hExtSound
+
+/-- **MASTER W1+W2+W3 REFINEMENT THEOREM (`multiIxTx_refines_extendedChainTrace`)**:
+    For ANY `SanitizedTx` under `Ed25519CryptoAssumptions` and ANY Agave-exact `CpiPolicyAgave`
+    handler, BOTH rollback (`c' = c`) AND full success (`c₀ → c₁ → ... → cₘ`) of `execMultiIxTx`
+    refine `ExtendedChainTrace`! -/
 theorem multiIxTx_refines_extendedChainTrace
+    {verifySig : Ed25519Verifier} {msgBytes : ByteArray}
+    {progId : Pubkey} {entrypoint : Ptr → SolanaM Unit}
+    {isOffCurve : IsOffCurvePda} {isProgPda allowedSigners allowedInboundPdas : Pubkey → Prop}
+    {hCpi : VerifyCpiHandler}
+    {extExec : Pubkey → Chain → List TxAccMeta → List Pubkey → ByteArray → Option Chain}
+    {c : Chain} {msg : SolanaMessage} {sigs : List ByteArray}
+    (hSan : SanitizedTx verifySig msgBytes c msg sigs)
+    (hCrypto : Ed25519CryptoAssumptions verifySig isOffCurve allowedSigners)
+    (hPol : CpiPolicyAgave progId hCpi)
+    (hExtSound : ∀ extPid c1 metas signers ixData c2,
+      extPid ≠ progId → (∀ k ∈ signers, allowedSigners k ∧ ¬ isOffCurve k) →
+      extExec extPid c1 metas signers ixData = some c2 →
+      AgaveExternalIxStep extPid isOffCurve isProgPda allowedSigners c1 c2) :
+    ExtendedChainTrace progId entrypoint isOffCurve isProgPda allowedSigners allowedInboundPdas
+      c (execMultiIxTx progId entrypoint hCpi extExec msg c) := by
+  have hSign := sanitizedTx_signers_authorized_and_onCurve hSan hCrypto
+  unfold execMultiIxTx
+  cases hRun : execCompiledIxs progId entrypoint hCpi extExec msg c msg.instructions with
+  | none => exact ExtendedChainTrace.refl c
+  | some cFinal =>
+    exact execCompiledIxs_refines_extendedChainTrace hPol hSign hExtSound msg.instructions c cFinal hRun
+
+/-- Backwards-compatible `multiIxTx_refines_extendedChainTrace` accepting strict `CpiPolicy`. -/
+theorem multiIxTx_refines_extendedChainTrace_of_cpiPolicy
     {verifySig : Ed25519Verifier} {msgBytes : ByteArray}
     {progId : Pubkey} {entrypoint : Ptr → SolanaM Unit}
     {isOffCurve : IsOffCurvePda} {isProgPda allowedSigners allowedInboundPdas : Pubkey → Prop}
@@ -505,13 +547,8 @@ theorem multiIxTx_refines_extendedChainTrace
       extExec extPid c1 metas signers ixData = some c2 →
       AgaveExternalIxStep extPid isOffCurve isProgPda allowedSigners c1 c2) :
     ExtendedChainTrace progId entrypoint isOffCurve isProgPda allowedSigners allowedInboundPdas
-      c (execMultiIxTx progId entrypoint hCpi extExec msg c) := by
-  have hSign := sanitizedTx_signers_authorized_and_onCurve hSan hCrypto
-  unfold execMultiIxTx
-  cases hRun : execCompiledIxs progId entrypoint hCpi extExec msg c msg.instructions with
-  | none => exact ExtendedChainTrace.refl c
-  | some cFinal =>
-    exact execCompiledIxs_refines_extendedChainTrace hPol hSign hExtSound msg.instructions c cFinal hRun
+      c (execMultiIxTx progId entrypoint hCpi extExec msg c) :=
+  multiIxTx_refines_extendedChainTrace hSan hCrypto (cpiPolicy_implies_cpiPolicyAgave hPol) hExtSound
 
 /-- **Zero-External-Hypothesis Corollary (`multiIxTx_targetOnly_refines_extendedChainTrace`)**:
     Multi-instruction transactions targeting only `progId` refine `ExtendedChainTrace` directly. -/
@@ -522,13 +559,49 @@ theorem multiIxTx_targetOnly_refines_extendedChainTrace
     {hCpi : VerifyCpiHandler} {c : Chain} {msg : SolanaMessage} {sigs : List ByteArray}
     (hSan : SanitizedTx verifySig msgBytes c msg sigs)
     (hCrypto : Ed25519CryptoAssumptions verifySig isOffCurve allowedSigners)
-    (hPol : CpiPolicy progId hCpi) :
+    (hPol : CpiPolicyAgave progId hCpi) :
     ExtendedChainTrace progId entrypoint isOffCurve isProgPda allowedSigners allowedInboundPdas
       c (execMultiIxTx progId entrypoint hCpi (fun _ _ _ _ _ => none) msg c) :=
   multiIxTx_refines_extendedChainTrace hSan hCrypto hPol (fun _ _ _ _ _ _ _ _ h => by cases h)
 
+/-- Backwards-compatible `multiIxTx_targetOnly_refines_extendedChainTrace` accepting strict `CpiPolicy`. -/
+theorem multiIxTx_targetOnly_refines_extendedChainTrace_of_cpiPolicy
+    {verifySig : Ed25519Verifier} {msgBytes : ByteArray}
+    {progId : Pubkey} {entrypoint : Ptr → SolanaM Unit}
+    {isOffCurve : IsOffCurvePda} {isProgPda allowedSigners allowedInboundPdas : Pubkey → Prop}
+    {hCpi : VerifyCpiHandler} {c : Chain} {msg : SolanaMessage} {sigs : List ByteArray}
+    (hSan : SanitizedTx verifySig msgBytes c msg sigs)
+    (hCrypto : Ed25519CryptoAssumptions verifySig isOffCurve allowedSigners)
+    (hPol : CpiPolicy progId hCpi) :
+    ExtendedChainTrace progId entrypoint isOffCurve isProgPda allowedSigners allowedInboundPdas
+      c (execMultiIxTx progId entrypoint hCpi (fun _ _ _ _ _ => none) msg c) :=
+  multiIxTx_targetOnly_refines_extendedChainTrace hSan hCrypto (cpiPolicy_implies_cpiPolicyAgave hPol)
+
 /-- Any `ExtendedChainTrace` invariant transfers immediately to atomic `execMultiIxTx`. -/
 theorem multiIxTx_preserves_of_trace_inv
+    {verifySig : Ed25519Verifier} {msgBytes : ByteArray}
+    {progId : Pubkey} {entrypoint : Ptr → SolanaM Unit}
+    {isOffCurve : IsOffCurvePda} {isProgPda allowedSigners allowedInboundPdas : Pubkey → Prop}
+    {hCpi : VerifyCpiHandler}
+    {extExec : Pubkey → Chain → List TxAccMeta → List Pubkey → ByteArray → Option Chain}
+    {Inv : Chain → Prop}
+    (hInvTrace : ∀ c0 cN,
+      ExtendedChainTrace progId entrypoint isOffCurve isProgPda allowedSigners allowedInboundPdas c0 cN →
+      Inv c0 → Inv cN)
+    {c : Chain} {msg : SolanaMessage} {sigs : List ByteArray}
+    (hSan : SanitizedTx verifySig msgBytes c msg sigs)
+    (hCrypto : Ed25519CryptoAssumptions verifySig isOffCurve allowedSigners)
+    (hPol : CpiPolicyAgave progId hCpi)
+    (hExtSound : ∀ extPid c1 metas signers ixData c2,
+      extPid ≠ progId → (∀ k ∈ signers, allowedSigners k ∧ ¬ isOffCurve k) →
+      extExec extPid c1 metas signers ixData = some c2 →
+      AgaveExternalIxStep extPid isOffCurve isProgPda allowedSigners c1 c2)
+    (hInit : Inv c) :
+    Inv (execMultiIxTx progId entrypoint hCpi extExec msg c) :=
+  hInvTrace c _ (multiIxTx_refines_extendedChainTrace hSan hCrypto hPol hExtSound) hInit
+
+/-- Backwards-compatible `multiIxTx_preserves_of_trace_inv` accepting strict `CpiPolicy`. -/
+theorem multiIxTx_preserves_of_trace_inv_of_cpiPolicy
     {verifySig : Ed25519Verifier} {msgBytes : ByteArray}
     {progId : Pubkey} {entrypoint : Ptr → SolanaM Unit}
     {isOffCurve : IsOffCurvePda} {isProgPda allowedSigners allowedInboundPdas : Pubkey → Prop}
@@ -548,7 +621,7 @@ theorem multiIxTx_preserves_of_trace_inv
       AgaveExternalIxStep extPid isOffCurve isProgPda allowedSigners c1 c2)
     (hInit : Inv c) :
     Inv (execMultiIxTx progId entrypoint hCpi extExec msg c) :=
-  hInvTrace c _ (multiIxTx_refines_extendedChainTrace hSan hCrypto hPol hExtSound) hInit
+  multiIxTx_preserves_of_trace_inv hInvTrace hSan hCrypto (cpiPolicy_implies_cpiPolicyAgave hPol) hExtSound hInit
 
 /-! ### 5. Concrete 0-Hypothesis Non-Vacuity Witnesses (W1 & W3) -/
 
@@ -816,9 +889,9 @@ theorem sanitizedTx_multiIx_witness :
     rw [hPid0, hNe]; simp only [Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
     rw [hGet0]; simp only [hOv0, ↓reduceIte]
   refine ⟨hSan,
-    multiIxTx_refines_extendedChainTrace hSan hCrypto (defaultCpiHandler_satisfies_cpiPolicy demoProgId) hExtSound,
+    multiIxTx_refines_extendedChainTrace hSan hCrypto (defaultCpiHandler_satisfies_cpiPolicyAgave demoProgId) hExtSound,
     ?_,
-    multiIxTx_refines_extendedChainTrace hSan hCrypto (defaultCpiHandler_satisfies_cpiPolicy demoProgId) hExtSound,
+    multiIxTx_refines_extendedChainTrace_of_cpiPolicy hSan hCrypto (defaultCpiHandler_satisfies_cpiPolicy demoProgId) hExtSound,
     ?_⟩
   · dsimp only [cCommit]; unfold execMultiIxTx
     change ∃ a, (match execCompiledIxs demoProgId (fun _ => return ()) defaultCpiHandler extExec msg c0 [ix0, ix1] with

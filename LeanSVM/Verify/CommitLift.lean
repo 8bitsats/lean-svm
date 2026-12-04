@@ -269,6 +269,102 @@ theorem txAccSpecs_exists_nonDup_of_mem (c : Chain) (metas : List TxAccMeta) (si
       ((txAccSpecs c metas signers)[j]'(by rw [txAccSpecs_length]; exact hj)).isDup = false :=
   txAccSpecsAux_exists_first c metas signers k [] metas (by simp) hEx
 
+private theorem findKeyIdx_some_spec {k : Pubkey} {xs : List Pubkey} {j : Nat}
+    (h : findKeyIdx k xs = some j) :
+    ∃ hj : j < xs.length, xs[j]'hj = k ∧
+      ∀ i : Nat, (hi : i < j) → xs[i]'(Nat.lt_trans hi hj) ≠ k := by
+  induction xs generalizing j with
+  | nil => simp [findKeyIdx] at h
+  | cons x rest ih =>
+    unfold findKeyIdx at h
+    by_cases hx : x = k
+    · subst hx
+      simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq] at h; subst h
+      exact ⟨Nat.zero_lt_succ _, rfl, fun i hi => absurd hi (Nat.not_lt_zero i)⟩
+    · simp only [beq_false_of_ne hx, Bool.false_eq_true, ↓reduceIte, Option.map_eq_some_iff] at h
+      obtain ⟨j', hj', rfl⟩ := h
+      obtain ⟨hjLt, hEq, hFirst⟩ := ih hj'
+      refine ⟨Nat.succ_lt_succ hjLt, hEq, fun i hi => ?_⟩
+      cases i with
+      | zero => exact hx
+      | succ i' => exact hFirst i' (Nat.lt_of_succ_lt_succ hi)
+
+private theorem txAccSpecsAux_dup_info (c : Chain) (allMetas : List TxAccMeta) (signers : List Pubkey) :
+    ∀ (seenRev : List Pubkey) (ms : List TxAccMeta) (k : Nat) (hk : k < ms.length),
+      let specs := txAccSpecsAux c allMetas signers seenRev ms
+      let spec := specs[k]'(by rw [txAccSpecsAux_length]; exact hk)
+      spec.isDup = true →
+      ∃ (j : Nat) (hj : j < seenRev.length + k),
+        spec.dupIdx = UInt8.ofNat j ∧
+        ((seenRev.reverse ++ (ms.take k).map TxAccMeta.key)[j]'(by simp; omega)) = (ms[k]'hk).key ∧
+        (∀ i : Nat, (hi : i < j) →
+          ((seenRev.reverse ++ (ms.take k).map TxAccMeta.key)[i]'(by simp; omega)) ≠ (ms[k]'hk).key) := by
+  intro seenRev ms
+  induction ms generalizing seenRev with
+  | nil => intro k hk; simp at hk
+  | cons m rest ih =>
+    intro k hk
+    cases k with
+    | zero =>
+      dsimp only [txAccSpecsAux, List.getElem_cons_zero]
+      cases hf : findKeyIdx m.key seenRev.reverse with
+      | none => intro h; cases h
+      | some j =>
+        intro _
+        obtain ⟨hjLt, hEq, hFirst⟩ := findKeyIdx_some_spec hf
+        have hjLen : j < seenRev.length + 0 := by simpa using hjLt
+        refine ⟨j, hjLen, rfl, ?_, fun i hi => ?_⟩
+        · simpa using hEq
+        · simpa using hFirst i hi
+    | succ k' =>
+      have hk' : k' < rest.length := by simpa using hk
+      dsimp only [txAccSpecsAux, List.getElem_cons_succ]
+      intro hDup
+      obtain ⟨j, hj, hIdx, hEq, hFirst⟩ := ih (m.key :: seenRev) k' hk' hDup
+      have hListEq : (m.key :: seenRev).reverse ++ (rest.take k').map TxAccMeta.key =
+          seenRev.reverse ++ ((m :: rest).take (k' + 1)).map TxAccMeta.key := by
+        simp [List.reverse_cons, List.append_assoc]
+      have hj' : j < seenRev.length + (k' + 1) := by simp at hj; omega
+      refine ⟨j, hj', hIdx, ?_, fun i hi => ?_⟩
+      · simpa only [hListEq] using hEq
+      · simpa only [hListEq] using hFirst i hi
+
+/-- **Duplicate-Slot Key Resolution (`txAccSpecs_dup_key_eq`)**:
+    Under `metas.length ≤ 255`, if slot `k` in `txAccSpecs` is a duplicate stub with
+    `dupIdx = UInt8.ofNat prev` (for `prev < metas.length`), then `prev < k`,
+    `(metas[k]).key = (metas[prev]).key`, and slot `prev` is non-duplicate (`isDup = false`). -/
+theorem txAccSpecs_dup_key_eq (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey)
+    (hLen255 : metas.length ≤ 255)
+    {k prev : Nat} (hk : k < metas.length) (hprev : prev < metas.length)
+    (hDup : ((txAccSpecs c metas signers)[k]'(by rw [txAccSpecs_length]; exact hk)).isDup = true)
+    (hIdx : ((txAccSpecs c metas signers)[k]'(by rw [txAccSpecs_length]; exact hk)).dupIdx = UInt8.ofNat prev) :
+    prev < k ∧
+    (metas[k]'hk).key = (metas[prev]'hprev).key ∧
+    ((txAccSpecs c metas signers)[prev]'(by rw [txAccSpecs_length]; exact hprev)).isDup = false := by
+  obtain ⟨j, hj, hDupIdx, hEq, hFirst⟩ := txAccSpecsAux_dup_info c metas signers [] metas k hk hDup
+  simp only [List.length_nil, Nat.zero_add, List.reverse_nil, List.nil_append] at hj hEq hFirst
+  have hjEq : j = prev := by
+    have hEqU8 : UInt8.ofNat j = UInt8.ofNat prev := hDupIdx.symm.trans hIdx
+    have hNat := congrArg UInt8.toNat hEqU8
+    rw [UInt8.toNat_ofNat', UInt8.toNat_ofNat',
+        Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at hNat
+    exact hNat
+  subst hjEq
+  have hKeyEq : (metas[k]'hk).key = (metas[j]'hprev).key := by
+    simpa [List.getElem_map, List.getElem_take] using hEq.symm
+  have hNonDupPrev : ((txAccSpecs c metas signers)[j]'(by rw [txAccSpecs_length]; exact hprev)).isDup = false := by
+    cases hd : ((txAccSpecs c metas signers)[j]'(by rw [txAccSpecs_length]; exact hprev)).isDup with
+    | false => rfl
+    | true =>
+      obtain ⟨j0, hj0, _, hEq0, _⟩ := txAccSpecsAux_dup_info c metas signers [] metas j hprev hd
+      simp only [List.length_nil, Nat.zero_add, List.reverse_nil, List.nil_append] at hj0 hEq0
+      have hKey0 : (metas[j0]'(Nat.lt_trans hj0 hprev)).key = (metas[j]'hprev).key := by
+        simpa [List.getElem_map, List.getElem_take] using hEq0
+      have hNe0 : (metas[j0]'(Nat.lt_trans hj0 hprev)).key ≠ (metas[k]'hk).key := by
+        simpa [List.getElem_map, List.getElem_take] using hFirst j0 hj0
+      exact absurd (hKey0.trans hKeyEq.symm) hNe0
+  exact ⟨hj, hKeyEq, hNonDupPrev⟩
+
 /-- `commitAcctsGo` skips every duplicate slot: if all occurrences of `k` in `(ms, ss)` have
     `isDup = true`, then `commitAcctsGo` leaves `acc k` untouched. -/
 theorem commitTx_skips_dup_slots (allMetas : List TxAccMeta) (allSpecs : List SerializedAccSpec)
@@ -1099,6 +1195,30 @@ theorem commitTx_preserves_acct_outside_dirty_slots
     rw [hOr]; exact inSlotHeaderOrData_sub_inSlotFull (by rw [← hOr]; exact hI.2.1) hx
   exact inSlotFull_disjoint_of_ne c metas signers ix progId hB hi hj hne hndi hndj hFullJ hInI
 
+/-- **Key-Based Dirty-Slot Corollary (`commitTx_preserves_other_acct_of_dirty_keys`)**:
+    When a handler only mutates inside `inSlotFull` of non-duplicate slots whose keys satisfy
+    `DirtyKeys : Pubkey → Prop`, ANY account `k` with `¬ DirtyKeys k` preserves `owner`, `data`,
+    and `executable` verbatim across `commitTx` (no manual slot-index juggling needed). -/
+theorem commitTx_preserves_other_acct_of_dirty_keys
+    (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey) (ix : ByteArray) (progId : Pubkey)
+    (hCpi : VerifyCpiHandler) (sPost : SvmState)
+    (DirtyKeys : Pubkey → Prop) (k : Pubkey) (a : ChainAcct)
+    (hB : AgaveTxBounds c metas signers ix) (hOld : c.accts k = some a)
+    (hNotDirty : ¬ DirtyKeys k)
+    (hMem : ∀ x : UInt64, ACC_MEM_LO.toNat ≤ x.toNat →
+      (∀ (i : Nat) (hi : i < metas.length),
+        ((txAccSpecs c metas signers)[i]'(by rw [txAccSpecs_length]; exact hi)).isDup = false →
+        DirtyKeys (metas[i]'hi).key →
+        ¬ inSlotFull (accPtr ACC_MEM_LO (txAccSpecs c metas signers) i)
+            (c.acctOrEmpty (metas[i]'hi).key).data.size x) →
+      sPost.mem x = (serializeTxWithCpi c metas signers ix progId hCpi).mem x) :
+    ∃ a', (commitTx c metas signers sPost).accts k = some a' ∧
+      a'.owner = a.owner ∧ a'.data = a.data ∧ a'.executable = a.executable :=
+  commitTx_preserves_acct_outside_dirty_slots c metas signers ix progId hCpi sPost
+    (fun i => ∃ hi : i < metas.length, DirtyKeys (metas[i]'hi).key) k a hB hOld
+    (fun x hx hDisj => hMem x hx fun i hi hndi hDirty => hDisj i hi hndi ⟨hi, hDirty⟩)
+    (fun _ _ _ hkj ⟨_, hDirty⟩ => hNotDirty (hkj ▸ hDirty))
+
 /-- **Direct `WritesWithin` Specialization (`commitTx_writesWithin_untouched_acct`)**:
     If `WritesWithin W m`, `m sPre = .ok () sPost`, and `W` is disjoint from every non-dup slot
     matching `k`'s `owner`, `dataLen`, and `data`, then `k`'s `owner`, `data`, and `executable`
@@ -1317,6 +1437,56 @@ theorem commitTx_preserves_universal_acct_pred_of_writesWithin
 /-- Byte offsets of a 165-byte SPL Token v1 account outside the 8-byte `amount` field `[64..72)`. -/
 def SplNonAmountOff (i : Nat) : Prop := i < 64 ∨ 72 ≤ i
 
+/-- **General SPL Token v1 Non-Native Post-Commit Readback (`commitTx_spl_nonNative_slot_read`)**:
+    Works for BOTH credits AND debits on a writable non-duplicate SPL Token v1 non-native slot `j`:
+    preserves `isInitSplTokenV1`, `splMint`, `splOwner`, `splDelegateOpt`, `splDelegate`,
+    `splIsNative = 0`, and gives exact `a'.splAmount = splBalance sPost p`. -/
+theorem commitTx_spl_nonNative_slot_read
+    (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey) (ix : ByteArray) (progId : Pubkey)
+    (sPost : SvmState) (k : Pubkey) (oldAcct : ChainAcct)
+    (hB : AgaveTxBounds c metas signers ix) (hOld : c.accts k = some oldAcct)
+    (hInit : oldAcct.isInitSplTokenV1) (hNonNative : oldAcct.splIsNative = 0)
+    (j : Nat) (hj : j < metas.length) (hkj : (metas[j]'hj).key = k)
+    (hnd : ((txAccSpecs c metas signers)[j]'(by rw [txAccSpecs_length]; exact hj)).isDup = false)
+    (hWrt : metaIsWritable metas k = true)
+    (hMetaEq : ∀ x : UInt64, inSlotOwnerDataLen (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) x →
+      sPost.mem x = (serializeTx c metas signers ix progId).mem x)
+    (hNonAmtEq : ∀ i : Nat, i < 165 → SplNonAmountOff i →
+      sPost.mem (AccountView.dataPtr (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) + UInt64.ofNat i) =
+        (serializeTx c metas signers ix progId).mem
+          (AccountView.dataPtr (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) + UInt64.ofNat i)) :
+    ∃ a', (commitTx c metas signers sPost).accts k = some a' ∧
+      a'.isInitSplTokenV1 ∧ a'.splMint = oldAcct.splMint ∧ a'.splOwner = oldAcct.splOwner ∧
+      a'.splDelegateOpt = oldAcct.splDelegateOpt ∧ a'.splDelegate = oldAcct.splDelegate ∧
+      a'.splIsNative = 0 ∧
+      a'.splAmount = splBalance sPost (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) := by
+  have hI := serializeTx_slot_info c metas signers ix progId hB hj hnd
+  have hOr : c.acctOrEmpty (metas[j]'hj).key = oldAcct := by unfold Chain.acctOrEmpty; rw [hkj, hOld]
+  have hSz165 : oldAcct.data.size = 165 := hInit.2.1
+  obtain ⟨a', hCommit, hOwn', hSz', _, hByte', _, _, hU64', _⟩ :=
+    commitTx_writable_slot_read c metas signers ix progId sPost k oldAcct hB hOld j hj hkj hnd hWrt
+      (fun x hx => hMetaEq x (Or.inl hx)) (fun x hx => hMetaEq x (Or.inr hx))
+  have hByteUnch : ∀ i : Nat, i < 165 → SplNonAmountOff i →
+      byteArrayRead a'.data i = byteArrayRead oldAcct.data i := fun i hi hNA => by
+    rw [hByte' i (by omega), hNonAmtEq i hi hNA]
+    have hb := hI.2.2.2.2.2.2.2.2.2 i (by rw [hOr, hSz165]; exact hi); rw [hOr] at hb; exact hb
+  have hMintEq : a'.splMint = oldAcct.splMint :=
+    byteArrayReadPubkey_eq_of_bytes fun i hi => by simpa using hByteUnch i (by omega) (Or.inl (by omega))
+  have hSplOwnEq : a'.splOwner = oldAcct.splOwner :=
+    byteArrayReadPubkey_eq_of_bytes fun i hi => hByteUnch (32 + i) (by omega) (Or.inl (by omega))
+  have hDelOptEq : a'.splDelegateOpt = oldAcct.splDelegateOpt :=
+    byteArrayReadU32_eq_of_bytes fun i hi => hByteUnch (72 + i) (by omega) (Or.inr (by omega))
+  have hDelEq : a'.splDelegate = oldAcct.splDelegate :=
+    byteArrayReadPubkey_eq_of_bytes fun i hi => hByteUnch (76 + i) (by omega) (Or.inr (by omega))
+  have hStateEq : a'.splState = oldAcct.splState := hByteUnch 108 (by decide) (Or.inr (by decide))
+  have hNatEq : a'.splIsNative = oldAcct.splIsNative :=
+    byteArrayReadU32_eq_of_bytes fun i hi => hByteUnch (109 + i) (by omega) (Or.inr (by omega))
+  have hAmtPost : a'.splAmount = splBalance sPost (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) := by
+    unfold splBalance SPL_TOKEN_AMOUNT_OFF ChainAcct.splAmount
+    exact hU64' 64 (by omega)
+  exact ⟨a', hCommit, ⟨hOwn'.trans hInit.1, hSz'.trans hSz165, hStateEq.trans hInit.2.2⟩,
+    hMintEq, hSplOwnEq, hDelOptEq, hDelEq, hNatEq.trans hNonNative, hAmtPost⟩
+
 /-- **HEADLINE W6 THEOREM #4 (`commitTx_spl_nonNative_credit_preserves`)**:
     Generic SPL Token v1 non-native credit lift across `commitTx`: if `oldAcct` is an initialized
     non-native SPL Token v1 account (`splIsNative = 0`), and at every non-dup slot `j` matching `k`,
@@ -1409,6 +1579,41 @@ theorem commitTx_spl_nonNative_credit_of_writesWithin
 
 /-! ### 6. Generic Trace Lift Combinators (`ExtendedChainTrace`) -/
 
+/-- **SINGLE-PASS STEP-SUMMARY TRACE LIFT (`extendedChainTrace_lift_step_summary`)**:
+    Factorizes per-transaction parsing/dispatch/CPI/WritesWithin analysis ONCE into a clean
+    `StepSum` relation, letting arbitrarily many chain invariants `Inv : Chain → Prop` lift
+    to `ExtendedChainTrace` under `CpiPolicyAgave` + `AgaveExternalEffects` without re-parsing
+    `entrypoint`. -/
+theorem extendedChainTrace_lift_step_summary
+    {progId : Pubkey} {entrypoint : Ptr → SolanaM Unit}
+    {isOffCurve : IsOffCurvePda} {isProgPda allowedSigners allowedInboundPdas : Pubkey → Prop}
+    {StepSum : Chain → List TxAccMeta → List Pubkey → ByteArray → VerifyCpiHandler → SvmState → Prop}
+    {Inv : Chain → Prop}
+    (hSummary : ∀ c metas signers ix hCpi sPost,
+      Inv c →
+      CpiPolicyAgave progId hCpi →
+      ExtendedSignerOk isOffCurve allowedSigners allowedInboundPdas signers →
+      entrypoint ACC_MEM_LO (serializeTxWithCpi c metas signers ix progId hCpi) = .ok () sPost →
+      StepSum c metas signers ix hCpi sPost)
+    (hStep : ∀ c metas signers ix hCpi sPost,
+      Inv c →
+      StepSum c metas signers ix hCpi sPost →
+      Inv (commitTx c metas signers sPost))
+    (hTick : ∀ c c', Inv c → c.slot.toNat ≤ c'.slot.toNat → c'.accts = c.accts → Inv c')
+    (hExt : ∀ c c', Inv c →
+      AgaveExternalEffects progId isOffCurve isProgPda allowedSigners c c' → Inv c')
+    {c0 cN : Chain}
+    (hTr : ExtendedChainTrace progId entrypoint isOffCurve isProgPda allowedSigners allowedInboundPdas c0 cN)
+    (hInit : Inv c0) :
+    Inv cN :=
+  extendedChainTrace_preserves_of_handler
+    (fun c metas signers ix hCpi sPost hInv hPol hSig hOk =>
+      hStep c metas signers ix hCpi sPost hInv
+        (hSummary c metas signers ix hCpi sPost hInv hPol hSig hOk))
+    hTick
+    (fun c c' hInv h1 h2 h3 h4 => hExt c c' hInv ⟨h1, h2, h3, h4⟩)
+    hTr hInit
+
 /-- **GENERIC TRACE LIFT COMBINATOR (`extendedChainTrace_lift_of_writesWithin`)**:
     Plugs `commitTx_preserves_frozen_bytes_of_mem_agree` directly into
     `extendedChainTrace_preserves_of_handler` (via `frozenFields_preserved_over_extendedChainTrace`):
@@ -1426,7 +1631,7 @@ theorem extendedChainTrace_lift_of_writesWithin
       (∀ i, frozenOffs i → byteArrayRead a'.data i = byteArrayRead a.data i) → acctPred a')
     (hHandlerFootprint : ∀ c metas signers ix hCpi sPost a,
       c.accts acctKey = some a → acctPred a →
-      CpiPolicy progId hCpi →
+      CpiPolicyAgave progId hCpi →
       ExtendedSignerOk isOffCurve allowedSigners allowedInboundPdas signers →
       entrypoint ACC_MEM_LO (serializeTxWithCpi c metas signers ix progId hCpi) = .ok () sPost →
       AgaveTxBounds c metas signers ix ∧
@@ -1463,7 +1668,7 @@ theorem extendedChainTrace_untouched_acct_of_writesWithin
     (acctKey : Pubkey)
     (hHandlerFootprint : ∀ c metas signers ix hCpi sPost a,
       c.accts acctKey = some a → a.owner = progId →
-      CpiPolicy progId hCpi →
+      CpiPolicyAgave progId hCpi →
       ExtendedSignerOk isOffCurve allowedSigners allowedInboundPdas signers →
       entrypoint ACC_MEM_LO (serializeTxWithCpi c metas signers ix progId hCpi) = .ok () sPost →
       AgaveTxBounds c metas signers ix ∧
@@ -1505,7 +1710,7 @@ theorem extendedChainTrace_universal_acct_pred_of_writesWithin
     (hEmpty : ∀ k lam', Inv k (emptyChainAcct k lam'))
     (hHandler : ∀ c metas signers ix hCpi sPost,
       (∀ k a, c.accts k = some a → Inv k a) →
-      CpiPolicy progId hCpi →
+      CpiPolicyAgave progId hCpi →
       ExtendedSignerOk isOffCurve allowedSigners allowedInboundPdas signers →
       entrypoint ACC_MEM_LO (serializeTxWithCpi c metas signers ix progId hCpi) = .ok () sPost →
       AgaveTxBounds c metas signers ix ∧

@@ -6,6 +6,9 @@
        - `validSerializedInput_of_mem_eq`, `nonDup_of_marker_on_validInput`
        - `requireNonDup_rejects_dup_preserves_state`, `resolveDup_rejects_wrong_idx_preserves_state`
        - `parseIxOnly_ok_elim`
+       - `ValidSerializedInput.parse1_ok` .. `ValidSerializedInput.parse8_ok`
+       - `ValidSerializedInput.resolveDup_ok`, `ValidSerializedInput.resolveDup_slot_ok`,
+         `resolveDup_txAccSpecs_ok`
        - `ValidSerializedInput.parseStrict1_ok` .. `ValidSerializedInput.parseStrict8_ok`
          (pure state, `isDup = false`, exact `accPtr` & `ixSlice` & `progIdPtr` extraction!)
     2. `AgaveTxBounds`, `serializeTx` signer/writable/read bridges, & `commitTx` slot disjointness
@@ -26,9 +29,11 @@
          `defaultCpiHandler_splTransferChecked_fails_offCurve_no_seeds`)
        - System Program exact frame specs (`defaultCpiHandler_systemTransfer_frame_ok`,
          `defaultCpiHandler_systemAllocate_frame_ok`, `defaultCpiHandler_systemAssign_exact_ok`)
-    4. Generic `CpiPolicy` zero-signer & single-writable-callee isolation (W2/W7):
+    4. Generic `CpiPolicy` & `CpiPolicyAgave` zero-signer & single-writable-callee isolation (W2/W7):
        - `defaultCpiHandler_fails_no_signer_non_assign`
        - `cpiPolicy_single_writable_no_signer_frame`
+       - `cpiPolicyAgave_single_writable_frame` (signer-agnostic, works with PDA signers too!)
+       - `cpiPolicyAgave_single_writable_no_signer_frame`
 
   Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only):
   ZERO `sorry`, ZERO `axiom`, ZERO `native_decide`, ZERO `bv_decide`, ZERO `maxHeartbeats` bumps.
@@ -118,6 +123,211 @@ private theorem ValidSerializedInput.length_ge_of_readU64_ge {s : SvmState} {inp
   have h := UInt64.le_iff_toNat_le.mp hge
   rw [UInt64.toNat_ofNat', UInt64.toNat_ofNat', Nat.mod_eq_of_lt hv.lenLt64, Nat.mod_eq_of_lt hk64] at h
   exact h
+
+private theorem require_ge_of_bind_ok {α : Type} {k err : UInt64}
+    {rest : Unit → SolanaM α} {input : Ptr} {s s' : SvmState} {r : α}
+    (h : (Input.numAccounts input >>= fun n => SolanaM.require (n >= k) err >>= rest) s = .ok r s') :
+    s.readU64 input ≥ k := by
+  unfold Input.numAccounts rawLoadU64 SolanaM.require at h
+  dsimp only [Bind.bind, SolanaM.bind, Pure.pure, SolanaM.pure, SolanaM.fail] at h
+  by_cases hn : s.readU64 input ≥ k
+  · exact hn
+  · simp [hn, SolanaM.fail] at h
+
+/-- `Input.parse1` on `ValidSerializedInput` (non-strict; allows `resolveDup` on returned views). -/
+theorem ValidSerializedInput.parse1_ok {s s' : SvmState} {input : Ptr}
+    {specs : List SerializedAccSpec} {ixLen : UInt64}
+    {a0 : AccountView} {ix : ByteSlice} {pid : Ptr}
+    (hv : ValidSerializedInput s input specs ixLen)
+    (h : Input.parse1 input s = .ok (a0, ix, pid) s') :
+    s' = s ∧ 1 ≤ specs.length ∧
+      a0 = accPtr input specs 0 ∧
+      ix = { ptr := afterAccsPtr input specs + 8, len := ixLen } ∧
+      pid = afterAccsPtr input specs + 8 + ixLen := by
+  have h1 : 1 ≤ specs.length := hv.length_ge_of_readU64_ge (k := 1) (by decide) (require_ge_of_bind_ok h)
+  rw [hv.parse1_valid h1] at h; cases h
+  exact ⟨rfl, h1, rfl, rfl, rfl⟩
+
+/-- `Input.parse2` on `ValidSerializedInput`. -/
+theorem ValidSerializedInput.parse2_ok {s s' : SvmState} {input : Ptr}
+    {specs : List SerializedAccSpec} {ixLen : UInt64}
+    {a0 a1 : AccountView} {ix : ByteSlice} {pid : Ptr}
+    (hv : ValidSerializedInput s input specs ixLen)
+    (h : Input.parse2 input s = .ok (a0, a1, ix, pid) s') :
+    s' = s ∧ 2 ≤ specs.length ∧
+      a0 = accPtr input specs 0 ∧ a1 = accPtr input specs 1 ∧
+      ix = { ptr := afterAccsPtr input specs + 8, len := ixLen } ∧
+      pid = afterAccsPtr input specs + 8 + ixLen := by
+  have h2 : 2 ≤ specs.length := hv.length_ge_of_readU64_ge (k := 2) (by decide) (require_ge_of_bind_ok h)
+  rw [hv.parse2_valid h2] at h; cases h
+  exact ⟨rfl, h2, rfl, rfl, rfl, rfl⟩
+
+/-- `Input.parse3` on `ValidSerializedInput`. -/
+theorem ValidSerializedInput.parse3_ok {s s' : SvmState} {input : Ptr}
+    {specs : List SerializedAccSpec} {ixLen : UInt64}
+    {a0 a1 a2 : AccountView} {ix : ByteSlice} {pid : Ptr}
+    (hv : ValidSerializedInput s input specs ixLen)
+    (h : Input.parse3 input s = .ok (a0, a1, a2, ix, pid) s') :
+    s' = s ∧ 3 ≤ specs.length ∧
+      a0 = accPtr input specs 0 ∧ a1 = accPtr input specs 1 ∧ a2 = accPtr input specs 2 ∧
+      ix = { ptr := afterAccsPtr input specs + 8, len := ixLen } ∧
+      pid = afterAccsPtr input specs + 8 + ixLen := by
+  have h3 : 3 ≤ specs.length := hv.length_ge_of_readU64_ge (k := 3) (by decide) (require_ge_of_bind_ok h)
+  rw [hv.parse3_valid h3] at h; cases h
+  exact ⟨rfl, h3, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `Input.parse4` on `ValidSerializedInput`. -/
+theorem ValidSerializedInput.parse4_ok {s s' : SvmState} {input : Ptr}
+    {specs : List SerializedAccSpec} {ixLen : UInt64}
+    {a0 a1 a2 a3 : AccountView} {ix : ByteSlice} {pid : Ptr}
+    (hv : ValidSerializedInput s input specs ixLen)
+    (h : Input.parse4 input s = .ok (a0, a1, a2, a3, ix, pid) s') :
+    s' = s ∧ 4 ≤ specs.length ∧
+      a0 = accPtr input specs 0 ∧ a1 = accPtr input specs 1 ∧
+      a2 = accPtr input specs 2 ∧ a3 = accPtr input specs 3 ∧
+      ix = { ptr := afterAccsPtr input specs + 8, len := ixLen } ∧
+      pid = afterAccsPtr input specs + 8 + ixLen := by
+  have h4 : 4 ≤ specs.length := hv.length_ge_of_readU64_ge (k := 4) (by decide) (require_ge_of_bind_ok h)
+  rw [hv.parse4_valid h4] at h; cases h
+  exact ⟨rfl, h4, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `Input.parse5` on `ValidSerializedInput` (ideal for 5-account instructions with `resolveDup`). -/
+theorem ValidSerializedInput.parse5_ok {s s' : SvmState} {input : Ptr}
+    {specs : List SerializedAccSpec} {ixLen : UInt64}
+    {a0 a1 a2 a3 a4 : AccountView} {ix : ByteSlice} {pid : Ptr}
+    (hv : ValidSerializedInput s input specs ixLen)
+    (h : Input.parse5 input s = .ok (a0, a1, a2, a3, a4, ix, pid) s') :
+    s' = s ∧ 5 ≤ specs.length ∧
+      a0 = accPtr input specs 0 ∧ a1 = accPtr input specs 1 ∧ a2 = accPtr input specs 2 ∧
+      a3 = accPtr input specs 3 ∧ a4 = accPtr input specs 4 ∧
+      ix = { ptr := afterAccsPtr input specs + 8, len := ixLen } ∧
+      pid = afterAccsPtr input specs + 8 + ixLen := by
+  have h5 : 5 ≤ specs.length := hv.length_ge_of_readU64_ge (k := 5) (by decide) (require_ge_of_bind_ok h)
+  rw [hv.parse5_valid h5] at h; cases h
+  exact ⟨rfl, h5, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `Input.parse6` on `ValidSerializedInput`. -/
+theorem ValidSerializedInput.parse6_ok {s s' : SvmState} {input : Ptr}
+    {specs : List SerializedAccSpec} {ixLen : UInt64}
+    {a0 a1 a2 a3 a4 a5 : AccountView} {ix : ByteSlice} {pid : Ptr}
+    (hv : ValidSerializedInput s input specs ixLen)
+    (h : Input.parse6 input s = .ok (a0, a1, a2, a3, a4, a5, ix, pid) s') :
+    s' = s ∧ 6 ≤ specs.length ∧
+      a0 = accPtr input specs 0 ∧ a1 = accPtr input specs 1 ∧ a2 = accPtr input specs 2 ∧
+      a3 = accPtr input specs 3 ∧ a4 = accPtr input specs 4 ∧ a5 = accPtr input specs 5 ∧
+      ix = { ptr := afterAccsPtr input specs + 8, len := ixLen } ∧
+      pid = afterAccsPtr input specs + 8 + ixLen := by
+  have h6 : 6 ≤ specs.length := hv.length_ge_of_readU64_ge (k := 6) (by decide) (require_ge_of_bind_ok h)
+  rw [hv.parse6_valid h6] at h; cases h
+  exact ⟨rfl, h6, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `Input.parse7` on `ValidSerializedInput`. -/
+theorem ValidSerializedInput.parse7_ok {s s' : SvmState} {input : Ptr}
+    {specs : List SerializedAccSpec} {ixLen : UInt64}
+    {a0 a1 a2 a3 a4 a5 a6 : AccountView} {ix : ByteSlice} {pid : Ptr}
+    (hv : ValidSerializedInput s input specs ixLen)
+    (h : Input.parse7 input s = .ok (a0, a1, a2, a3, a4, a5, a6, ix, pid) s') :
+    s' = s ∧ 7 ≤ specs.length ∧
+      a0 = accPtr input specs 0 ∧ a1 = accPtr input specs 1 ∧ a2 = accPtr input specs 2 ∧
+      a3 = accPtr input specs 3 ∧ a4 = accPtr input specs 4 ∧ a5 = accPtr input specs 5 ∧
+      a6 = accPtr input specs 6 ∧
+      ix = { ptr := afterAccsPtr input specs + 8, len := ixLen } ∧
+      pid = afterAccsPtr input specs + 8 + ixLen := by
+  have h7 : 7 ≤ specs.length := hv.length_ge_of_readU64_ge (k := 7) (by decide) (require_ge_of_bind_ok h)
+  rw [hv.parse7_valid h7] at h; cases h
+  exact ⟨rfl, h7, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `Input.parse8` on `ValidSerializedInput`. -/
+theorem ValidSerializedInput.parse8_ok {s s' : SvmState} {input : Ptr}
+    {specs : List SerializedAccSpec} {ixLen : UInt64}
+    {a0 a1 a2 a3 a4 a5 a6 a7 : AccountView} {ix : ByteSlice} {pid : Ptr}
+    (hv : ValidSerializedInput s input specs ixLen)
+    (h : Input.parse8 input s = .ok (a0, a1, a2, a3, a4, a5, a6, a7, ix, pid) s') :
+    s' = s ∧ 8 ≤ specs.length ∧
+      a0 = accPtr input specs 0 ∧ a1 = accPtr input specs 1 ∧ a2 = accPtr input specs 2 ∧
+      a3 = accPtr input specs 3 ∧ a4 = accPtr input specs 4 ∧ a5 = accPtr input specs 5 ∧
+      a6 = accPtr input specs 6 ∧ a7 = accPtr input specs 7 ∧
+      ix = { ptr := afterAccsPtr input specs + 8, len := ixLen } ∧
+      pid = afterAccsPtr input specs + 8 + ixLen := by
+  have h8 : 8 ≤ specs.length := hv.length_ge_of_readU64_ge (k := 8) (by decide) (require_ge_of_bind_ok h)
+  rw [hv.parse8_valid h8] at h; cases h
+  exact ⟨rfl, h8, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- **`AccountView.resolveDup` on `ValidSerializedInput` (`ValidSerializedInput.resolveDup_ok`)**:
+    Succeeding `resolveDup` on slot `k` preserves state and yields either:
+    1. `res = accPtr input specs k` with `(specs[k]).isDup = false`, OR
+    2. `res = prevAcc` with `(specs[k]).isDup = true` and `(specs[k]).dupIdx = prevIdx`. -/
+theorem ValidSerializedInput.resolveDup_ok {s s' : SvmState} {input : Ptr}
+    {specs : List SerializedAccSpec} {ixLen err : UInt64}
+    {k : Nat} (hk : k < specs.length)
+    {prevIdx : UInt8} {prevAcc res : AccountView}
+    (hv : ValidSerializedInput s input specs ixLen)
+    (h : AccountView.resolveDup (accPtr input specs k) prevIdx prevAcc err s = .ok res s') :
+    s' = s ∧
+    ((res = accPtr input specs k ∧ (specs[k]'hk).isDup = false) ∨
+     (res = prevAcc ∧ (specs[k]'hk).isDup = true ∧ (specs[k]'hk).dupIdx = prevIdx)) := by
+  have ⟨hs', hCases⟩ := (AccountView.resolveDup_ok_iff _ prevIdx prevAcc err s s' res).mp h
+  refine ⟨hs', ?_⟩
+  rcases hCases with ⟨hMark, rfl⟩ | ⟨hNotMark, hEqIdx, rfl⟩
+  · exact Or.inl ⟨rfl, nonDup_of_marker_on_validInput hv hk hMark⟩
+  · right
+    have hSlot := hv.slotsValid k hk; unfold ValidAccSlot at hSlot
+    cases hDup : (specs[k]'hk).isDup with
+    | false =>
+      simp only [hDup, Bool.false_eq_true, ↓reduceIte] at hSlot
+      exact absurd hSlot.1 hNotMark
+    | true =>
+      simp only [hDup, ↓reduceIte] at hSlot
+      exact ⟨rfl, rfl, hSlot.1.symm.trans hEqIdx⟩
+
+/-- **Canonical Non-Dup Slot Resolution (`ValidSerializedInput.resolveDup_slot_ok`)**:
+    When `prev` is a known non-duplicate slot, `resolveDup` resolves slot `k` to a canonical
+    non-duplicate slot `idx ∈ {k, prev}` with `res = accPtr input specs idx` and `isDup = false`. -/
+theorem ValidSerializedInput.resolveDup_slot_ok {s s' : SvmState} {input : Ptr}
+    {specs : List SerializedAccSpec} {ixLen err : UInt64}
+    {k prev : Nat} (hk : k < specs.length) (hprev : prev < specs.length)
+    (hPrevNonDup : (specs[prev]'hprev).isDup = false)
+    {res : AccountView}
+    (hv : ValidSerializedInput s input specs ixLen)
+    (h : AccountView.resolveDup (accPtr input specs k) (UInt8.ofNat prev)
+           (accPtr input specs prev) err s = .ok res s') :
+    s' = s ∧
+    ∃ (idx : Nat) (hidx : idx < specs.length),
+      (idx = k ∨ idx = prev) ∧
+      res = accPtr input specs idx ∧
+      (specs[idx]'hidx).isDup = false := by
+  obtain ⟨hs', hCases⟩ := hv.resolveDup_ok hk h
+  refine ⟨hs', ?_⟩
+  rcases hCases with ⟨rfl, hndK⟩ | ⟨rfl, _, _⟩
+  · exact ⟨k, hk, Or.inl rfl, rfl, hndK⟩
+  · exact ⟨prev, hprev, Or.inr rfl, rfl, hPrevNonDup⟩
+
+/-- **Chain-Level `resolveDup` on `txAccSpecs` (`resolveDup_txAccSpecs_ok`)**:
+    Under `AgaveTxBounds`, `AccountView.resolveDup` on slot `k` referencing earlier slot `prev`
+    resolves to a canonical non-duplicate slot `idx ∈ {k, prev}` with `isDup = false` AND
+    the EXACT same pubkey `(metas[idx]).key = (metas[k]).key`! -/
+theorem resolveDup_txAccSpecs_ok
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (hB : AgaveTxBounds c metas signers ix)
+    {s s' : SvmState} (hMem : s.mem = (serializeTx c metas signers ix progId).mem)
+    {k prev : Nat} (hk : k < metas.length) (hprev : prev < metas.length)
+    {err : UInt64} {res : AccountView}
+    (h : AccountView.resolveDup (accPtr ACC_MEM_LO (txAccSpecs c metas signers) k) (UInt8.ofNat prev)
+           (accPtr ACC_MEM_LO (txAccSpecs c metas signers) prev) err s = .ok res s') :
+    s' = s ∧
+    ∃ (idx : Nat) (hidx : idx < metas.length),
+      (idx = k ∨ idx = prev) ∧
+      res = accPtr ACC_MEM_LO (txAccSpecs c metas signers) idx ∧
+      ((txAccSpecs c metas signers)[idx]'(by rw [txAccSpecs_length]; exact hidx)).isDup = false ∧
+      (metas[idx]'hidx).key = (metas[k]'hk).key := by
+  have hv := validSerializedInput_of_mem_eq hMem (serializeTx_valid_input_of_bounds c metas signers ix progId hB)
+  have hk' : k < (txAccSpecs c metas signers).length := by rw [txAccSpecs_length]; exact hk
+  obtain ⟨hs', hCases⟩ := hv.resolveDup_ok hk' h
+  refine ⟨hs', ?_⟩
+  rcases hCases with ⟨rfl, hndK⟩ | ⟨rfl, hDupK, hIdxK⟩
+  · exact ⟨k, hk, Or.inl rfl, rfl, hndK, rfl⟩
+  · obtain ⟨_, hKeyEq, hndPrev⟩ := txAccSpecs_dup_key_eq c metas signers hB.1 hk hprev hDupK hIdxK
+    exact ⟨prev, hprev, Or.inr rfl, rfl, hndPrev, hKeyEq.symm⟩
 
 private theorem step_requireNonDup_ok {α : Type} {acc : AccountView} {err : UInt64}
     {k : Unit → SolanaM α} {s s' : SvmState} {r : α}
@@ -1588,5 +1798,147 @@ theorem cpiPolicy_single_writable_no_signer_frame
     exact hEqOf a (fun hin => hOut (by unfold inSpanNat at hin; rw [hDataN, hInfo0Dlen, hMaxInc] at hin; omega))
       (fun hin => hOut (by unfold inSpan at hin; omega)) (fun hin => hOut (by unfold inSpan at hin; omega))
       (fun hin => by unfold inSpan at hin; omega)
+
+/-- **MASTER AGAVE SINGLE-WRITABLE EXTERNAL CPI FRAME (`cpiPolicyAgave_single_writable_frame`, W2/W7)**:
+    Signer-agnostic (works for BOTH 0-signer AND PDA-signed external matcher CPIs!) under
+    `CpiPolicyAgave progId h`: for ANY external callee (`calleeProg ∉ {splTokenProgId, systemProgId, progId}`)
+    with a single Agave-writable account `info0` (`cpiMetaAllowsWrite = true → info = info0`),
+    caller stack `[callerStackHi, ACC_MEM_LO)` is preserved AND EVERY byte `≥ ACC_MEM_LO` outside
+    `[acc0 + 40, acc0 + 88 + dlen + 10240)` (covering owner/lamports/dataLen/data+realloc, strictly
+    within `inSlotFull acc0 dlen`!) is bit-identical! -/
+theorem cpiPolicyAgave_single_writable_frame
+    {progId : Pubkey} {h : VerifyCpiHandler} (hp : CpiPolicyAgave progId h)
+    {ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64} {sPre s' : SvmState}
+    {calleeProgKeyPtr callerStackHi : Ptr} {acc0 : AccountView} {info0 : CpiAccountInfo}
+    (hCpi : sPre.cpiHandler = h)
+    (hSys : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen sPre = .ok 0 s')
+    (hProgPtr : (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      sPre.callerProgramId sPre.txDataAllocated).progKeyPtr = calleeProgKeyPtr)
+    (hNotSpl : readPubkey sPre calleeProgKeyPtr ≠ splTokenProgId)
+    (hNotSys : readPubkey sPre calleeProgKeyPtr ≠ systemProgId)
+    (hNotSelf : readPubkey sPre calleeProgKeyPtr ≠ progId)
+    (hOnlyWrt : ∀ info ∈ (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      sPre.callerProgramId sPre.txDataAllocated).infos,
+      cpiMetaAllowsWrite sPre.mem (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        sPre.callerProgramId sPre.txDataAllocated) info = true → info = info0)
+    (hInfo0Owner : info0.ownerPtr = AccountView.ownerPtr acc0)
+    (hInfo0Lam : info0.lamportsPtr = acc0 + ABI.accLamportsOffset)
+    (hInfo0Dlen : info0.dataLen = sPre.readU64 (acc0 + ABI.accDataLenOffset))
+    (hInfo0Data : info0.dataPtr = AccountView.dataPtr acc0)
+    (hInfo0Stack : info0.infoPtr.toNat + 24 ≤ callerStackHi.toNat)
+    (hStackLo : callerStackHi.toNat ≤ ACC_MEM_LO.toNat)
+    (hAcc0Lo : ACC_MEM_LO.toNat ≤ acc0.toNat)
+    (hAcc0NW : acc0.toNat + 88 + (sPre.readU64 (acc0 + ABI.accDataLenOffset)).toNat + 10240 < 2 ^ 64) :
+    s'.stackSp = sPre.stackSp ∧
+    (∀ a : UInt64, callerStackHi.toNat ≤ a.toNat → a.toNat < ACC_MEM_LO.toNat → s'.mem a = sPre.mem a) ∧
+    (∀ a : UInt64, ACC_MEM_LO.toNat ≤ a.toNat →
+      ¬ (acc0.toNat + 40 ≤ a.toNat ∧
+         a.toNat < acc0.toNat + 88 + (sPre.readU64 (acc0 + ABI.accDataLenOffset)).toNat + 10240) →
+      s'.mem a = sPre.mem a) := by
+  let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+    sPre.callerProgramId sPre.txDataAllocated
+  obtain ⟨_, _, _, proposedMem, hHandOk, hSpS', _, _, _, hMemS'⟩ :=
+    sysInvokeSignedC_ok0_elim ixPtr infosPtr infosLen seedsPtr seedsLen sPre s' hSys
+  rw [hCpi] at hHandOk
+  have hNotSplInv : ¬ isSplTokenV1Inv sPre.mem inv := fun hSpl =>
+    hNotSpl (by rw [← hProgPtr]; exact (isSplTokenV1Inv_iff_readPubkey sPre inv).mp hSpl)
+  have hNotSysInv : ¬ isSystemProgInv sPre.mem inv := fun hSysInv =>
+    hNotSys (by rw [← hProgPtr]; exact (isSystemProgInv_iff_readPubkey sPre inv).mp hSysInv)
+  have hNotSelfInv : ¬ isProgInv progId sPre.mem inv := fun hSelf =>
+    hNotSelf (by rw [← hProgPtr]; exact (isProgInv_iff_readPubkey progId sPre inv).mp hSelf)
+  have hIso := cpiPolicyAgave_single_writable_isolation hp hNotSplInv hNotSysInv hNotSelfInv hOnlyWrt hHandOk
+  have hEqOf : ∀ a : UInt64,
+      ¬ inSpanNat info0.dataPtr (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat) a →
+      ¬ inSpan info0.lamportsPtr 8 a → ¬ inSpan (info0.lamportsPtr + 8) 8 a →
+      ¬ inSpan (info0.infoPtr + 16) 8 a → ¬ inSpan info0.ownerPtr 32 a →
+      s'.mem a = sPre.mem a := fun a h1 h2 h3 h4 h5 => by
+    rw [hMemS' a]
+    split
+    · exact hIso a h1 h2 h3 h4 (fun _ => h5)
+    · rfl
+  have h8 : (8 : UInt64).toNat = 8 := rfl; have h16 : (16 : UInt64).toNat = 16 := rfl
+  have h32 : (32 : UInt64).toNat = 32 := rfl
+  have hOwnerN : info0.ownerPtr.toNat = acc0.toNat + 40 := by
+    rw [hInfo0Owner]; exact ownerPtr_toNat_of_lt (by omega)
+  have hLamN : info0.lamportsPtr.toNat = acc0.toNat + 72 := by
+    rw [hInfo0Lam]; have : ABI.accLamportsOffset.toNat = 72 := rfl; exact u64_add_toNat_noWrap (by omega)
+  have hDlenN : (info0.lamportsPtr + 8).toNat = acc0.toNat + 80 := by
+    rw [u64_add_toNat_noWrap (by omega), hLamN]; omega
+  have hDataN : info0.dataPtr.toNat = acc0.toNat + 88 := by
+    rw [hInfo0Data]; exact dataPtr_toNat_of_lt (by omega)
+  have hInfo16N : (info0.infoPtr + 16).toNat = info0.infoPtr.toNat + 16 := u64_add_toNat_noWrap (by omega)
+  have hMaxInc : MAX_PERMITTED_DATA_INCREASE.toNat = 10240 := rfl
+  refine ⟨hSpS', ?_, ?_⟩
+  · intro a hLo hHi
+    exact hEqOf a (fun hin => by unfold inSpanNat at hin; omega) (fun hin => by unfold inSpan at hin; omega)
+      (fun hin => by unfold inSpan at hin; omega) (fun hin => by unfold inSpan at hin; omega)
+      (fun hin => by unfold inSpan at hin; omega)
+  · intro a hLo hOut
+    exact hEqOf a
+      (fun hin => hOut (by unfold inSpanNat at hin; rw [hDataN, hInfo0Dlen, hMaxInc] at hin; omega))
+      (fun hin => hOut (by unfold inSpan at hin; omega))
+      (fun hin => hOut (by unfold inSpan at hin; omega))
+      (fun hin => by unfold inSpan at hin; omega)
+      (fun hin => hOut (by unfold inSpan at hin; omega))
+
+/-- **MASTER AGAVE 0-SIGNER SINGLE-WRITABLE FRAME (`cpiPolicyAgave_single_writable_no_signer_frame`, W2/W7)**:
+    Drop-in `CpiPolicyAgave` upgrade of `cpiPolicy_single_writable_no_signer_frame`:
+    automatically proves `calleeProg ≠ splTokenProgId`, `calleeProg ≠ systemProgId`,
+    caller stack preserved, and EVERY byte `≥ ACC_MEM_LO` outside `[acc0 + 40, acc0 + 88 + dlen + 10240)`
+    is bit-identical! -/
+theorem cpiPolicyAgave_single_writable_no_signer_frame
+    {progId : Pubkey} {h : VerifyCpiHandler} (hp : CpiPolicyAgave progId h)
+    {ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64} {sPre s' : SvmState}
+    {calleeProgKeyPtr callerStackHi : Ptr} {acc0 : AccountView} {info0 : CpiAccountInfo}
+    (hCpi : sPre.cpiHandler = h)
+    (hSys : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen sPre = .ok 0 s')
+    (hProgPtr : (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      sPre.callerProgramId sPre.txDataAllocated).progKeyPtr = calleeProgKeyPtr)
+    (hNe1 : sPre.mem (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      sPre.callerProgramId sPre.txDataAllocated).dataPtr ≠ 1)
+    (hNe18 : sPre.mem (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      sPre.callerProgramId sPre.txDataAllocated).dataPtr ≠ 18)
+    (hNoSig : ∀ idx info, cpiCalleeIsSigner sPre.mem
+      (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        sPre.callerProgramId sPre.txDataAllocated) idx info = false)
+    (hNotSelf : readPubkey sPre calleeProgKeyPtr ≠ progId)
+    (hOnlyWrt : ∀ info ∈ (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      sPre.callerProgramId sPre.txDataAllocated).infos,
+      cpiMetaAllowsWrite sPre.mem (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        sPre.callerProgramId sPre.txDataAllocated) info = true → info = info0)
+    (hInfo0Owner : info0.ownerPtr = AccountView.ownerPtr acc0)
+    (hInfo0Lam : info0.lamportsPtr = acc0 + ABI.accLamportsOffset)
+    (hInfo0Dlen : info0.dataLen = sPre.readU64 (acc0 + ABI.accDataLenOffset))
+    (hInfo0Data : info0.dataPtr = AccountView.dataPtr acc0)
+    (hInfo0Stack : info0.infoPtr.toNat + 24 ≤ callerStackHi.toNat)
+    (hStackLo : callerStackHi.toNat ≤ ACC_MEM_LO.toNat)
+    (hAcc0Lo : ACC_MEM_LO.toNat ≤ acc0.toNat)
+    (hAcc0NW : acc0.toNat + 88 + (sPre.readU64 (acc0 + ABI.accDataLenOffset)).toNat + 10240 < 2 ^ 64) :
+    readPubkey sPre calleeProgKeyPtr ≠ splTokenProgId ∧
+    readPubkey sPre calleeProgKeyPtr ≠ systemProgId ∧
+    s'.stackSp = sPre.stackSp ∧
+    (∀ a : UInt64, callerStackHi.toNat ≤ a.toNat → a.toNat < ACC_MEM_LO.toNat → s'.mem a = sPre.mem a) ∧
+    (∀ a : UInt64, ACC_MEM_LO.toNat ≤ a.toNat →
+      ¬ (acc0.toNat + 40 ≤ a.toNat ∧
+         a.toNat < acc0.toNat + 88 + (sPre.readU64 (acc0 + ABI.accDataLenOffset)).toNat + 10240) →
+      s'.mem a = sPre.mem a) := by
+  let inv := decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+    sPre.callerProgramId sPre.txDataAllocated
+  obtain ⟨_, _, _, proposedMem, hHandOk, _, _, _, _, _⟩ :=
+    sysInvokeSignedC_ok0_elim ixPtr infosPtr infosLen seedsPtr seedsLen sPre s' hSys
+  rw [hCpi] at hHandOk
+  have hDefFail : defaultCpiHandler sPre.mem inv = (1, sPre.mem) :=
+    defaultCpiHandler_fails_no_signer_non_assign sPre.mem inv hNe1 hNe18 hNoSig
+  have hNotSpl : readPubkey sPre calleeProgKeyPtr ≠ splTokenProgId := fun hEq => by
+    have hSpl := (isSplTokenV1Inv_iff_readPubkey sPre inv).mpr (by rw [hProgPtr]; exact hEq)
+    have hEq' := (hp.1 sPre.mem inv (Or.inl hSpl)).symm.trans hHandOk
+    rw [hDefFail] at hEq'; cases hEq'
+  have hNotSys : readPubkey sPre calleeProgKeyPtr ≠ systemProgId := fun hEq => by
+    have hSysInv := (isSystemProgInv_iff_readPubkey sPre inv).mpr (by rw [hProgPtr]; exact hEq)
+    have hEq' := (hp.1 sPre.mem inv (Or.inr hSysInv)).symm.trans hHandOk
+    rw [hDefFail] at hEq'; cases hEq'
+  exact ⟨hNotSpl, hNotSys,
+    cpiPolicyAgave_single_writable_frame hp hCpi hSys hProgPtr hNotSpl hNotSys hNotSelf hOnlyWrt
+      hInfo0Owner hInfo0Lam hInfo0Dlen hInfo0Data hInfo0Stack hStackLo hAcc0Lo hAcc0NW⟩
 
 end LeanSVM.Verify
