@@ -18,3 +18,5 @@ import LeanSVM.Verify.MathSpecs
 import LeanSVM.Verify.SharePool
 import LeanSVM.Verify.SplTokenSpecs
 import LeanSVM.Verify.ChainLiveness
+import LeanSVM.Verify.HandlerFootprint
+import LeanSVM.Verify.ProgramTrace

@@ -1,12 +1,17 @@
 /-
   LeanSVM.Verify.HygieneCheck
-  **SDK-Level Build-Enforced Statement-Hygiene & Axiom Audit (`W9`)**:
+  **SDK-Level Build-Enforced Statement-Hygiene, Axiom, & Witness-Linkage Audit (`W9`)**:
 
-  Audits EVERY theorem under `LeanSVM.Verify.` (including `CryptoPda`, `CommitLift`,
-  `InputCpiSpecs`, `MessageLayer`, `ProgramDataExec`, `ChainExt`, `World`, `Cpi`,
-  `Layout`, `Footprint`, `Specs`, `Memory`, `Pure`, `ProRata`, `UpgradeAuth`),
-  failing the build if ANY theorem has an unused/unconstrained existential binder
-  or uses any axiom outside `[propext, Classical.choice, Quot.sound]`.
+  1. Audits EVERY theorem under `LeanSVM.Verify.` (including `HandlerFootprint`,
+     `ProgramTrace`, `CryptoPda`, `CommitLift`, `InputCpiSpecs`, `MessageLayer`,
+     `ProgramDataExec`, `ChainExt`, `World`, `Cpi`, `Layout`, `Footprint`, `Specs`,
+     `Memory`, `Pure`, `ProRata`, `UpgradeAuth`, `DoStep`, `MathSpecs`, `SharePool`,
+     `SplTokenSpecs`, `ChainLiveness`), failing the build if ANY theorem has an
+     unused/unconstrained existential binder or uses any axiom outside
+     `[propext, Classical.choice, Quot.sound]`.
+  2. Self-tests `auditRecordLinkage`, `auditRecordLinkageMulti`, and
+     `auditWitnessStructures` on both complete and intentionally-missing-field
+     witness structures to prove zero false positives and guaranteed detection.
 -/
 import LeanSVM.Verify
 import LeanSVM.Verify.Hygiene
@@ -18,3 +23,85 @@ open Lean Elab Command in
   liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Verify.")
 
 end LeanSVM.Verify.HygieneCheck
+
+namespace LeanSVM.Verify.HygieneSelfTest
+
+private structure SampleSettleRecord where
+  rawB      : Nat
+  entryK    : Nat
+  kSide     : Nat
+  loss      : Nat
+  shortfall : Nat
+
+private def SampleSettleRecord.validComplete (r : SampleSettleRecord) : Prop :=
+  r.loss = r.rawB * (r.kSide - r.entryK) ∧ r.shortfall ≤ r.loss
+
+private def SampleSettleRecord.validMissingEntryK (r : SampleSettleRecord) : Prop :=
+  r.loss = r.rawB * r.kSide ∧ r.shortfall ≤ r.loss
+
+private def SampleSettleRecord.linkPartA (r : SampleSettleRecord) : Prop :=
+  r.loss = r.rawB * r.kSide
+
+private def SampleSettleRecord.linkPartB (r : SampleSettleRecord) : Prop :=
+  r.shortfall ≤ r.entryK
+
+private def SampleSettleRecord.validDestructured (r : SampleSettleRecord) : Prop :=
+  let ⟨rawB, _entryK, kSide, loss, shortfall⟩ := r
+  loss = rawB * kSide ∧ shortfall ≤ loss
+
+private theorem sample_complete_witness (n : Nat) :
+    ∃ r : SampleSettleRecord, r.validComplete ∧ r.rawB = n :=
+  ⟨⟨n, 0, 0, 0, 0⟩, by simp [SampleSettleRecord.validComplete], rfl⟩
+
+private theorem sample_list_witness (n : Nat) :
+    ∃ rs : List SampleSettleRecord, (∀ r ∈ rs, r.validComplete) ∧ rs.length = n :=
+  ⟨List.replicate n ⟨0, 0, 0, 0, 0⟩, fun r hr => by
+    have := List.eq_of_mem_replicate hr; subst this; simp [SampleSettleRecord.validComplete],
+    List.length_replicate⟩
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM do
+  -- 1. Complete validator passes
+  LeanSVM.Verify.Hygiene.auditRecordLinkage
+    ``SampleSettleRecord ``SampleSettleRecord.validComplete
+  -- 2. Missing `entryK` (projection style) is caught with exact field name
+  let missing ← LeanSVM.Verify.Hygiene.checkRecordLinkage
+    ``SampleSettleRecord ``SampleSettleRecord.validMissingEntryK
+  if missing != [`entryK] then
+    throwError s!"Expected missing [`entryK], got {missing}"
+  -- 3. Missing `entryK` (pattern-destructuring style) is also caught
+  let missingDestr ← LeanSVM.Verify.Hygiene.checkRecordLinkage
+    ``SampleSettleRecord ``SampleSettleRecord.validDestructured
+  if missingDestr != [`entryK] then
+    throwError s!"Expected missing [`entryK] in destructured validator, got {missingDestr}"
+  -- 4. Explicitly exempting `entryK` passes
+  LeanSVM.Verify.Hygiene.auditRecordLinkage
+    ``SampleSettleRecord ``SampleSettleRecord.validMissingEntryK [`entryK]
+  -- 5. Multi-validator union covers all fields
+  LeanSVM.Verify.Hygiene.auditRecordLinkageMulti
+    ``SampleSettleRecord [``SampleSettleRecord.linkPartA, ``SampleSettleRecord.linkPartB]
+  -- 6. Namespace witness-structure audit passes for both single and `List` existentials
+  LeanSVM.Verify.Hygiene.auditWitnessStructures
+    "LeanSVM.Verify.HygieneSelfTest." [``SampleSettleRecord]
+
+namespace Neg
+
+private theorem sample_missing_field_witness (n : Nat) :
+    ∃ r : SampleSettleRecord, r.validMissingEntryK ∧ r.rawB = n :=
+  ⟨⟨n, 0, 0, 0, 0⟩, by simp [SampleSettleRecord.validMissingEntryK], rfl⟩
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM do
+  let caught ←
+    try
+      LeanSVM.Verify.Hygiene.auditWitnessStructures
+        "LeanSVM.Verify.HygieneSelfTest.Neg." [``SampleSettleRecord]
+      pure false
+    catch _ =>
+      pure true
+  if !caught then
+    throwError "Expected auditWitnessStructures to reject missing `entryK` field!"
+
+end Neg
+
+end LeanSVM.Verify.HygieneSelfTest
