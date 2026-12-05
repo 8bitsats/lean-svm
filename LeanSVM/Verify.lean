@@ -13,3 +13,8 @@ import LeanSVM.Verify.CommitLift
 import LeanSVM.Verify.InputCpiSpecs
 import LeanSVM.Verify.MessageLayer
 import LeanSVM.Verify.ProgramDataExec
+import LeanSVM.Verify.DoStep
+import LeanSVM.Verify.MathSpecs
+import LeanSVM.Verify.SharePool
+import LeanSVM.Verify.SplTokenSpecs
+import LeanSVM.Verify.ChainLiveness
