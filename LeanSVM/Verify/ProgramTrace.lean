@@ -975,4 +975,76 @@ theorem loaderLinkedTrace_preserves_of_programTrace_inv
     loaderLinkedTrace_to_programTrace hTr hPd0 hFrozen0 hHolds0 hExactSize hBindEp hExecElf
   exact ⟨hFrzN, hInvTrace c0 cN hInit hAgave, hAgave⟩
 
+/-! ===========================================================================
+    SECTION 6: GENERIC TRACE COMPOSITION COMBINATORS (PROOFS A, B, D)
+    =========================================================================== -/
+
+/-- Labeled multi-step reflexive-transitive trace (`RelTrace`). -/
+inductive RelTrace {S L : Type} (Step : S → S → L → Prop) : S → S → Prop where
+  | nil (s : S) : RelTrace Step s s
+  | snoc {s0 s1 s2 : S} {l : L} : RelTrace Step s0 s1 → Step s1 s2 l → RelTrace Step s0 s2
+
+/-- **Multi-Step Refinement Lift (Proof A)**:
+    Lifts a single-step simulation `CStep c1 c2 l → AStep (abs c1) (abs c2) l`
+    across arbitrary-length `RelTrace` executions. -/
+theorem refinement_lift_multi_step {C A L : Type}
+    (CStep : C → C → L → Prop) (AStep : A → A → L → Prop)
+    (abs : C → A)
+    (hRef : ∀ c1 c2 l, CStep c1 c2 l → AStep (abs c1) (abs c2) l)
+    {c0 cN : C} (hTr : RelTrace CStep c0 cN) :
+    RelTrace AStep (abs c0) (abs cN) := by
+  induction hTr with
+  | nil => exact RelTrace.nil _
+  | snoc _ hl ih => exact RelTrace.snoc ih (hRef _ _ _ hl)
+
+/-- **Disjoint-Market Frame Lift (Proof B)**:
+    Any step that either leaves `projG` unchanged or takes a `GStep` preserving `InvG`
+    preserves `InvG (projG c)` across arbitrary-length `RelTrace` executions. -/
+theorem disjoint_market_frame_lift {C G L : Type}
+    (CStep : C → C → L → Prop) (projG : C → G) (GStep : G → G → Prop)
+    (InvG : G → Prop)
+    (hFrame : ∀ c1 c2 l, CStep c1 c2 l → projG c2 = projG c1 ∨ GStep (projG c1) (projG c2))
+    (hGPres : ∀ g1 g2, GStep g1 g2 → InvG g1 → InvG g2)
+    {c0 cN : C} (hTr : RelTrace CStep c0 cN) (hInv0 : InvG (projG c0)) :
+    InvG (projG cN) := by
+  induction hTr with
+  | nil => exact hInv0
+  | snoc _ hStep ih =>
+    have h := hFrame _ _ _ hStep
+    cases h with
+    | inl heq => rw [heq]; exact ih
+    | inr hg => exact hGPres _ _ hg ih
+
+/-- Joint three-way step relation for two interacting programs (`CoreStep`, `ModStep`) plus
+    arbitrary external transactions (`ExtStep`). -/
+inductive TwoProgStep {C : Type} (CoreStep ModStep ExtStep : C → C → Prop) : C → C → Prop where
+  | core {c1 c2} : CoreStep c1 c2 → TwoProgStep CoreStep ModStep ExtStep c1 c2
+  | mod  {c1 c2} : ModStep c1 c2 → TwoProgStep CoreStep ModStep ExtStep c1 c2
+  | ext  {c1 c2} : ExtStep c1 c2 → TwoProgStep CoreStep ModStep ExtStep c1 c2
+
+/-- Unlabeled reflexive-transitive closure (`Star`) over a step relation `R`. -/
+inductive Star {C : Type} (R : C → C → Prop) : C → C → Prop where
+  | refl (c : C) : Star R c c
+  | snoc {a b c : C} : Star R a b → R b c → Star R a c
+
+/-- **Linked-Callee Joint Trace Invariant Preservation (Proof D)**:
+    Combines core soundness (`CoreContract` + `JointInv` preservation), modular caller preservation
+    assuming `CoreContract`, and external-step preservation over any `Star (TwoProgStep ...)`. -/
+theorem linked_callee_joint_trace_preserves {C : Type}
+    (CoreStep ModStep ExtStep : C → C → Prop)
+    (CoreContract : C → C → Prop)
+    (JointInv : C → Prop)
+    (hCoreSound : ∀ c1 c2, CoreStep c1 c2 → CoreContract c1 c2 ∧ (JointInv c1 → JointInv c2))
+    (hModGivenCore : (∀ c1 c2, CoreStep c1 c2 → CoreContract c1 c2) → ∀ c1 c2, ModStep c1 c2 → JointInv c1 → JointInv c2)
+    (hExtPres : ∀ c1 c2, ExtStep c1 c2 → JointInv c1 → JointInv c2)
+    {c0 cN : C} (hTr : Star (TwoProgStep CoreStep ModStep ExtStep) c0 cN) (hInv0 : JointInv c0) :
+    JointInv cN := by
+  induction hTr with
+  | refl => exact hInv0
+  | snoc _ hStep ih =>
+    cases hStep with
+    | core h => exact (hCoreSound _ _ h).2 ih
+    | mod h => exact hModGivenCore (fun c1 c2 h => (hCoreSound c1 c2 h).1) _ _ h ih
+    | ext h => exact hExtPres _ _ h ih
+
 end LeanSVM.Verify

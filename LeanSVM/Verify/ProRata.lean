@@ -149,6 +149,173 @@ theorem proRata_adl_sum_le_shortfall
     simp only [List.map_cons, listSum, Nat.add_mul]
     exact Nat.add_le_add (mulDivNat_mul_le q (adlOld - adlNew) adlOld) ih
 
+theorem foldl_add_sum (l : List Nat) (acc : Nat) :
+    l.foldl (· + ·) acc = acc + l.foldl (· + ·) 0 := by
+  induction l generalizing acc with
+  | nil => rfl
+  | cons a as ih =>
+    simp only [List.foldl_cons, Nat.zero_add]
+    rw [ih (acc + a), ih a]
+    omega
+
+theorem div_add_div_le (a b den : Nat) (hden : 0 < den) :
+    a / den + b / den ≤ (a + b) / den := by
+  have h1 : a / den * den ≤ a := Nat.div_mul_le_self a den
+  have h2 : b / den * den ≤ b := Nat.div_mul_le_self b den
+  have h3 : (a / den + b / den) * den = a / den * den + b / den * den := by
+    rw [Nat.add_mul]
+  have h4 : (a / den + b / den) * den ≤ a + b := by
+    rw [h3]
+    exact Nat.add_le_add h1 h2
+  apply Nat.le_div_iff_mul_le hden |>.mpr
+  exact h4
+
+/-- Sum of `foldl` floored pro-rata claims never exceeds the floored aggregate ratio. -/
+theorem proRata_haircut_sum_le_pool (claims : List Nat) (num den : Nat)
+    (hDen : 0 < den) :
+    (claims.map (fun p => (p * num) / den)).foldl (· + ·) 0 ≤
+    ((claims.foldl (· + ·) 0) * num) / den := by
+  induction claims with
+  | nil => simp
+  | cons p ps ih =>
+    simp only [List.map_cons, List.foldl_cons, Nat.zero_add]
+    rw [foldl_add_sum (ps.map (fun p => (p * num) / den)) (p * num / den)]
+    rw [foldl_add_sum ps p]
+    have h1 : (ps.map (fun p => (p * num) / den)).foldl (· + ·) 0 ≤
+        ((ps.foldl (· + ·) 0) * num) / den := ih
+    have h2 : (p * num) / den + ((ps.foldl (· + ·) 0) * num) / den ≤
+        ((p + ps.foldl (· + ·) 0) * num) / den := by
+      rw [Nat.add_mul]
+      exact div_add_div_le (p * num) ((ps.foldl (· + ·) 0) * num) den hDen
+    have h3 : (p * num) / den + (ps.map (fun p => (p * num) / den)).foldl (· + ·) 0 ≤
+        (p * num) / den + ((ps.foldl (· + ·) 0) * num) / den :=
+      Nat.add_le_add_left h1 _
+    exact Nat.le_trans h3 h2
+
+/-- When `totalPosPnl ≤ pool`, pro-rata haircut pays out the exact claim `p`. -/
+theorem proRata_exact_payout_when_pool_ge_total (p totalPosPnl pool : Nat)
+    (hTotPos : 0 < totalPosPnl) (hPoolGe : totalPosPnl ≤ pool) :
+    (p * min pool totalPosPnl) / totalPosPnl = p := by
+  rw [Nat.min_eq_right hPoolGe]
+  exact Nat.mul_div_cancel p hTotPos
+
+private theorem singleLegClose_key_ineq (oi rawLeg rawSide : Nat)
+    (hLegPos : 0 < rawLeg) (hLegLe : rawLeg ≤ rawSide)
+    (hOiLe : oi ≤ rawSide) (hCase : rawSide < oi + rawLeg) :
+    (oi + rawLeg - rawSide) * rawSide ≤ rawLeg * oi := by
+  let _ := hLegPos
+  let _ := hCase
+  have h2 : rawLeg * rawSide = rawLeg * oi + rawLeg * (rawSide - oi) := by
+    have e := Nat.mul_add rawLeg oi (rawSide - oi)
+    rwa [Nat.add_comm oi (rawSide - oi), Nat.sub_add_cancel hOiLe] at e
+  have h3 : rawSide * rawSide = oi * rawSide + (rawSide - oi) * rawSide := by
+    have e := Nat.add_mul oi (rawSide - oi) rawSide
+    rwa [Nat.add_comm oi (rawSide - oi), Nat.sub_add_cancel hOiLe] at e
+  have h4 : rawLeg * (rawSide - oi) ≤ rawSide * (rawSide - oi) :=
+    Nat.mul_le_mul_right (rawSide - oi) hLegLe
+  have h5 : (oi + rawLeg) * rawSide ≤ rawLeg * oi + rawSide * rawSide := by
+    rw [Nat.add_mul, h2, h3, Nat.mul_comm (rawSide - oi) rawSide]
+    omega
+  have h7 : (oi + rawLeg - rawSide) * rawSide = (oi + rawLeg) * rawSide - rawSide * rawSide := by
+    rw [Nat.sub_mul, Nat.mul_comm rawSide rawSide]
+  have h8 : (oi + rawLeg) * rawSide - rawSide * rawSide
+      ≤ rawLeg * oi + rawSide * rawSide - rawSide * rawSide :=
+    Nat.sub_le_sub_right h5 _
+  rw [Nat.add_sub_cancel] at h8
+  rw [h7]
+  exact h8
+
+/-- Single-leg pro-rata OI reduction preserves `oi ≤ rawSide`. -/
+theorem singleLegClose_oi_le_raw (oi rawLeg rawSide : Nat)
+    (hLegPos : 0 < rawLeg) (hLegLe : rawLeg ≤ rawSide) (hOiLe : oi ≤ rawSide) :
+    oi - (rawLeg * oi) / rawSide ≤ rawSide - rawLeg := by
+  by_cases hCase : oi + rawLeg ≤ rawSide
+  · have hdiv : rawLeg * oi / rawSide ≤ rawLeg := by
+      apply Nat.div_le_of_le_mul
+      rw [Nat.mul_comm rawLeg oi]
+      exact Nat.mul_le_mul_right rawLeg hOiLe
+    have h1 : oi - rawLeg * oi / rawSide ≤ oi := Nat.sub_le _ _
+    have h2 : oi ≤ rawSide - rawLeg := by omega
+    exact Nat.le_trans h1 h2
+  · have hpos : 0 < rawSide := Nat.lt_of_lt_of_le hLegPos hLegLe
+    have hkey := singleLegClose_key_ineq oi rawLeg rawSide hLegPos hLegLe hOiLe (Nat.lt_of_not_ge hCase)
+    have hdiv : oi + rawLeg - rawSide ≤ rawLeg * oi / rawSide :=
+      (Nat.le_div_iff_mul_le hpos).mpr hkey
+    have hsub : oi - (rawLeg * oi / rawSide) ≤ oi - (oi + rawLeg - rawSide) :=
+      Nat.sub_le_sub_left hdiv oi
+    have hgoal : oi - (oi + rawLeg - rawSide) = rawSide - rawLeg := by omega
+    rw [hgoal] at hsub
+    exact hsub
+
+/-- Single-leg pro-rata close preserves (and weakly increases) the rational ADL ratio `oi / rawSide`. -/
+theorem singleLegClose_adl_nondecreasing (oi rawLeg rawSide : Nat)
+    (hLegLe : rawLeg ≤ rawSide) (hOiLe : oi ≤ rawSide) :
+    oi * (rawSide - rawLeg) ≤ (oi - (rawLeg * oi) / rawSide) * rawSide := by
+  let _ := hOiLe
+  have h1 : oi * (rawSide - rawLeg) = oi * rawSide - oi * rawLeg := Nat.mul_sub ..
+  have h2 : (oi - (rawLeg * oi) / rawSide) * rawSide
+      = oi * rawSide - (rawLeg * oi) / rawSide * rawSide := Nat.sub_mul ..
+  rw [h1, h2]
+  have h3 : (rawLeg * oi) / rawSide * rawSide ≤ rawLeg * oi := Nat.div_mul_le_self ..
+  have h4 : rawLeg * oi = oi * rawLeg := Nat.mul_comm ..
+  have h5 : oi * rawLeg ≤ oi * rawSide := Nat.mul_le_mul_left _ hLegLe
+  omega
+
+/-- Single-leg pro-rata close preserves (and weakly increases) the fixed-point `u64` ADL index `⌊oi * adlOne / rawSide⌋`. -/
+theorem singleLegClose_adl_u64_nondecreasing (oi rawLeg rawSide adlOne : Nat)
+    (hLegLt : rawLeg < rawSide) (hOiLe : oi ≤ rawSide) :
+    (oi * adlOne) / rawSide ≤ ((oi - (rawLeg * oi) / rawSide) * adlOne) / (rawSide - rawLeg) := by
+  let _ := hOiLe
+  have hR'Pos : 0 < rawSide - rawLeg := Nat.sub_pos_of_lt hLegLt
+  have hRawSidePos : 0 < rawSide := Nat.lt_of_le_of_lt (Nat.zero_le rawLeg) hLegLt
+  have hStep1 : oi * (rawSide - rawLeg) ≤ (oi - (rawLeg * oi) / rawSide) * rawSide := by
+    have h1 : ((rawLeg * oi) / rawSide) * rawSide ≤ rawLeg * oi := Nat.div_mul_le_self (rawLeg * oi) rawSide
+    have h2 : rawLeg * oi = oi * rawLeg := Nat.mul_comm rawLeg oi
+    have h3 : ((rawLeg * oi) / rawSide) * rawSide ≤ oi * rawLeg := by
+      rw [← h2]; exact h1
+    have h5 : oi * (rawSide - rawLeg) = oi * rawSide - oi * rawLeg := Nat.mul_sub oi rawSide rawLeg
+    have h6 : (oi - (rawLeg * oi) / rawSide) * rawSide = oi * rawSide - ((rawLeg * oi) / rawSide) * rawSide :=
+      Nat.sub_mul oi ((rawLeg * oi) / rawSide) rawSide
+    rw [h5, h6]
+    exact Nat.sub_le_sub_left h3 (oi * rawSide)
+  have hStep2 : ((oi * adlOne) / rawSide) * (rawSide - rawLeg) ≤ (oi - (rawLeg * oi) / rawSide) * adlOne := by
+    have hDiv : ((oi * adlOne) / rawSide) * rawSide ≤ oi * adlOne := Nat.div_mul_le_self (oi * adlOne) rawSide
+    have hA : ((oi * adlOne) / rawSide) * rawSide * (rawSide - rawLeg) ≤ oi * adlOne * (rawSide - rawLeg) :=
+      Nat.mul_le_mul_right (rawSide - rawLeg) hDiv
+    have hB : oi * (rawSide - rawLeg) * adlOne ≤ (oi - (rawLeg * oi) / rawSide) * rawSide * adlOne :=
+      Nat.mul_le_mul_right adlOne hStep1
+    have hC : ((oi * adlOne) / rawSide) * (rawSide - rawLeg) * rawSide ≤ (oi - (rawLeg * oi) / rawSide) * adlOne * rawSide := by
+      calc ((oi * adlOne) / rawSide) * (rawSide - rawLeg) * rawSide
+          = ((oi * adlOne) / rawSide) * rawSide * (rawSide - rawLeg) := by
+            rw [Nat.mul_right_comm]
+        _ ≤ oi * adlOne * (rawSide - rawLeg) := hA
+        _ = oi * (rawSide - rawLeg) * adlOne := by
+            rw [Nat.mul_right_comm]
+        _ ≤ (oi - (rawLeg * oi) / rawSide) * rawSide * adlOne := hB
+        _ = (oi - (rawLeg * oi) / rawSide) * adlOne * rawSide := by
+            rw [Nat.mul_right_comm]
+    exact Nat.le_of_mul_le_mul_right hC hRawSidePos
+  exact (Nat.le_div_iff_mul_le hR'Pos).mpr hStep2
+
+/-- Pro-rata leg OI reduction `⌊rawLeg * oi / rawSide⌋` never exceeds `oi`. -/
+theorem singleLegClose_cap_le_oi (oi rawLeg rawSide : Nat)
+    (hLegLe : rawLeg ≤ rawSide) :
+    (rawLeg * oi) / rawSide ≤ oi := by
+  cases rawSide with
+  | zero => simp
+  | succ rawSide =>
+    apply Nat.div_le_of_le_mul
+    exact Nat.mul_le_mul_right oi hLegLe
+
+/-- Closing the final leg (`rawLeg = rawSide > 0`) zeroes both effective `oi` and `rawSide`. -/
+theorem singleLegClose_last_leg_zeroes (oi rawSide : Nat)
+    (hRawPos : 0 < rawSide) (hOiLe : oi ≤ rawSide) :
+    oi - (rawSide * oi) / rawSide = 0 ∧ rawSide - rawSide = 0 := by
+  let _ := hOiLe
+  constructor
+  · rw [Nat.mul_comm, Nat.mul_div_cancel oi hRawPos, Nat.sub_self]
+  · exact Nat.sub_self rawSide
+
 /-! ### 3. Share-Pool Anti-Inflation & NAV Monotonicity -/
 
 /-- Minting `sh = ⌊d * S / V⌋` shares on deposit `d` preserves (and weakly improves) NAV:
@@ -243,5 +410,29 @@ theorem liveness_bounded_steps {α : Type} (Step : α → α → Prop)
     · obtain ⟨y, hs, hy, hlt⟩ := hStep x hx hg
       obtain ⟨z, hReach, hz, hgz⟩ := ih y hy (by omega)
       exact ⟨z, ReachWithin.step hs hReach, hz, hgz⟩
+
+/-- Transitivity of `ReachWithin` with additive step bound. -/
+theorem reachWithin_trans_and_mono {S : Type} (Step : S → S → Prop)
+    {k1 k2 : Nat} {a b c : S}
+    (h1 : ReachWithin Step k1 a b) (h2 : ReachWithin Step k2 b c) :
+    ReachWithin Step (k1 + k2) a c := by
+  induction h1 with
+  | refl x k =>
+    exact ReachWithin.mono h2 (Nat.le_add_left k2 k)
+  | @step k x y z hs _ ih =>
+    have h : k + k2 + 1 = k + 1 + k2 := Nat.add_right_comm k k2 1
+    exact h ▸ ReachWithin.step hs (ih h2)
+
+/-- Bounded-step wind-down termination (`Proof C`): any state with `activeLegs s0` active legs
+    reaches `activeLegs sN = 0` in at most `activeLegs s0` steps. -/
+theorem activeLegs_winddown_bounded_termination {S : Type}
+    (Inv : S → Prop) (activeLegs : S → Nat) (Step : S → S → Prop)
+    (hProg : ∀ s, Inv s → 0 < activeLegs s → ∃ s', Step s s' ∧ Inv s' ∧ activeLegs s' < activeLegs s)
+    (s0 : S) (hInv0 : Inv s0) :
+    ∃ sN, ReachWithin Step (activeLegs s0) s0 sN ∧ Inv sN ∧ activeLegs sN = 0 := by
+  obtain ⟨sN, hReach, hInvN, hGoal⟩ :=
+    liveness_bounded_steps Step Inv (fun s => activeLegs s = 0) activeLegs
+      (fun x hx hnx => hProg x hx (Nat.pos_of_ne_zero hnx)) s0 hInv0
+  exact ⟨sN, hReach, hInvN, hGoal⟩
 
 end LeanSVM.Verify

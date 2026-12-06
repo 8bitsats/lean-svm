@@ -174,6 +174,183 @@ theorem burn_redemption_monotone (sh otherSh totSh nav : Nat) (hLt : sh < totSh)
     (Nat.lt_of_le_of_lt (Nat.zero_le _) hLt) (Nat.sub_pos_of_lt hLt)
     (burn_nav_monotone sh totSh nav (Nat.le_of_lt hLt) (Nat.lt_of_le_of_lt (Nat.zero_le _) hLt))
 
+/-- Ceiled LP shares burned/required for `qty` assets in `(totSh, nav)`: `⌈qty * totSh / nav⌉` (or `0` when `nav = 0`). -/
+def sharesCeil (qty totSh nav : Nat) : Nat :=
+  if nav = 0 then 0 else (qty * totSh + nav - 1) / nav
+
+/-- Ceiled asset obligation for `sh` shares in `(totSh, nav)`: `⌈sh * nav / totSh⌉` (or `0` when `totSh = 0`). -/
+def assetsCeil (sh totSh nav : Nat) : Nat :=
+  if totSh = 0 then 0 else (sh * nav + totSh - 1) / totSh
+
+theorem sharesCeil_ge_sharesOf (qty totSh nav : Nat) :
+    sharesOf qty totSh nav ≤ sharesCeil qty totSh nav := by
+  by_cases h : nav = 0
+  · simp [sharesCeil, sharesOf, h]
+  · have hle : qty * totSh ≤ qty * totSh + nav - 1 := by omega
+    rw [sharesCeil, sharesOf, ite_eq_right h]
+    exact Nat.div_le_div_right hle
+
+theorem assetsCeil_ge_redemptionOf (sh totSh nav : Nat) :
+    redemptionOf sh totSh nav ≤ assetsCeil sh totSh nav := by
+  by_cases h : totSh = 0
+  · simp [redemptionOf, assetsCeil, h]
+  · have h1 : sh * nav / totSh ≤ (sh * nav + totSh - 1) / totSh :=
+      Nat.div_le_div_right (by omega)
+    simp [redemptionOf, assetsCeil, h]
+    exact h1
+
+/-- Burning ceiled shares `sharesCeil qty totSh nav < totSh` for `qty ≤ nav` assets
+    never decreases per-share NAV: `nav * (totSh - sharesCeil qty totSh nav) ≤ (nav - qty) * totSh`. -/
+theorem burnCeil_nav_monotone (qty totSh nav : Nat)
+    (hNav : 0 < nav) (hQty : qty ≤ nav) (hShLe : sharesCeil qty totSh nav ≤ totSh) :
+    nav * (totSh - sharesCeil qty totSh nav) ≤ (nav - qty) * totSh := by
+  let _ := hQty
+  have hne : nav ≠ 0 := by omega
+  have hdef : sharesCeil qty totSh nav = (qty * totSh + nav - 1) / nav := ite_eq_right hne
+  have h1 : nav * sharesCeil qty totSh nav + (qty * totSh + nav - 1) % nav
+      = qty * totSh + nav - 1 := by
+    rw [hdef]
+    exact Nat.div_add_mod _ _
+  have h2 : (qty * totSh + nav - 1) % nav < nav := Nat.mod_lt _ hNav
+  have key : qty * totSh ≤ nav * sharesCeil qty totSh nav := by omega
+  have h7 : nav * sharesCeil qty totSh nav ≤ nav * totSh :=
+    Nat.mul_le_mul (Nat.le_refl nav) hShLe
+  have h5 : nav * (totSh - sharesCeil qty totSh nav)
+      = nav * totSh - nav * sharesCeil qty totSh nav := Nat.mul_sub nav totSh _
+  have h6 : (nav - qty) * totSh = nav * totSh - qty * totSh := Nat.sub_mul nav qty totSh
+  rw [h5, h6]
+  omega
+
+/-- Burning ceiled shares `sharesCeil qty totSh nav < totSh` for `qty ≤ nav` assets
+    never reduces any remaining LP's floored redemption value. -/
+theorem burnCeil_redemption_monotone (qty otherSh totSh nav : Nat)
+    (hNav : 0 < nav) (hQty : qty ≤ nav) (hShLt : sharesCeil qty totSh nav < totSh) :
+    redemptionOf otherSh totSh nav ≤
+      redemptionOf otherSh (totSh - sharesCeil qty totSh nav) (nav - qty) := by
+  have hNe : nav ≠ 0 := by
+    intro hn
+    subst hn
+    omega
+  have hSc : sharesCeil qty totSh nav = (qty * totSh + nav - 1) / nav := by
+    rw [sharesCeil, ite_eq_right hNe]
+  have hTotPos : 0 < totSh := Nat.lt_of_le_of_lt (Nat.zero_le (sharesCeil qty totSh nav)) hShLt
+  have hScLe : sharesCeil qty totSh nav ≤ totSh := Nat.le_of_lt hShLt
+  have hNavSc : nav * sharesCeil qty totSh nav ≥ qty * totSh := by
+    have h1 : nav * ((qty * totSh + nav - 1) / nav) + (qty * totSh + nav - 1) % nav = qty * totSh + nav - 1 :=
+      Nat.div_add_mod (qty * totSh + nav - 1) nav
+    have h2 : (qty * totSh + nav - 1) % nav < nav := Nat.mod_lt _ hNav
+    have h3 : (qty * totSh + nav - 1) % nav ≤ nav - 1 := by
+      omega
+    calc nav * sharesCeil qty totSh nav
+        = nav * ((qty * totSh + nav - 1) / nav) := by
+          rw [hSc]
+      _ = qty * totSh + nav - 1 - (qty * totSh + nav - 1) % nav := by
+          have hsub : (qty * totSh + nav - 1) % nav ≤ qty * totSh + nav - 1 := by
+            omega
+          omega
+      _ ≥ qty * totSh + nav - 1 - (nav - 1) := Nat.sub_le_sub_left h3 _
+      _ = qty * totSh := by
+          have h5 : nav - 1 ≤ qty * totSh + nav - 1 := by
+            have h6 : nav - 1 ≤ nav := Nat.sub_le nav 1
+            have h7 : nav ≤ qty * totSh + nav := Nat.le_add_left nav (qty * totSh)
+            omega
+          omega
+  have hMain : nav * (totSh - sharesCeil qty totSh nav) ≤ (nav - qty) * totSh := by
+    have h1 : nav * (totSh - sharesCeil qty totSh nav) + nav * sharesCeil qty totSh nav = nav * totSh := by
+      rw [← Nat.mul_add, Nat.sub_add_cancel hScLe]
+    have h3 : nav * (totSh - sharesCeil qty totSh nav) + qty * totSh ≤ (nav - qty) * totSh + qty * totSh := by
+      calc nav * (totSh - sharesCeil qty totSh nav) + qty * totSh
+          ≤ nav * (totSh - sharesCeil qty totSh nav) + nav * sharesCeil qty totSh nav :=
+            Nat.add_le_add_left hNavSc (nav * (totSh - sharesCeil qty totSh nav))
+      _ = nav * totSh := h1
+      _ ≤ (nav - qty) * totSh + qty * totSh := by
+          have h4 : nav ≤ (nav - qty) + qty := by
+            have h5 : qty ≤ nav := hQty
+            have h6 : nav - qty + qty = nav := Nat.sub_add_cancel h5
+            omega
+          calc nav * totSh ≤ ((nav - qty) + qty) * totSh := Nat.mul_le_mul_right totSh h4
+            _ = (nav - qty) * totSh + qty * totSh := Nat.add_mul (nav - qty) qty totSh
+    exact Nat.le_of_add_le_add_right h3
+  exact nav_monotone_implies_redemption_monotone otherSh hTotPos
+    (Nat.sub_pos_of_lt hShLt) hMain
+
+/-- Liquidating `sh ≤ totSh` shares and deducting `min nav (assetsCeil sh totSh nav)` from `nav`
+    preserves `nav ≤ totSh` and the share-pool solvency ratio `(nav - aRem) * totSh ≤ nav * (totSh - sh)`. -/
+theorem liqCeil_assets_preserves_ratio (sh totSh nav : Nat)
+    (hTot : 0 < totSh) (hShLe : sh ≤ totSh) (hNavLe : nav ≤ totSh) :
+    let aRem := min nav (assetsCeil sh totSh nav)
+    nav - aRem ≤ totSh - sh ∧ (nav - aRem) * totSh ≤ nav * (totSh - sh) := by
+  by_cases hLe : assetsCeil sh totSh nav ≤ nav
+  · have hMin : min nav (assetsCeil sh totSh nav) = assetsCeil sh totSh nav := by
+      rw [Nat.min_eq_right hLe]
+    simp only [hMin]
+    have hTotNe : totSh ≠ 0 := Nat.ne_of_gt hTot
+    have hCeil : assetsCeil sh totSh nav = (sh * nav + totSh - 1) / totSh := by
+      unfold assetsCeil
+      simp [hTotNe]
+    have hMul : sh * nav ≤ totSh * assetsCeil sh totSh nav := by
+      rw [hCeil]
+      have h1 : totSh * ((sh * nav + totSh - 1) / totSh) + (sh * nav + totSh - 1) % totSh = sh * nav + totSh - 1 :=
+        Nat.div_add_mod _ _
+      have h2 : (sh * nav + totSh - 1) % totSh < totSh := Nat.mod_lt _ hTot
+      have h3 : sh * nav + totSh - 1 < sh * nav + totSh := by omega
+      omega
+    have hAeLeNav : assetsCeil sh totSh nav ≤ nav := hLe
+    have hShLeTot : sh ≤ totSh := hShLe
+    have hEq1 : (nav - assetsCeil sh totSh nav) * totSh + assetsCeil sh totSh nav * totSh = nav * totSh := by
+      rw [← Nat.add_mul, Nat.sub_add_cancel hAeLeNav]
+    have hEq2 : nav * (totSh - sh) + nav * sh = nav * totSh := by
+      rw [← Nat.mul_add, Nat.sub_add_cancel hShLeTot]
+    have hMul' : nav * sh ≤ assetsCeil sh totSh nav * totSh := by
+      have h1 : nav * sh = sh * nav := Nat.mul_comm nav sh
+      have h2 : assetsCeil sh totSh nav * totSh = totSh * assetsCeil sh totSh nav := Nat.mul_comm _ _
+      rw [h1, h2]
+      exact hMul
+    have hGoal2 : (nav - assetsCeil sh totSh nav) * totSh ≤ nav * (totSh - sh) := by
+      have h1 : (nav - assetsCeil sh totSh nav) * totSh + assetsCeil sh totSh nav * totSh =
+          nav * (totSh - sh) + nav * sh := by
+        rw [hEq1, hEq2]
+      omega
+    have hGoal1 : nav - assetsCeil sh totSh nav ≤ totSh - sh := by
+      have h1 : (nav - assetsCeil sh totSh nav) * totSh ≤ nav * (totSh - sh) := hGoal2
+      have h2 : nav * (totSh - sh) ≤ totSh * (totSh - sh) := Nat.mul_le_mul_right (totSh - sh) hNavLe
+      have h3 : (nav - assetsCeil sh totSh nav) * totSh ≤ totSh * (totSh - sh) := Nat.le_trans h1 h2
+      have h4 : (nav - assetsCeil sh totSh nav) * totSh ≤ (totSh - sh) * totSh := by
+        rw [Nat.mul_comm (totSh - sh) totSh]
+        exact h3
+      exact Nat.le_of_mul_le_mul_right h4 hTot
+    exact ⟨hGoal1, hGoal2⟩
+  · have hMin : min nav (assetsCeil sh totSh nav) = nav := by
+      rw [Nat.min_eq_left (Nat.le_of_lt (Nat.lt_of_not_le hLe))]
+    simp only [hMin]
+    constructor
+    · simp
+    · simp
+
+/-- Minting floored shares on depositing `qty` and immediately burning ceiled shares to withdraw `qty`
+    requires burning at least as many shares as were minted (`sharesOf ≤ sharesCeil`). -/
+theorem mint_then_burnCeil_roundtrip_no_profit (qty totSh nav : Nat)
+    (hTot : 0 < totSh) (hNav : 0 < nav) :
+    sharesOf qty totSh nav ≤ sharesCeil qty (totSh + sharesOf qty totSh nav) (nav + qty) := by
+  let _ := hTot
+  let newSh := sharesOf qty totSh nav
+  have hNewPos : 0 < nav + qty := by omega
+  unfold sharesCeil
+  have hZero : nav + qty ≠ 0 := Nat.ne_of_gt hNewPos
+  rw [ite_eq_right hZero]
+  apply (Nat.le_div_iff_mul_le hNewPos).mpr
+  have h1 : newSh * (nav + qty) ≤ qty * (totSh + newSh) := by
+    rw [Nat.mul_add, Nat.mul_add, Nat.mul_comm newSh qty]
+    exact Nat.add_le_add_right (sharesOf_mul_le qty totSh nav) (qty * newSh)
+  have h2 : qty * (totSh + newSh) ≤ qty * (totSh + newSh) + (nav + qty) - 1 := by
+    have h3 : 1 ≤ nav + qty := hNewPos
+    have h4 : qty * (totSh + newSh) + 1 ≤ qty * (totSh + newSh) + (nav + qty) :=
+      Nat.add_le_add_left h3 (qty * (totSh + newSh))
+    omega
+  calc newSh * (nav + qty)
+      ≤ qty * (totSh + newSh) := h1
+    _ ≤ qty * (totSh + newSh) + (nav + qty) - 1 := h2
+
 /-! ### 2. `List.sum` & `Nodup` Finite-Sum Helpers -/
 
 theorem listSum_eq_sum (xs : List Nat) : listSum xs = xs.sum := by
