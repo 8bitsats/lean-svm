@@ -2440,6 +2440,43 @@ where
         maxStack := max maxStack (← get).stackAllocBytes
       modify fun st => { st with stackAllocBytes := maxStack, callRetSlotOff? := savedRetSlot, callArgsPack? := savedArgsPack }
 
+/-- Fold redundant zero-test branches (`r == 0` / `r != 0`) in non-entry blocks whose
+    unique predecessor `p` across `f` already branched on `r == 0` / `r != 0` with
+    distinct targets (`pt != pe`), provided neither `b.params` nor `b.stmts` redefines
+    `r`. Preserves `b.stmts` intact and rewrites `b.term` to `.jmp`. -/
+def foldDecidedZeroTests (f : Func) : Func :=
+  let entryId := f.blocks[0]?.map (·.id)
+  let (blkMap, preds) := f.blocks.foldl
+    (init := (({} : Std.HashMap BlockId Block), ({} : Std.HashMap BlockId (Array BlockId))))
+    fun (bm, ps) b =>
+      let bm' := bm.insert b.id b
+      let ps' := b.term.succs.foldl (init := ps) fun m s =>
+        m.insert s ((m.getD s #[]).push b.id)
+      (bm', ps')
+  let blocks' := f.blocks.map fun b =>
+    if some b.id == entryId then b
+    else
+      match preds.getD b.id #[] with
+      | #[p] =>
+        if p == b.id then b
+        else
+          match blkMap.get? p with
+          | some pb =>
+            match pb.term, b.term with
+            | .brCmpImm pop r pImm pt _ pe _, .brCmpImm op r' bImm t tArgs e eArgs =>
+              if pImm == 0 && bImm == 0 &&
+                 (pop == .eq || pop == .ne) && pt != pe && (b.id == pt || b.id == pe) &&
+                 r' == r && (op == .eq || op == .ne) &&
+                 !b.params.contains r && !b.stmts.any (fun s => s.defReg? == some r) then
+                let nonZero := (pop == .ne) == (b.id == pt)
+                let takeTrue := (op == .ne) == nonZero
+                { b with term := if takeTrue then .jmp t tArgs else .jmp e eArgs }
+              else b
+            | _, _ => b
+          | none => b
+      | _ => b
+  { f with blocks := blocks' }
+
 /-- Lower a top-level Lean 4 Solana entrypoint declaration (`input : Ptr → SolanaM Unit` or `Ptr → UInt64`)
     from its monomorphic LCNF into an unoptimized `SbfIR.Program`. -/
 def lowerEntrypoint (env : Environment) (entryName : Name) : Except String Program := do
@@ -2481,7 +2518,11 @@ def lowerEntrypoint (env : Environment) (entryName : Name) : Except String Progr
   let initState : LowerState := { env, callCounts := counts }
   match action.run initState with
   | .ok (fn, finalSt) =>
-    return { entry := fn, helpers := finalSt.outlinedHelpers, rodata := finalSt.rodata.bytes }
+    return {
+      entry := foldDecidedZeroTests fn
+      helpers := finalSt.outlinedHelpers.map foldDecidedZeroTests
+      rodata := finalSt.rodata.bytes
+    }
   | .error e => .error e
 
 end LeanSVM.Compiler

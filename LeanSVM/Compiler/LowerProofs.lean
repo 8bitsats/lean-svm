@@ -4254,4 +4254,107 @@ theorem bne_custom_beq_not_raw_cmp (lst : LowerState) :
       .ok (none, lst) := by
   exact ⟨rfl, rfl⟩
 
+/-- **SOUNDNESS THEOREM (`foldDecidedZeroTests_polarity_exact`)**:
+    For every `pop, op ∈ {.eq, .ne}`, 64-bit register value `v : UInt64`, and edge
+    direction `isTrueEdge : Bool`, whenever `CmpOp.evalU64 pop v 0 = isTrueEdge`,
+    the folded polarity `(op == .ne) == ((pop == .ne) == isTrueEdge)` equals
+    `CmpOp.evalU64 op v 0` identically on all `2^64` register values `v`. -/
+theorem foldDecidedZeroTests_polarity_exact
+    (pop op : CmpOp) (v : UInt64) (isTrueEdge : Bool)
+    (hPop : pop = .eq ∨ pop = .ne) (hOp : op = .eq ∨ op = .ne)
+    (hEdge : CmpOp.evalU64 pop v 0 = isTrueEdge) :
+    CmpOp.evalU64 op v 0 = ((op == .ne) == ((pop == .ne) == isTrueEdge)) := by
+  rcases hPop with rfl | rfl <;> rcases hOp with rfl | rfl <;>
+    cases hEq : (v == 0) <;>
+    simp [CmpOp.evalU64, bne, hEq] at hEdge ⊢ <;>
+    rw [hEdge] <;> decide
+
+/-- Any `Stmt` whose `defReg?` is not `some r` leaves `st.vregs r` unchanged. -/
+theorem evalIRStmt_vreg_of_defReg_ne (s : Stmt) (st st' : IRState) (r : VReg)
+    (hNe : s.defReg? ≠ some r) (hExec : evalIRStmt s st = some st') :
+    st'.vregs r = st.vregs r := by
+  cases s with
+  | store _ _ _ _ | storeImm _ _ _ _ | storeStack _ _ _ | storeStackImm _ _ _ =>
+    simp only [evalIRStmt, Option.some.injEq] at hExec
+    rw [← hExec]; rfl
+  | syscall _ _ _ | call _ _ _ =>
+    simp only [evalIRStmt] at hExec; cases hExec
+  | constImm d _ | constRodata d _ | mov d _ | neg64 d _ | cmp _ d _ _ | load _ d _ _
+  | loadStack _ d _ | stackAddr d _ =>
+    simp only [Stmt.defReg?, ne_eq, Option.some.injEq] at hNe
+    simp only [evalIRStmt, Option.some.injEq] at hExec
+    rw [← hExec, IRState.setVReg_ne _ d r _ (Ne.symm hNe)]
+  | binOp _ d _ _ | binImm _ d _ _ =>
+    simp only [Stmt.defReg?, ne_eq, Option.some.injEq] at hNe
+    simp only [evalIRStmt] at hExec
+    split at hExec
+    · cases hExec
+    · split at hExec
+      · cases hExec
+      · simp only [Option.some.injEq] at hExec
+        rw [← hExec, IRState.setVReg_ne _ d r _ (Ne.symm hNe)]
+
+/-- Sequential execution of `stmts` preserves `st.vregs r` whenever no statement in `stmts`
+    defines `r`. -/
+theorem evalIRStmts_vreg_of_none_defReg (stmts : List Stmt) (st st' : IRState) (r : VReg)
+    (hNone : ∀ s ∈ stmts, s.defReg? ≠ some r) (hExec : evalIRStmts stmts st = some st') :
+    st'.vregs r = st.vregs r := by
+  induction stmts generalizing st with
+  | nil =>
+    simp only [evalIRStmts_nil, Option.some.injEq] at hExec
+    rw [hExec]
+  | cons s rest ih =>
+    simp only [evalIRStmts_cons] at hExec
+    cases hS : evalIRStmt s st with
+    | none => rw [hS] at hExec; cases hExec
+    | some st1 =>
+      rw [hS] at hExec
+      have h1 := evalIRStmt_vreg_of_defReg_ne s st st1 r (hNone s (List.mem_cons_self ..)) hS
+      have h2 := ih st1 (fun s' hs' => hNone s' (List.mem_cons_of_mem _ hs')) hExec
+      exact h2.trans h1
+
+/-- Block-level semantic preservation for `foldDecidedZeroTests`: under the SSA guards
+    (`!b.params.contains r` and `!b.stmts.any (fun s => s.defReg? == some r)`), folding
+    `.brCmpImm op r 0 t tArgs e eArgs` into `.jmp` preserves `evalIRBlock` identically. -/
+theorem foldDecidedZeroTests_block_exact
+    (b : Block) (pop op : CmpOp) (r : VReg) (t e : BlockId) (tArgs eArgs : Array VReg)
+    (isTrueEdge : Bool) (st0 : IRState) (edgeArgs : Array VReg)
+    (hPop : pop = .eq ∨ pop = .ne) (hOp : op = .eq ∨ op = .ne)
+    (hTerm : b.term = .brCmpImm op r 0 t tArgs e eArgs)
+    (hNoParam : b.params.contains r = false)
+    (hNoStmt : b.stmts.any (fun s => s.defReg? == some r) = false)
+    (hEdge : CmpOp.evalU64 pop (st0.vregs r) 0 = isTrueEdge) :
+    let b' : Block :=
+      { b with term := if (op == .ne) == ((pop == .ne) == isTrueEdge) then .jmp t tArgs else .jmp e eArgs }
+    evalIRBlock b' (bindBlockParams b.params edgeArgs st0) =
+      evalIRBlock b (bindBlockParams b.params edgeArgs st0) := by
+  dsimp only [evalIRBlock]
+  cases hStmts : evalIRStmts b.stmts.toList (bindBlockParams b.params edgeArgs st0) with
+  | none => rfl
+  | some st1 =>
+    have hNotInParams : r ∉ b.params := by
+      intro hr
+      have hc : b.params.contains r = true := Array.contains_iff_mem.mpr hr
+      rw [hNoParam] at hc; cases hc
+    have hParamBind : (bindBlockParams b.params edgeArgs st0).vregs r = st0.vregs r := by
+      apply bindParallelVals_vregs_not_mem
+      intro p u hmem hpEq
+      subst hpEq
+      exact hNotInParams (Array.mem_toList_iff.mp (List.of_mem_zip hmem).1)
+    have hNoneStmt : ∀ s ∈ b.stmts.toList, s.defReg? ≠ some r := by
+      intro s hs hEq
+      have ha : b.stmts.any (fun s => s.defReg? == some r) = true := by
+        rw [← Array.any_toList]
+        exact List.any_eq_true.mpr ⟨s, hs, by simp [hEq]⟩
+      rw [hNoStmt] at ha; cases ha
+    have hStmtPres : st1.vregs r = (bindBlockParams b.params edgeArgs st0).vregs r :=
+      evalIRStmts_vreg_of_none_defReg b.stmts.toList _ st1 r hNoneStmt hStmts
+    have hRegEq : st1.vregs r = st0.vregs r := hStmtPres.trans hParamBind
+    have hPol := foldDecidedZeroTests_polarity_exact pop op (st1.vregs r) isTrueEdge hPop hOp
+      (by rwa [hRegEq])
+    have hSx0 : signExt32 0 = 0 := rfl
+    rw [hTerm]
+    simp only [evalIRTerm, hSx0, hPol]
+    cases ((op == .ne) == ((pop == .ne) == isTrueEdge)) <;> rfl
+
 end LeanSVM.Compiler.LowerProofs
