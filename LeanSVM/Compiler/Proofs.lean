@@ -5323,7 +5323,7 @@ theorem checkProgramCFG_sound (prog : Program) (h : checkProgramCFG prog = true)
   unfold checkProgramCFG at h
   dsimp only at h
   simp only [Bool.and_eq_true, List.all_eq_true] at h
-  rcases h with ⟨⟨⟨⟨_, _⟩, hentryCFG⟩, hentryCalls⟩, hhelpers⟩
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hentryCFG⟩, _⟩, hentryCalls⟩, hhelpers⟩
   have hBlocksExtract : ∀ (f : Func), checkBlocksCFG f.params f.blocks.toList = true →
       f.params.size ≤ 5 ∧
       (findBlock? f.blocks.toList 0).isSome = true ∧
@@ -5353,7 +5353,7 @@ theorem checkProgramCFG_sound (prog : Program) (h : checkProgramCFG prog = true)
     rcases List.mem_map.mp hmemLbl with ⟨hfn, hfnMem, hfnEq⟩
     exact ⟨hfn, hfnMem, hfnEq⟩
   · have hh := hhelpers f hmem
-    have hb := hBlocksExtract f hh.1
+    have hb := hBlocksExtract f hh.1.1
     refine ⟨hb.1, hb.2.1, fun blk hblk => ⟨(hb.2.2 blk hblk).1, (hb.2.2 blk hblk).2, ?_⟩⟩
     intro s hs dst? lbl args hsEq; subst hsEq
     have hlbl := hh.2 blk hblk (.call dst? lbl args) hs
@@ -5537,7 +5537,7 @@ theorem checkAllocCert_stack_frame_sound (f : Func) (alloc : AllocResult)
   unfold checkAllocCert at hcert
   dsimp only at hcert
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hcert
-  refine ⟨hcert.1.1.1.1.1, hcert.1.1.1.1.2, ?_⟩
+  refine ⟨hcert.1.1.1.1.1.1.1, hcert.1.1.1.1.1.1.2, ?_⟩
   intro blk hblk s hs v hv off hoff
   have hblkOk := hcert.2 blk hblk
   have hstmtsOk := hblkOk.2
@@ -5637,11 +5637,12 @@ theorem checkFuncSSA_sound (params : Array VReg) (blocks : List Block)
 /-- **THEOREM (Post-Peephole SIMD-0174 Safety: Zero `SUB64_IMM`/`SUB32_IMM` in Validated Binaries)**:
     Whenever `checkSbpfProgram insns = true` (mandatory gate in `Driver.compileEntrypoint`),
     NO instruction in `insns` is `.alu64Imm .sub _ _` or `.alu32Imm .sub _ _`! -/
-theorem checkSbpfProgram_forbids_subImm (insns : List Insn) (h : checkSbpfProgram insns = true) :
+theorem checkSbpfProgram_forbids_subImm (insns : List Insn) (rodataSize : Nat := 0)
+    (h : checkSbpfProgram insns rodataSize = true) :
     ∀ insn ∈ insns,
       (∀ d imm, insn ≠ .alu64Imm .sub d imm) ∧
       (∀ d imm, insn ≠ .alu32Imm .sub d imm) := by
-  have hall := (checkSbpfProgram_sound insns h).1
+  have hall := (checkSbpfProgram_sound insns rodataSize h).1
   intro insn hmem
   have hok := hall insn hmem
   constructor

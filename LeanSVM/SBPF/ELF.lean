@@ -119,7 +119,7 @@ def emitElf (insns : Array Insn) (rodata : ByteArray) :
     else
       ByteArray.empty
   let rodataBaseVaddr : UInt64 := if hasRodata then 8 else 0
-  let asm ← assemble insns rodataBaseVaddr
+  let asm ← assemble insns rodataBaseVaddr rodata.size
 
   let phnum : Nat := if hasRodata then 2 else 1
   let phEnd : Nat := 64 + 56 * phnum -- 120 (1 PHDR) or 176 (2 PHDRs): both 8-byte aligned!

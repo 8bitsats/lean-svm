@@ -1399,6 +1399,7 @@ def validateFuncRefinementFull (helpers : List Func) (f : Func) (alloc : AllocRe
   let totalStack := alloc.totalStackBytes
   (f.params.size ≤ 5) &&
   checkAllocCert f alloc inCert outCert &&
+  (alloc.orderedBlocks[0]?.map (·.id) == some 0) &&
   blocksLookupEquiv f.blocks.toList alloc.orderedBlocks.toList &&
   (match findBlock? alloc.orderedBlocks.toList 0 with
    | some b0 => b0.params.isEmpty && (lookupLive inCert 0).all (fun v => f.params.contains v)
@@ -1429,6 +1430,8 @@ structure FuncCert where
 /-- Decidable whole-program validator for a complete multi-function `Program` (`entry` + `helpers`). -/
 def validateProgramRefinement (prog : Program) (entryCert : FuncCert)
     (helperCerts : List FuncCert) : Bool :=
+  prog.entry.isEntry &&
+  prog.helpers.toList.all (!·.isEntry) &&
   checkProgramCFG prog &&
   (entryCert.func.name == prog.entry.name &&
    entryCert.func.params == prog.entry.params &&

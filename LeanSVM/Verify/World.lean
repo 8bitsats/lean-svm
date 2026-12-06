@@ -128,7 +128,7 @@ structure ChainAcct where
   data       : ByteArray
   executable : Bool := false
 
-/-- SPL Token v1 field accessors on a persistent `ChainAcct`. -/
+/-- SPL Token v1 field accessors on a persistent `ChainAcct` (complete 165-byte `Account` layout). -/
 def ChainAcct.splMint (a : ChainAcct) : Pubkey := byteArrayReadPubkey a.data 0
 def ChainAcct.splOwner (a : ChainAcct) : Pubkey := byteArrayReadPubkey a.data 32
 def ChainAcct.splAmount (a : ChainAcct) : UInt64 := byteArrayReadU64 a.data 64
@@ -136,6 +136,9 @@ def ChainAcct.splDelegateOpt (a : ChainAcct) : UInt32 := byteArrayReadU32 a.data
 def ChainAcct.splDelegate (a : ChainAcct) : Pubkey := byteArrayReadPubkey a.data 76
 def ChainAcct.splState (a : ChainAcct) : UInt8 := byteArrayRead a.data 108
 def ChainAcct.splIsNative (a : ChainAcct) : UInt32 := byteArrayReadU32 a.data 109
+def ChainAcct.splDelegatedAmount (a : ChainAcct) : UInt64 := byteArrayReadU64 a.data 121
+def ChainAcct.splCloseAuthOpt (a : ChainAcct) : UInt32 := byteArrayReadU32 a.data 129
+def ChainAcct.splCloseAuth (a : ChainAcct) : Pubkey := byteArrayReadPubkey a.data 133
 
 /-- Predicate: `a` is an initialized 165-byte SPL Token v1 account. -/
 def ChainAcct.isInitSplTokenV1 (a : ChainAcct) : Prop :=
@@ -1051,7 +1054,10 @@ def ExternalCannotSign (isOffCurve : IsOffCurvePda) (isProgPda : Pubkey → Prop
          account since `SystemProgram::Assign` requires zeroed data),
        - SPL Token v1 External Authority Rule (initialized SPL Token v1 accounts whose owner and
          active delegate both satisfy `ExternalCannotSign` cannot be debited/closed/hijacked,
-         while unsolicited credits/donations ARE allowed!),
+         while unsolicited credits/donations ARE allowed! Note: `CloseAccount` with an explicit
+         `close_authority` on zero-balance or native-wSOL accounts is modeled separately via
+         `SplTokenV1AcctRuleFull` in `MessageLayer.lean`; standard vaults initialized by
+         `InitializeAccount3` have `splCloseAuthOpt = 0` and `splDelegateOpt = 0`),
        - Non-decreasing slot (`c.slot ≤ c'.slot`). -/
 inductive ChainStep (progId : Pubkey) (entrypoint : Ptr → SolanaM Unit)
     (isOffCurve : IsOffCurvePda) (isProgPda : Pubkey → Prop)

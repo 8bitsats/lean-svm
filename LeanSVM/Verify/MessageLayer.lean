@@ -313,6 +313,40 @@ def SplTokenV1AcctRule (signers : List Pubkey) (a : ChainAcct) (post : Option Ch
   (a.splOwner ∈ signers) ∨
   (a.splDelegateOpt ≠ 0 ∧ a.splDelegate ∈ signers)
 
+/-- **Full SPL Token v1 Per-Account Authority Rule Including `close_authority` (`SplTokenV1AcctRuleFull`)**:
+    Refines `SplTokenV1AcctRule` by also modeling SPL Token v1's `CloseAccount` / `SetAuthority(CloseAccount)`
+    close authority (`a.splCloseAuthOpt ≠ 0 ∧ a.splCloseAuth ∈ signers`) on closeable accounts
+    (either zero balance `a.splAmount = 0`, wrapped-SOL native `a.splIsNative ≠ 0`, or close-authority
+    reassignment), while preserving `splCloseAuthOpt` / `splCloseAuth` on non-authorized transitions. -/
+def SplTokenV1AcctRuleFull (signers : List Pubkey) (a : ChainAcct) (post : Option ChainAcct) : Prop :=
+  (∃ a', post = some a' ∧
+    a'.isInitSplTokenV1 ∧
+    a'.splMint = a.splMint ∧ a'.splOwner = a.splOwner ∧
+    a'.splDelegateOpt = a.splDelegateOpt ∧ a'.splDelegate = a.splDelegate ∧
+    a'.splCloseAuthOpt = a.splCloseAuthOpt ∧ a'.splCloseAuth = a.splCloseAuth ∧
+    a.splAmount.toNat ≤ a'.splAmount.toNat) ∨
+  (a.splOwner ∈ signers) ∨
+  (a.splDelegateOpt ≠ 0 ∧ a.splDelegate ∈ signers) ∨
+  (a.splCloseAuthOpt ≠ 0 ∧ a.splCloseAuth ∈ signers)
+
+/-- Whenever `close_authority` is absent (`splCloseAuthOpt = 0`, e.g. `InitializeAccount3`) or
+    cannot sign (`ExternalCannotSign`), `SplTokenV1AcctRuleFull` implies `SplTokenV1AcctRule`
+    (preserving full backwards compatibility with `AgaveExternalIxStep` and `externalTx`). -/
+theorem splTokenV1AcctRuleFull_implies_acctRule
+    {isOffCurve : IsOffCurvePda} {isProgPda allowedSigners : Pubkey → Prop}
+    {signers : List Pubkey} {a : ChainAcct} {post : Option ChainAcct}
+    (hSigsValid : ExternalSignersValid isOffCurve isProgPda allowedSigners signers)
+    (hNoClose : a.splCloseAuthOpt = 0 ∨ ExternalCannotSign isOffCurve isProgPda allowedSigners a.splCloseAuth)
+    (hFull : SplTokenV1AcctRuleFull signers a post) :
+    SplTokenV1AcctRule signers a post := by
+  rcases hFull with ⟨a', hPost, hInit, hMint, hOwn, hDelOpt, hDel, _, _, hAmt⟩ | hOwnIn | hDelIn | ⟨hClsNz, hClsIn⟩
+  · exact Or.inl ⟨a', hPost, hInit, hMint, hOwn, hDelOpt, hDel, hAmt⟩
+  · exact Or.inr (Or.inl hOwnIn)
+  · exact Or.inr (Or.inr hDelIn)
+  · rcases hNoClose with hClsZero | hClsCannot
+    · exact absurd hClsZero hClsNz
+    · exact absurd hClsCannot (hSigsValid a.splCloseAuth hClsIn)
+
 /-- **Agave Post-Instruction Runtime Rules for ANY External Program (`AgaveExternalIxStep`, W3)**:
     1. `slotMono`: non-decreasing slot (`c.slot ≤ c'.slot`).
     2. `ownerRule`: accounts with `a.owner ≠ extProgId` keep `owner`/`data`/`executable` and

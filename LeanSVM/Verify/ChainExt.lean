@@ -173,6 +173,28 @@ def isProgInv (progId : Pubkey) (mem : UInt64 → UInt8) (inv : CpiInvocation) :
   memReadU64 mem (inv.progKeyPtr + 16) = progId.w2 ∧
   memReadU64 mem (inv.progKeyPtr + 24) = progId.w3
 
+private theorem list_any_of_getElem? {α : Type} {l : List α} {p : α → Bool} {idx : Nat} {a : α}
+    (hGet : l[idx]? = some a) (hp : p a = true) : l.any p = true := by
+  induction l generalizing idx with
+  | nil => simp at hGet
+  | cons x xs ih =>
+    cases idx with
+    | zero => simp only [List.getElem?_cons_zero, Option.some.injEq] at hGet; subst hGet; simp [List.any_cons, hp]
+    | succ k => simp only [List.getElem?_cons_succ] at hGet; simp [List.any_cons, ih hGet]
+
+/-- Effective writability at ANY meta index `idx` implies `cpiMetaAllowsWrite`. -/
+theorem cpiCalleeIsWritable_implies_cpiMetaAllowsWrite (mem : UInt64 → UInt8)
+    (inv : CpiInvocation) (idx : Nat) (info : CpiAccountInfo)
+    (h : cpiCalleeIsWritable mem inv idx info = true) :
+    cpiMetaAllowsWrite mem inv info = true := by
+  unfold cpiCalleeIsWritable at h; unfold cpiMetaAllowsWrite
+  by_cases hBad : (!info.isWritable || inv.metasLen == 0 || inv.metasPtr == 0) = true
+  · simp [hBad] at h
+  · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    cases hGet : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
+    | none => simp [hGet] at h
+    | some m => rw [hGet] at h; exact list_any_of_getElem? hGet h
+
 /-- **General Agave CPI Runtime Policy (`CpiPolicy progId h`)**:
     Models ANY Agave-valid CPI handler `h : CpiHandler` executed inside `progId`:
     1. **Canonical SPL Token v1 & System Program:** agrees identically with `defaultCpiHandler`
@@ -181,12 +203,13 @@ def isProgInv (progId : Pubkey) (mem : UInt64 → UInt8) (inv : CpiInvocation) :
        When `inv` targets any external program (`¬ isSplTokenV1Inv mem inv ∧ ¬ isSystemProgInv mem inv ∧
        ¬ isProgInv progId mem inv`; note self-CPI `isProgInv progId` is unconstrained because callers
        like Percolator never self-invoke), `h` may run ANY arbitrary code, constrained ONLY by
-       Agave's exact runtime isolation rules:
-       - Read-only infos (`cpiCalleeIsWritable = false`): **ZERO** mutations (neither data, nor
+       Agave's exact multi-meta runtime isolation rules (`cpiMetaAllowsWrite` checks ALL metas
+       matching `info.keyPtr`, not just meta index 0!):
+       - Read-only infos (`cpiMetaAllowsWrite = false`): **ZERO** mutations (neither data, nor
          lamports, nor dataLen)!
        - Writable non-callee-owned infos: **ZERO** data or dataLen mutations; lamports may ONLY
          increase (cannot debit non-owned accounts).
-       - Writable callee-owned infos (`cpiCalleeIsWritable = true ∧ ownerPtr = progKeyPtr`):
+       - Writable callee-owned infos (`cpiMetaAllowsWrite = true ∧ ownerPtr = progKeyPtr`):
          may modify own data + realloc (`[dataPtr .. dataPtr + dataLen + 10240)`), own lamports
          (`lamportsPtr .. +8`), and own dataLen (`lamportsPtr + 8 .. +8` and `infoPtr + 16 .. +8`).
        - Caller stack frames (`< ACC_MEM_LO`) outside writable callee-owned `infoPtr + 16 .. +8`
@@ -201,22 +224,22 @@ def CpiPolicy (progId : Pubkey) (h : VerifyCpiHandler) : Prop :=
     h mem inv = (0, mem') →
     (∀ x : UInt64,
       (∀ info ∈ inv.infos,
-        cpiCalleeIsWritable mem inv 0 info = true →
+        cpiMetaAllowsWrite mem inv info = true →
         memEq32 mem info.ownerPtr inv.progKeyPtr = true →
         ¬ inSpanNat info.dataPtr (info.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat) x) →
       (∀ info ∈ inv.infos,
-        cpiCalleeIsWritable mem inv 0 info = true →
+        cpiMetaAllowsWrite mem inv info = true →
         ¬ inSpan info.lamportsPtr 8 x) →
       (∀ info ∈ inv.infos,
-        cpiCalleeIsWritable mem inv 0 info = true →
+        cpiMetaAllowsWrite mem inv info = true →
         memEq32 mem info.ownerPtr inv.progKeyPtr = true →
         ¬ inSpan (info.infoPtr + 16) 8 x ∧ ¬ inSpan (info.lamportsPtr + 8) 8 x) →
       mem' x = mem x) ∧
     (∀ info ∈ inv.infos,
-      cpiCalleeIsWritable mem inv 0 info = true →
+      cpiMetaAllowsWrite mem inv info = true →
       memEq32 mem info.ownerPtr inv.progKeyPtr = false →
       (∀ info' ∈ inv.infos,
-        cpiCalleeIsWritable mem inv 0 info' = true →
+        cpiMetaAllowsWrite mem inv info' = true →
         memEq32 mem info'.ownerPtr inv.progKeyPtr = true →
         ∀ k : Nat, k < 8 →
           ¬ inSpanNat info'.dataPtr (info'.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat)
@@ -227,14 +250,14 @@ def CpiPolicy (progId : Pubkey) (h : VerifyCpiHandler) : Prop :=
         ACC_MEM_LO.toNat ≤ info.dataPtr.toNat) →
       ∀ x : UInt64, x.toNat < ACC_MEM_LO.toNat →
         (∀ info ∈ inv.infos,
-          cpiCalleeIsWritable mem inv 0 info = true →
+          cpiMetaAllowsWrite mem inv info = true →
           memEq32 mem info.ownerPtr inv.progKeyPtr = true →
           ¬ inSpan (info.infoPtr + 16) 8 x) →
         mem' x = mem x))
 
 /-- **Generic Single-Writable-Callee CPI Isolation (Derived Directly from `CpiPolicy`!)**:
     For ANY CPI invocation under `CpiPolicy progId h` targeting a non-SPL, non-System,
-    non-self callee where ONLY `info0` is writable (and all other passed infos are read-only),
+    non-self callee where ONLY `info0` is writable across all CPI metas (`cpiMetaAllowsWrite`),
     EVERY byte outside `info0`'s own `[lamports, dataLen, data + realloc)` region and
     `info0.infoPtr + 16 .. +24` is unconditionally preserved (`mem' x = mem x`)! -/
 theorem cpiPolicy_single_writable_isolation {progId : Pubkey} {h : VerifyCpiHandler}
@@ -243,7 +266,7 @@ theorem cpiPolicy_single_writable_isolation {progId : Pubkey} {h : VerifyCpiHand
     (hNotSpl : ¬ isSplTokenV1Inv mem inv)
     (hNotSys : ¬ isSystemProgInv mem inv)
     (hNotSelf : ¬ isProgInv progId mem inv)
-    (hOnlyWrt : ∀ info ∈ inv.infos, cpiCalleeIsWritable mem inv 0 info = true → info = info0)
+    (hOnlyWrt : ∀ info ∈ inv.infos, cpiMetaAllowsWrite mem inv info = true → info = info0)
     (hOk : h mem inv = (0, mem')) :
     ∀ x : UInt64,
       ¬ inSpanNat info0.dataPtr (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat) x →
@@ -349,6 +372,8 @@ theorem mkSingleWritableWriterCpi_satisfies_cpiPolicy (progId : Pubkey) (off val
         obtain ⟨_, rfl⟩ := hOk
         simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
         obtain ⟨⟨⟨hW0, hO0⟩, hFit⟩, hNW⟩ := hCond
+        have hWM0 : cpiMetaAllowsWrite mem inv info0 = true :=
+          cpiCalleeIsWritable_implies_cpiMetaAllowsWrite mem inv 0 info0 hW0
         have hIn0 : info0 ∈ info0 :: rest := List.mem_cons_self
         have hFit' : info0.dataPtr.toNat + off.toNat + 8 ≤
             info0.dataPtr.toNat + (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat) :=
@@ -358,13 +383,13 @@ theorem mkSingleWritableWriterCpi_satisfies_cpiPolicy (progId : Pubkey) (off val
         refine ⟨fun x hND _ _ => ?_, fun info _ _ _ hDisj => ?_, fun hAccLo x hxLt _ => ?_⟩
         · exact memWriteU64_eq_of_not_inSpanNat mem info0.dataPtr off val x
             (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat)
-            hFit' hNW' (hND info0 hIn0 hW0 hO0)
+            hFit' hNW' (hND info0 hIn0 hWM0 hO0)
         · have hB : ∀ k : Nat, k < 8 →
               memWriteU64 mem (info0.dataPtr + off) val (info.lamportsPtr + UInt64.ofNat k) =
                 mem (info.lamportsPtr + UInt64.ofNat k) := fun k hk =>
             memWriteU64_eq_of_not_inSpanNat mem info0.dataPtr off val (info.lamportsPtr + UInt64.ofNat k)
               (info0.dataLen.toNat + MAX_PERMITTED_DATA_INCREASE.toNat)
-              hFit' hNW' (hDisj info0 hIn0 hW0 hO0 k hk)
+              hFit' hNW' (hDisj info0 hIn0 hWM0 hO0 k hk)
           have h0 : memWriteU64 mem (info0.dataPtr + off) val info.lamportsPtr = mem info.lamportsPtr := by
             simpa [u64_add_0] using hB 0 (by decide)
           have h1 : memWriteU64 mem (info0.dataPtr + off) val (info.lamportsPtr + 1) = mem (info.lamportsPtr + 1) := hB 1 (by decide)
@@ -469,15 +494,6 @@ theorem cpiPolicy_splInitializeAccount3_ok {progId : Pubkey} {h : VerifyCpiHandl
 
 /-! ### 2b. Agave-Exact `CpiPolicyAgave` (LiteSVM C2–C8, W2) & `cpi_frame_of_metas` -/
 
-private theorem list_any_of_getElem? {α : Type} {l : List α} {p : α → Bool} {idx : Nat} {a : α}
-    (hGet : l[idx]? = some a) (hp : p a = true) : l.any p = true := by
-  induction l generalizing idx with
-  | nil => simp at hGet
-  | cons x xs ih =>
-    cases idx with
-    | zero => simp only [List.getElem?_cons_zero, Option.some.injEq] at hGet; subst hGet; simp [List.any_cons, hp]
-    | succ k => simp only [List.getElem?_cons_succ] at hGet; simp [List.any_cons, ih hGet]
-
 private theorem memIsZero32_eq_false_of_not_sys {mem : UInt64 → UInt8} {inv : CpiInvocation}
     (hNotSys : ¬ isSystemProgInv mem inv) : memIsZero32 mem inv.progKeyPtr = false := by
   cases hz : memIsZero32 mem inv.progKeyPtr
@@ -497,19 +513,6 @@ private theorem splProgMatch_eq_false_of_not_spl {mem : UInt64 → UInt8} {inv :
   · rfl
   · exfalso; apply hNotSpl; simp only [Bool.and_eq_true, beq_iff_eq] at ht
     exact ⟨ht.1.1.1, ht.1.1.2, ht.1.2, ht.2⟩
-
-/-- Effective writability at ANY meta index `idx` implies `cpiMetaAllowsWrite`. -/
-theorem cpiCalleeIsWritable_implies_cpiMetaAllowsWrite (mem : UInt64 → UInt8)
-    (inv : CpiInvocation) (idx : Nat) (info : CpiAccountInfo)
-    (h : cpiCalleeIsWritable mem inv idx info = true) :
-    cpiMetaAllowsWrite mem inv info = true := by
-  unfold cpiCalleeIsWritable at h; unfold cpiMetaAllowsWrite
-  by_cases hBad : (!info.isWritable || inv.metasLen == 0 || inv.metasPtr == 0) = true
-  · simp [hBad] at h
-  · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at h ⊢
-    cases hGet : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[idx]? with
-    | none => simp [hGet] at h
-    | some m => rw [hGet] at h; exact list_any_of_getElem? hGet h
 
 /-- C8 (Read-only caller cannot be escalated): `info.isWritable = false → cpiMetaAllowsWrite = false`. -/
 theorem cpiMetaAllowsWrite_false_of_caller_ro (mem : UInt64 → UInt8)
@@ -621,19 +624,6 @@ def CpiPolicyAgaveStrict (progId : Pubkey) (h : VerifyCpiHandler) : Prop :=
   ∀ mem inv, ¬ isSplTokenV1Inv mem inv → ¬ isSystemProgInv mem inv →
     cpiPrivilegesValid mem inv = false → (h mem inv).1 ≠ 0
 
-private theorem memReadU64_eq_of_bytes_eq {mem mem' : UInt64 → UInt8} {p : UInt64}
-    (h : ∀ k : Nat, k < 8 → mem' (p + UInt64.ofNat k) = mem (p + UInt64.ofNat k)) :
-    memReadU64 mem' p = memReadU64 mem p := by
-  have h0 : mem' p = mem p := by simpa [u64_add_0] using h 0 (by decide)
-  have h1 : mem' (p + 1) = mem (p + 1) := h 1 (by decide)
-  have h2 : mem' (p + 2) = mem (p + 2) := h 2 (by decide)
-  have h3 : mem' (p + 3) = mem (p + 3) := h 3 (by decide)
-  have h4 : mem' (p + 4) = mem (p + 4) := h 4 (by decide)
-  have h5 : mem' (p + 4 + 1) = mem (p + 4 + 1) := by rw [u64_add_assoc]; exact h 5 (by decide)
-  have h6 : mem' (p + 4 + 2) = mem (p + 4 + 2) := by rw [u64_add_assoc]; exact h 6 (by decide)
-  have h7 : mem' (p + 4 + 3) = mem (p + 4 + 3) := by rw [u64_add_assoc]; exact h 7 (by decide)
-  unfold memReadU64 memReadU32; rw [h0, h1, h2, h3, h4, h5, h6, h7]
-
 /-- **Backward Compatibility (`cpiPolicy_implies_cpiPolicyAgave`)**:
     Every `ChainExt.CpiPolicy progId` handler automatically satisfies `CpiPolicyAgave progId`. -/
 theorem cpiPolicy_implies_cpiPolicyAgave {progId : Pubkey} {h : VerifyCpiHandler}
@@ -642,35 +632,12 @@ theorem cpiPolicy_implies_cpiPolicyAgave {progId : Pubkey} {h : VerifyCpiHandler
   obtain ⟨hFrame, hLam, hStack⟩ := hp.2 mem mem' inv hNotSpl hNotSys hNotSelf hOk
   refine ⟨?_, ?_, ?_⟩
   · intro x hND hNL hNDL _
-    exact hFrame x
-      (fun info hIn hW hO => hND info hIn (cpiCalleeIsWritable_implies_cpiMetaAllowsWrite mem inv 0 info hW) hO)
-      (fun info hIn hW => hNL info hIn (cpiCalleeIsWritable_implies_cpiMetaAllowsWrite mem inv 0 info hW))
-      (fun info hIn hW hO => hNDL info hIn (cpiCalleeIsWritable_implies_cpiMetaAllowsWrite mem inv 0 info hW) hO)
-  · intro info _ _ _ hDisjOwn hDisjLam hSameLamNotOwn
-    by_cases hEx : ∃ info'' ∈ inv.infos,
-        cpiCalleeIsWritable mem inv 0 info'' = true ∧ info''.lamportsPtr = info.lamportsPtr
-    · obtain ⟨info'', hIn'', hW0'', hEqPtr⟩ := hEx
-      have hNotOwn'' := hSameLamNotOwn info'' hIn''
-        (cpiCalleeIsWritable_implies_cpiMetaAllowsWrite mem inv 0 info'' hW0'') hEqPtr
-      have hRes := hLam info'' hIn'' hW0'' hNotOwn'' (fun info' hIn' hW0' hO' k hk => by
-        rw [hEqPtr]
-        exact (hDisjOwn info' hIn' (cpiCalleeIsWritable_implies_cpiMetaAllowsWrite mem inv 0 info' hW0') hO' k hk).1)
-      rw [hEqPtr] at hRes; exact hRes
-    · have hBytesEq : ∀ k : Nat, k < 8 →
-          mem' (info.lamportsPtr + UInt64.ofNat k) = mem (info.lamportsPtr + UInt64.ofNat k) := fun k hk =>
-        hFrame (info.lamportsPtr + UInt64.ofNat k)
-          (fun info' hIn' hW0' hO' =>
-            (hDisjOwn info' hIn' (cpiCalleeIsWritable_implies_cpiMetaAllowsWrite mem inv 0 info' hW0') hO' k hk).1)
-          (fun info' hIn' hW0' =>
-            hDisjLam info' hIn' (cpiCalleeIsWritable_implies_cpiMetaAllowsWrite mem inv 0 info' hW0')
-              (fun hEq => hEx ⟨info', hIn', hW0', hEq⟩) k hk)
-          (fun info' hIn' hW0' hO' =>
-            let hD := hDisjOwn info' hIn' (cpiCalleeIsWritable_implies_cpiMetaAllowsWrite mem inv 0 info' hW0') hO' k hk
-            ⟨hD.2.1, hD.2.2.1⟩)
-      rw [memReadU64_eq_of_bytes_eq hBytesEq]; exact Nat.le_refl _
+    exact hFrame x hND hNL hNDL
+  · intro info hIn hW hNotOwn hDisjOwn _ _
+    exact hLam info hIn hW hNotOwn (fun info' hIn' hW' hO' k hk =>
+      (hDisjOwn info' hIn' hW' hO' k hk).1)
   · intro hAccLo x hxLt hNoInfoDL
-    exact hStack (fun info hIn => ⟨(hAccLo info hIn).1, (hAccLo info hIn).2.1⟩) x hxLt
-      (fun info hIn hW0 hO => hNoInfoDL info hIn (cpiCalleeIsWritable_implies_cpiMetaAllowsWrite mem inv 0 info hW0) hO)
+    exact hStack (fun info hIn => ⟨(hAccLo info hIn).1, (hAccLo info hIn).2.1⟩) x hxLt hNoInfoDL
 
 theorem defaultCpiHandler_satisfies_cpiPolicyAgave (progId : Pubkey) :
     CpiPolicyAgave progId defaultCpiHandler :=

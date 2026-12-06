@@ -122,7 +122,7 @@ def compileEntrypointCertified (env : Environment) (entryName : Name) (opts : Co
     allInsns := allInsns ++ generateFuncCodeWithAlloc hf hc.alloc
     maxStack := max maxStack hc.alloc.totalStackBytes
     totalSpills := totalSpills + hc.alloc.spillCount
-  validateSbpfProgram entryName.toString allInsns
+  validateSbpfProgram entryName.toString allInsns optProg.rodata.size
   let helperCount := optProg.helpers.size
   let asmDump := if opts.dumpAsm then SBPF.formatProgram allInsns else ""
   let (elfBytes, assembled) ← SBPF.emitElf allInsns optProg.rodata
@@ -216,7 +216,7 @@ theorem compileEntrypoint_deterministic (env : Lean.Environment) (entryName : Le
             · cases h1
             · rename_i v hLoop2
               rw [hLoop2] at h2; dsimp only at h1 h2
-              cases hValS : validateSbpfProgram entryName.toString (peepholeOptimize v.fst) with
+              cases hValS : validateSbpfProgram entryName.toString (peepholeOptimize v.fst) prog.rodata.size with
               | error e => rw [hValS] at h1; cases h1
               | ok _ =>
                 rw [hValS] at h1 h2; dsimp only at h1 h2
@@ -285,7 +285,7 @@ theorem compileEntrypointCertified_certifies_all
                 rw [hRef] at h; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
                 split at h
                 · cases h
-                · cases hValS : validateSbpfProgram entryName.toString _ with
+                · cases hValS : validateSbpfProgram entryName.toString _ (OptimizeProofs.optimizeProgramWithCert prog).1.rodata.size with
                   | error _ => rw [hValS] at h; cases h
                   | ok _ =>
                     rw [hValS] at h; dsimp only at h

@@ -82,7 +82,7 @@ def compileEntrypoint (env : Environment) (entryName : Name) (opts : CompileOpti
     maxStack := max maxStack hc.alloc.totalStackBytes
     totalSpills := totalSpills + hc.alloc.spillCount
   let insns := SBPF.peepholeOptimize allInsns
-  validateSbpfProgram entryName.toString insns
+  validateSbpfProgram entryName.toString insns prog.rodata.size
   let alloc : AllocResult := { entryAlloc with totalStackBytes := maxStack, spillCount := totalSpills }
   let helperCount := optProg.helpers.size
   let asmDump := if opts.dumpAsm then SBPF.formatProgram insns else ""

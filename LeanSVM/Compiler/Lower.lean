@@ -97,11 +97,14 @@ structure LowerState where
   /-- Stack of active inlined-function frames for tail-recursion loop detection. -/
   activeRecLoops  : List (Name × BlockId × Array VReg × Array ValLayout) := []
   /-- Outlined pure scalar helper functions (compiled once, called via 1-CU sBPF `call`). -/
-  outlinedHelpers : Array Func := #[]
-  outlinedNames   : Std.HashMap Name String := {}
-  nextHelperId    : Nat := 0
+  outlinedHelpers   : Array Func := #[]
+  outlinedNames     : Std.HashMap Name String := {}
+  /-- Per-outlined-helper parameter-to-return pointer-taint summary:
+      `(paramFlows, usesPack, retPackOff?, isFallibleSvm)`. -/
+  outlinedParamFlow : Std.HashMap String (Array Bool × Bool × Option Int16 × Bool) := {}
+  nextHelperId      : Nat := 0
   /-- Total call-site counts in the entrypoint's call graph (for smart inline-vs-outline heuristics!). -/
-  callCounts      : Std.HashMap Name Nat := {}
+  callCounts        : Std.HashMap Name Nat := {}
 
 abbrev LowerM := StateT LowerState (Except String)
 
@@ -294,11 +297,12 @@ private def isCtor (env : Environment) (name : Name) : Bool :=
   | some (.ctorInfo _) => true
   | _ => false
 
-/-- Check if an LCNF type is a zero-cost erased type (`Unit`, `PUnit`, `SvmState`, `lcErased`). -/
+/-- Check if an LCNF type is a zero-cost erased type (`Unit`, `PUnit`, `SvmState`, `lcErased`).
+    NOTE: `lcAny` is NEVER erased (it represents an unspecialized/polymorphic runtime value). -/
 private def isErasedType (ty : Expr) : Bool :=
   match ty.consumeMData.getAppFn with
   | .const n _ =>
-    n == ``Unit || n == ``PUnit || n == ``LeanSVM.SvmState || n == `lcErased || n == `lcAny
+    n == ``Unit || n == ``PUnit || n == ``LeanSVM.SvmState || n == `lcErased
   | _ => false
 
 private def peelForallTy (e : Expr) : Expr :=
@@ -571,6 +575,49 @@ def packFieldsToLayouts (fields : Array Val) (idx : Nat) : List ValLayout → Lo
 termination_by ls => sizeOf ls
 end
 
+/-- Look up whether `v` was defined by a `.constImm` statement in the current function's blocks. -/
+private def findConstImm? (st : LowerState) (v : VReg) : Option UInt64 := Id.run do
+  for blk in st.blocks do
+    for s in blk.stmts do
+      match s with
+      | .constImm d c => if d == v then return some c
+      | _ => pure ()
+  return none
+
+/-- Guarantee an sBPF error exit code register is strictly non-zero (in Solana sBPF, `r0 == 0`
+    means SUCCESS!). Static non-zero constants pass through with 0 extra instructions;
+    static `0` maps to `Err.customBase`; dynamic values emit a `!= 0` fallback guard. -/
+private def ensureNonZeroErrReg (r : VReg) : LowerM VReg := do
+  match findConstImm? (← get) r with
+  | some c =>
+    if c != 0 then return r
+    else emitConst Err.customBase
+  | none =>
+    let nzBlk ← newBlock #[]
+    let zeroBlk ← newBlock #[]
+    let outReg ← freshVReg
+    let joinBlk ← newBlock #[outReg]
+    setTerm (.brCmpImm .ne r 0 nzBlk #[] zeroBlk #[])
+    switchBlock nzBlk
+    setTerm (.jmp joinBlk #[r])
+    switchBlock zeroBlk
+    let fallback ← emitConst Err.customBase
+    setTerm (.jmp joinBlk #[fallback])
+    switchBlock joinBlk
+    return outReg
+
+/-- Materialize an error code `Val` into a strictly non-zero `VReg` so `SolanaM.fail` /
+    `SvmStep.err` can NEVER exit `0` (Solana SUCCESS). -/
+private def ensureNonZeroErrVal (v : Val) : LowerM VReg := do
+  match v with
+  | .natLit n =>
+    if n % 18446744073709551616 == 0 then emitConst Err.customBase
+    else emitCheckedNatLit n
+  | .erased => emitConst Err.customBase
+  | _ =>
+    let r ← valToReg v
+    ensureNonZeroErrReg r
+
 /-- Map `Val` of a `SolanaM Unit` / `UInt64` entrypoint return to the `r0` exit code `VReg`. -/
 private def lowerEntryReturn (v : Val) : LowerM Unit := do
   match v with
@@ -586,16 +633,16 @@ private def lowerEntryReturn (v : Val) : LowerM Unit := do
     let r ← emitConst 0
     setTerm (.ret r)
   | .ctorVal 1 fields =>
-    -- `SvmStep.err code st` -> return `code`!
+    -- `SvmStep.err code st` -> return strictly non-zero `code`!
     let codeVal := fields.getD 0 .erased
-    let r ← valToReg codeVal
+    let r ← ensureNonZeroErrVal codeVal
     setTerm (.ret r)
   | .structVal fields =>
     -- e.g. `SolanaM.runEntry` returning `(code, st)`
     let r ← valToReg (fields.getD 0 .erased)
     setTerm (.ret r)
   | .dynCtor tag payloads _ =>
-    -- Dynamic `SvmStep Unit`: if tag == 0 -> return 0, else return payloads[0]
+    -- Dynamic `SvmStep Unit`: if tag == 0 -> return 0, else return strictly non-zero `payloads[0]`
     let okBlk ← newBlock
     let errBlk ← newBlock
     setTerm (.brCmpImm .eq tag 0 okBlk #[] errBlk #[])
@@ -604,7 +651,8 @@ private def lowerEntryReturn (v : Val) : LowerM Unit := do
     setTerm (.ret zeroReg)
     switchBlock errBlk
     if h : 0 < payloads.size then
-      setTerm (.ret payloads[0])
+      let r ← ensureNonZeroErrReg payloads[0]
+      setTerm (.ret r)
     else
       throw "entrypoint dynamic SvmStep error missing error-code payload register"
   | other => throw s!"unsupported entrypoint return value: {repr other}"
@@ -1184,6 +1232,12 @@ private def tryLowerPrimitiveBody (baseName : Name) (isRedArg : Bool) (vals nonE
       | _, _ => return none
     else return none
 
+  -- === Non-zero `SolanaM.fail` normalization (prevents `fail 0` from exiting with Solana SUCCESS!) ===
+  | ``LeanSVM.SolanaM.fail =>
+    let codeVal := nonErased.getD 0 .erased
+    let r ← ensureNonZeroErrVal codeVal
+    return some (.ctorVal 1 #[.reg r, .erased])
+
   -- === Zero-cost Unit / PUnit / SvmState constructors ===
   | ``Unit.unit | ``PUnit.unit => return some .erased
   | ``LeanSVM.SvmState.mk => return some .erased
@@ -1354,9 +1408,247 @@ private partial def containsSyscall (c : Code .pure) : Bool :=
     | .alt _ _ body _ | .default body | .ctorAlt _ body _ => containsSyscall body
   | _ => false
 
+/-- Primitives whose return value is loaded memory data, a syscall status, a boolean, or an
+    error code (NEVER a derived `stackAlloc` pointer). -/
+private def isNonPointerPropagatingPrim (baseName : Name) : Bool :=
+  baseName == ``LeanSVM.rawLoadU8 || baseName == ``LeanSVM.rawLoadU16 ||
+  baseName == ``LeanSVM.rawLoadU32 || baseName == ``LeanSVM.rawLoadU64 ||
+  baseName == ``LeanSVM.rawStoreU8 || baseName == ``LeanSVM.rawStoreU16 ||
+  baseName == ``LeanSVM.rawStoreU32 || baseName == ``LeanSVM.rawStoreU64 ||
+  baseName == ``LeanSVM.sysLog || baseName == ``LeanSVM.sysLog64 ||
+  baseName == ``LeanSVM.sysLogComputeUnits || baseName == ``LeanSVM.sysMemcpy ||
+  baseName == ``LeanSVM.sysMemset || baseName == ``LeanSVM.sysMemcmp ||
+  baseName == ``LeanSVM.sysSha256 || baseName == ``LeanSVM.sysGetClock ||
+  baseName == ``LeanSVM.sysGetRent || baseName == ``LeanSVM.sysSetReturnData ||
+  baseName == ``LeanSVM.sysInvokeSignedC ||
+  baseName == ``UInt64.decEq || baseName == `UInt64.beq ||
+  baseName == ``UInt64.decLt || baseName == `UInt64.blt ||
+  baseName == ``UInt64.decLe || baseName == `UInt64.ble ||
+  baseName == ``UInt32.decEq || baseName == `UInt32.beq ||
+  baseName == ``UInt32.decLt || baseName == `UInt32.blt ||
+  baseName == ``UInt32.decLe || baseName == `UInt32.ble ||
+  baseName == ``UInt16.decEq || baseName == `UInt16.beq ||
+  baseName == ``UInt16.decLt || baseName == `UInt16.blt ||
+  baseName == ``UInt16.decLe || baseName == `UInt16.ble ||
+  baseName == ``UInt8.decEq || baseName == `UInt8.beq ||
+  baseName == ``UInt8.decLt || baseName == `UInt8.blt ||
+  baseName == ``UInt8.decLe || baseName == `UInt8.ble ||
+  baseName == ``Nat.beq || baseName == ``Nat.decEq ||
+  baseName == ``Nat.ble || baseName == ``Nat.decLe ||
+  baseName == ``Nat.blt || baseName == ``Nat.decLt ||
+  baseName == ``Bool.decEq || baseName == ``Bool.beq ||
+  baseName == ``Bool.not || baseName == ``Bool.and ||
+  baseName == ``Bool.or || baseName == ``Bool.xor ||
+  baseName == ``LeanSVM.SolanaM.fail || baseName == ``LeanSVM.SvmStep.err
+
+/-- Conservatively check whether LCNF `c` may allocate via `stackAlloc` and return a
+    `stackAlloc`-derived pointer (directly, via arithmetic/constructors/projections, or via
+    transitive helper calls). Used by `shouldAutoOutline` so the compiler NEVER auto-outlines
+    helpers that return `stackAlloc` pointers (inlining them into the caller's frame instead). -/
+private partial def codeMayReturnStackAlloc
+    (env : Environment) (c : Code .pure)
+    (tainted : Std.HashSet FVarId := {})
+    (visited : Std.HashSet Name := {}) (fuel : Nat := 16) : Bool :=
+  if fuel == 0 then true
+  else
+    let argTainted (a : Arg .pure) : Bool :=
+      match a with
+      | .fvar fid => tainted.contains fid
+      | _ => false
+    match c with
+    | .return fid => tainted.contains fid
+    | .jmp _ args => args.any argTainted
+    | .let d k =>
+      let dTainted : Bool :=
+        match d.value with
+        | .const n _ args _ =>
+          let (baseName, _) := stripRedArg n
+          if baseName == ``LeanSVM.rawStackAlloc || baseName == ``LeanSVM.stackAlloc then
+            true
+          else if isNonPointerPropagatingPrim baseName then
+            false
+          else if isCtor env baseName then
+            args.any argTainted
+          else if args.any argTainted then
+            if visited.contains n then true
+            else match lookupDecl? env n with
+            | some subDecl =>
+              match subDecl.value with
+              | .code subBody =>
+                let subTainted : Std.HashSet FVarId :=
+                  (List.range subDecl.params.size).foldl (fun acc idx =>
+                    if argTainted (args.getD idx .erased) then
+                      acc.insert subDecl.params[idx]!.fvarId
+                    else acc) {}
+                codeMayReturnStackAlloc env subBody subTainted (visited.insert n) (fuel - 1)
+              | .extern _ => true
+            | none => true
+          else
+            if visited.contains n then false
+            else match lookupDecl? env n with
+            | some subDecl =>
+              match subDecl.value with
+              | .code subBody =>
+                codeMayReturnStackAlloc env subBody {} (visited.insert n) (fuel - 1)
+              | .extern _ => false
+            | none => false
+        | .proj _ _ structFid _ => tainted.contains structFid
+        | .fvar fid args => tainted.contains fid || args.any argTainted
+        | .lit _ | .erased => false
+      let tainted' := if dTainted then tainted.insert d.fvarId else tainted
+      codeMayReturnStackAlloc env k tainted' visited fuel
+    | .jp d k =>
+      codeMayReturnStackAlloc env k tainted visited fuel ||
+      codeMayReturnStackAlloc env d.value tainted visited fuel
+    | .fun d k _ =>
+      codeMayReturnStackAlloc env d.value tainted visited fuel ||
+      codeMayReturnStackAlloc env k tainted visited fuel
+    | .cases cs =>
+      let discrTainted := tainted.contains cs.discr
+      cs.alts.any fun a =>
+        match a with
+        | .alt _ params body _ =>
+          let t' := if discrTainted then params.foldl (fun s p => s.insert p.fvarId) tainted else tainted
+          codeMayReturnStackAlloc env body t' visited fuel
+        | .default body | .ctorAlt _ body _ =>
+          codeMayReturnStackAlloc env body tainted visited fuel
+    | .unreach _ => false
+
+/-- Fixed-point SSA/IR taint propagation on `f`: propagates `initTainted` through copies (`.mov`),
+    arithmetic/bitwise ops (`.binOp`, `.binImm`, `.neg64`), local stack slots (`.storeStack`/`.loadStack`),
+    known-offset stack memory stores/loads (`.store`/`.load`), block-parameter CFG edges, and calls
+    to already-outlined helpers (including packed-argument and fallible return-slot calls) whose
+    parameters flow to their return. -/
+private def propagateVRegTaint (f : Func) (initTainted : Std.HashSet VReg)
+    (helperParamFlow : Std.HashMap String (Array Bool × Bool × Option Int16 × Bool))
+    (callRetSlotOff? : Option Int16 := none) : Std.HashSet VReg := Id.run do
+  let mut blkMap : Std.HashMap BlockId Block := {}
+  let mut vregStackOff : Std.HashMap VReg Int16 := {}
+  for blk in f.blocks do
+    blkMap := blkMap.insert blk.id blk
+    for s in blk.stmts do
+      match s with
+      | .stackAddr d off => vregStackOff := vregStackOff.insert d off
+      | .mov d src =>
+        if let some off := vregStackOff.get? src then
+          vregStackOff := vregStackOff.insert d off
+      | .binImm .add64 d l imm =>
+        if let some off := vregStackOff.get? l then
+          vregStackOff := vregStackOff.insert d (Int16.ofInt (off.toInt + imm.toInt))
+      | _ => pure ()
+  let mut tainted := initTainted
+  let mut taintedStack : Std.HashSet Int16 := {}
+  let mut changed := true
+  while changed do
+    changed := false
+    for blk in f.blocks do
+      for s in blk.stmts do
+        match s with
+        | .mov d src =>
+          if tainted.contains src && !tainted.contains d then
+            tainted := tainted.insert d; changed := true
+        | .binOp _ d l r =>
+          if (tainted.contains l || tainted.contains r) && !tainted.contains d then
+            tainted := tainted.insert d; changed := true
+        | .binImm _ d l _ =>
+          if tainted.contains l && !tainted.contains d then
+            tainted := tainted.insert d; changed := true
+        | .neg64 d src =>
+          if tainted.contains src && !tainted.contains d then
+            tainted := tainted.insert d; changed := true
+        | .storeStack _ off v =>
+          if tainted.contains v && !taintedStack.contains off then
+            taintedStack := taintedStack.insert off; changed := true
+        | .loadStack _ d off =>
+          if taintedStack.contains off && !tainted.contains d then
+            tainted := tainted.insert d; changed := true
+        | .store _ base off v =>
+          if tainted.contains v then
+            if let some baseOff := vregStackOff.get? base then
+              let slotOff := Int16.ofInt (baseOff.toInt + off.toInt)
+              if !taintedStack.contains slotOff then
+                taintedStack := taintedStack.insert slotOff; changed := true
+        | .load _ d base off =>
+          if let some baseOff := vregStackOff.get? base then
+            let slotOff := Int16.ofInt (baseOff.toInt + off.toInt)
+            if taintedStack.contains slotOff && !tainted.contains d then
+              tainted := tainted.insert d; changed := true
+        | .call d? lbl args =>
+          let (flows, usesPack, retPackOff?, isFallible) := helperParamFlow.getD lbl (#[], false, none, false)
+          let mut hit := false
+          let directLimit := if usesPack then min 4 args.size else args.size
+          for idx in [0:directLimit] do
+            if tainted.contains args[idx]! && flows.getD idx false then
+              hit := true
+          if usesPack && args.size >= 5 then
+            if let some packBaseOff := vregStackOff.get? args[4]! then
+              for idx in [4:flows.size] do
+                if flows.getD idx false then
+                  let slotOff := Int16.ofInt (packBaseOff.toInt + ((idx - 4) * 8 : Int))
+                  if taintedStack.contains slotOff then
+                    hit := true
+          if hit then
+            if isFallible then
+              let retOff? :=
+                if usesPack && args.size >= 5 then
+                  match vregStackOff.get? args[4]!, retPackOff? with
+                  | some packBaseOff, some rpo => some (Int16.ofInt (packBaseOff.toInt + rpo.toInt))
+                  | _, _ => callRetSlotOff?
+                else
+                  match args.back? with
+                  | some outReg => vregStackOff.get? outReg |>.orElse fun _ => callRetSlotOff?
+                  | none => callRetSlotOff?
+              if let some retOff := retOff? then
+                if !taintedStack.contains retOff then
+                  taintedStack := taintedStack.insert retOff; changed := true
+            else if let some d := d? then
+              if !tainted.contains d then
+                tainted := tainted.insert d; changed := true
+        | _ => pure ()
+      let propagateEdge (tgt : BlockId) (args : Array VReg)
+          (t : Std.HashSet VReg) (ch : Bool) : Std.HashSet VReg × Bool := Id.run do
+        let mut t' := t
+        let mut ch' := ch
+        if let some tb := blkMap.get? tgt then
+          for idx in [0:min tb.params.size args.size] do
+            if t'.contains args[idx]! && !t'.contains tb.params[idx]! then
+              t' := t'.insert tb.params[idx]!
+              ch' := true
+        return (t', ch')
+      match blk.term with
+      | .jmp tgt args =>
+        let (t', ch') := propagateEdge tgt args tainted changed
+        tainted := t'; changed := ch'
+      | .br _ t ta e ea | .brCmp _ _ _ t ta e ea | .brCmpImm _ _ _ t ta e ea =>
+        let (t1, ch1) := propagateEdge t ta tainted changed
+        let (t2, ch2) := propagateEdge e ea t1 ch1
+        tainted := t2; changed := ch2
+      | .ret _ | .unreach => pure ()
+  return tainted
+
+/-- Check whether any `VReg` in `tainted` escapes `f` via `.ret` or via a fallible helper's
+    `outPtrInfo?` return-slot store; returns `some escapingVReg` if so. -/
+private def findEscapingTaintedRet? (f : Func) (tainted : Std.HashSet VReg)
+    (outPtrInfo? : Option (VReg × Int16)) : Option VReg := Id.run do
+  for blk in f.blocks do
+    if let some (outPtrReg, outOff) := outPtrInfo? then
+      for s in blk.stmts do
+        match s with
+        | .store _ base off v =>
+          if base == outPtrReg && off == outOff && tainted.contains v then
+            return some v
+        | _ => pure ()
+    match blk.term with
+    | .ret rv =>
+      if tainted.contains rv then
+        return some rv
+    | _ => pure ()
+  return none
+
 /-- Smart compiler-driven outlining decision:
     Automatically outlines shared helpers (`calls >= 2 && (size >= 18 || containsSyscall)`)
-    and large handlers (`size >= 48`) into 1-CU sBPF `call` frames WITHOUT `@[noinline]`! -/
+    and large handlers (`size >= 48`) into 1-CU sBPF `call` frames WITHOUT `@[noinline]`,
+    NEVER auto-outlining any helper that calls `stackAlloc` and can return a pointer/struct! -/
 private def shouldAutoOutline (env : Environment) (callCounts : Std.HashMap Name Nat) (d : Decl .pure) : Bool :=
   let n := d.name
   let ns := n.toString
@@ -1375,9 +1667,12 @@ private def shouldAutoOutline (env : Environment) (callCounts : Std.HashMap Name
   else
     match d.value with
     | .code body =>
-      let sz := codeSize body
-      let cnt := callCounts.getD n 0
-      (cnt >= 5 && sz >= 12) || (cnt >= 2 && (sz >= 16 || containsSyscall body)) || sz >= 44
+      if !isSvmStepUnitType d.type && codeMayReturnStackAlloc env body then
+        false
+      else
+        let sz := codeSize body
+        let cnt := callCounts.getD n 0
+        (cnt >= 5 && sz >= 12) || (cnt >= 2 && (sz >= 16 || containsSyscall body)) || sz >= 44
     | .extern _ => false
 
 /-- Compute multi-register `ValLayout` for every parameter of `d` and the total flat `VReg` count.
@@ -1674,7 +1969,7 @@ partial def lowerCode
                               let z ← emitConst 0
                               setTerm (.ret z)
                             | .ctorVal 1 fields =>
-                              let er ← valToReg (fields.getD 0 .erased)
+                              let er ← ensureNonZeroErrVal (fields.getD 0 .erased)
                               setTerm (.ret er)
                             | .dynCtor tag payloads _ =>
                               if h : 0 < payloads.size then
@@ -1686,7 +1981,8 @@ partial def lowerCode
                                 let z ← emitConst 0
                                 setTerm (.ret z)
                                 switchBlock errB
-                                setTerm (.ret payloads[0])
+                                let er ← ensureNonZeroErrReg payloads[0]
+                                setTerm (.ret er)
                               else
                                 throw s!"fallible outlined helper '{declName}' dynamic SvmStep missing payload register"
                             | other =>
@@ -1722,6 +2018,22 @@ partial def lowerCode
                           stackAllocBytes := hSt.stackAllocBytes
                           nextVReg := hSt.nextVReg
                         }
+                        -- Soundness gate: reject any outlined helper that returns a `stackAlloc`-derived
+                        -- (`r10`-relative) pointer into its own call frame, which aliases across calls!
+                        let mut stackSeeds : Std.HashSet VReg := {}
+                        for blk in helperFunc.blocks do
+                          for s in blk.stmts do
+                            match s with
+                            | .stackAddr d _ => stackSeeds := stackSeeds.insert d
+                            | _ => pure ()
+                        if !stackSeeds.isEmpty then
+                          let tainted := propagateVRegTaint helperFunc stackSeeds hSt.outlinedParamFlow hSt.callRetSlotOff?
+                          if let some escReg := findEscapingTaintedRet? helperFunc tainted outPtrInfo? then
+                            throw s!"outlined helper '{declName}' returns a stackAlloc-derived pointer (v{escReg}) into its own sBPF call frame, which aliases/dangles after return (remove @[noinline] or pass a caller-allocated buffer)"
+                        let mut paramFlows : Array Bool := Array.emptyWithCapacity hValRegs.size
+                        for p in hValRegs do
+                          let pt := propagateVRegTaint helperFunc (({} : Std.HashSet VReg).insert p) hSt.outlinedParamFlow hSt.callRetSlotOff?
+                          paramFlows := paramFlows.push (findEscapingTaintedRet? helperFunc pt outPtrInfo?).isSome
                         modify fun st => { st with
                           blocks := savedBlocks
                           curBlock := savedCurBlk
@@ -1731,6 +2043,8 @@ partial def lowerCode
                           callArgsPack? := savedArgsPack
                           activeRecLoops := savedLoops
                           outlinedHelpers := st.outlinedHelpers.push helperFunc
+                          outlinedParamFlow := st.outlinedParamFlow.insert lbl
+                            (paramFlows, usesPack, if usesPack && isFallibleSvm then some retPackOff else none, isFallibleSvm)
                         }
                         pure lbl
                     let mut callArgs : Array VReg := #[]
@@ -1994,8 +2308,9 @@ partial def lowerCode
       lowerSwitch r #[] none cs.alts envMap jpMap onReturn (fuel - 1) isDirectEntryRet
 
     | .erased =>
-      if cs.alts.size > 0 then lowerAlt cs.alts[0]! #[]
-      else setTerm .unreach
+      if cs.alts.size == 1 then lowerAlt cs.alts[0]! #[]
+      else if cs.alts.isEmpty then setTerm .unreach
+      else throw s!"cannot branch across {cs.alts.size} alternatives on erased value"
 
     | other => throw s!"cannot branch on value: {repr other}"
 

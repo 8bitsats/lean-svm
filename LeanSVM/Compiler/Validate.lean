@@ -62,6 +62,28 @@ def isAllocatableReg (r : Reg) : Bool :=
 def alignedBaseStack (stackAllocBytes : Nat) : Nat :=
   ((stackAllocBytes + 7) / 8) * 8
 
+/-- Memory access byte width for `MemSize`. -/
+def memSizeBytes : MemSize → Int
+  | .b1 => 1
+  | .b2 => 2
+  | .b4 => 4
+  | .b8 => 8
+
+/-- True iff any explicit IR stack load/store/addressing statement stays strictly within
+    `[-frameSize, 0)` (with access byte width respected for loads and stores). -/
+def stmtStackBoundsOk (frameSize : Nat) : Stmt → Bool
+  | .loadStack sz _ off     => -(frameSize : Int) ≤ off.toInt && off.toInt + memSizeBytes sz ≤ 0
+  | .storeStack sz off _    => -(frameSize : Int) ≤ off.toInt && off.toInt + memSizeBytes sz ≤ 0
+  | .storeStackImm sz off _ => -(frameSize : Int) ≤ off.toInt && off.toInt + memSizeBytes sz ≤ 0
+  | .stackAddr _ off        => -(frameSize : Int) ≤ off.toInt && off.toInt < 0
+  | _                       => true
+
+/-- Static IR stack-frame bounds check for a function's blocks:
+    `frameSize ≤ 4096` and every stack load/store/addr stays strictly within `[-frameSize, 0)`. -/
+def checkBlocksStackBounds (frameSize : Nat) (blocks : List Block) : Bool :=
+  frameSize ≤ 4096 &&
+  blocks.all fun blk => blk.stmts.toList.all (stmtStackBoundsOk frameSize)
+
 /-- True iff a physical `Loc` is valid for a function with `baseStackAligned` and `totalStackBytes`. -/
 def locWellFormed (baseStackAligned totalStackBytes : Nat) : Loc → Bool
   | .reg r     => isAllocatableReg r
@@ -127,7 +149,8 @@ def checkBlocksCFG (params : Array VReg) (blocks : List Block) : Bool :=
       | some tb => args.size == tb.params.size
       | none    => false
 
-/-- Check interprocedural `Program` CFG + call-target integrity. -/
+/-- Check interprocedural `Program` CFG, entrypoint/helper role discipline, static IR stack bounds,
+    and call-target integrity. -/
 def checkProgramCFG (prog : Program) : Bool :=
   let helperLabels := prog.helpers.toList.map (·.labelPrefix)
   let validCallLabel (lbl : String) : Bool := helperLabels.contains lbl
@@ -137,12 +160,17 @@ def checkProgramCFG (prog : Program) : Bool :=
         match s with
         | .call _ lbl _ => validCallLabel lbl
         | _             => true
+  prog.entry.isEntry &&
+  prog.helpers.toList.all (!·.isEntry) &&
   listNoDup helperLabels &&
   !helperLabels.contains prog.entry.labelPrefix &&
   checkBlocksCFG prog.entry.params prog.entry.blocks.toList &&
+  checkBlocksStackBounds (alignedBaseStack prog.entry.stackAllocBytes) prog.entry.blocks.toList &&
   checkCalls prog.entry &&
   prog.helpers.toList.all fun h =>
-    checkBlocksCFG h.params h.blocks.toList && checkCalls h
+    checkBlocksCFG h.params h.blocks.toList &&
+    checkBlocksStackBounds (alignedBaseStack h.stackAllocBytes) h.blocks.toList &&
+    checkCalls h
 
 /-- True iff `v` is explicitly allocated in `alloc.locs` to a well-formed location. -/
 def vregLocValid (baseStackAligned totalStackBytes : Nat) (alloc : AllocResult) (v : VReg) : Bool :=
@@ -255,6 +283,9 @@ def checkAllocCert (f : Func) (alloc : AllocResult)
   -- 1. Stack frame within Solana's 4096 B hard limit & covers user stack allocations
   (baseAligned ≤ totalStack) &&
   (totalStack ≤ 4096) &&
+  -- 1b. Static IR stack bounds (`[-baseAligned, 0)`) and block-0-first ordering invariant
+  checkBlocksStackBounds baseAligned blocks &&
+  (alloc.orderedBlocks[0]?.map (·.id) == some 0) &&
   -- 2. CFG structural integrity on the exact `orderedBlocks` compiled by `CodeGen`
   checkBlocksCFG f.params blocks &&
   -- 3. Function parameters well-formed, non-`.imm`, and pairwise location-disjoint
@@ -397,13 +428,6 @@ def validateProgramCFG (prog : Program) : Except String Unit :=
 
 /-! ### 3. Formally Verified Post-Peephole Final sBPF Instruction-Stream Validator -/
 
-/-- Memory access byte width for `MemSize`. -/
-def memSizeBytes : MemSize → Int
-  | .b1 => 1
-  | .b2 => 2
-  | .b4 => 4
-  | .b8 => 8
-
 /-- Valid sBPF register index (`r0..r10`). -/
 def isValidSbpfReg (r : Reg) : Bool :=
   r.idx.toNat ≤ 10
@@ -430,8 +454,10 @@ def sbpfAluImmLegal (is64 : Bool) (op : AluOp) (imm : Int32) : Bool :=
   | _ => true
 
 /-- Pure, total Agave sBPF v3 instruction-level safety predicate checked on EVERY emitted
-    instruction AFTER `SBPF.peepholeOptimize` and BEFORE `SBPF.emitElf`! -/
-def checkSbpfInsn (labels : Std.HashSet String) : Insn → Bool
+    instruction AFTER `SBPF.peepholeOptimize` and BEFORE `SBPF.emitElf`!
+    Enforces `roOff.toNat < rodataSize` for `.lddwRodata` (rejecting `.lddwRodata` when `.rodata`
+    is empty or the offset is out of bounds). -/
+def checkSbpfInsn (labels : Std.HashSet String) (rodataSize : Nat := 0) : Insn → Bool
   | .label _ => true
   | .alu64Reg _ d s => isWritableSbpfReg d && isValidSbpfReg s
   | .alu64Imm op d imm => isWritableSbpfReg d && sbpfAluImmLegal true op imm
@@ -439,7 +465,7 @@ def checkSbpfInsn (labels : Std.HashSet String) : Insn → Bool
   | .alu32Imm op d imm => isWritableSbpfReg d && sbpfAluImmLegal false op imm
   | .neg64 d => isWritableSbpfReg d
   | .lddw d _ => isWritableSbpfReg d
-  | .lddwRodata d _ => isWritableSbpfReg d
+  | .lddwRodata d roOff => isWritableSbpfReg d && decide (roOff.toNat < rodataSize)
   | .ldx sz d base off =>
     isWritableSbpfReg d && isValidSbpfReg base && stackAccessLegal base sz off
   | .stx sz base src off =>
@@ -463,12 +489,29 @@ def lastNonLabel? : List Insn → Option Insn
     | some last => some last
     | none => some insn
 
+/-- True iff the label `"entrypoint"` appears at PC 0 (before any non-label instruction), so
+    ELF `e_entry = 0x100000000` (PC 0) is guaranteed to enter `"entrypoint"`. -/
+def hasEntrypointAtPc0 : List Insn → Bool
+  | [] => false
+  | .label name :: rest => name == "entrypoint" || hasEntrypointAtPc0 rest
+  | _ :: _ => false
+
+/-- True iff no label appears after the final non-label instruction (every label is followed by
+    at least one real instruction, preventing jumps/calls past the end of `.text`). -/
+def noTrailingLabels : List Insn → Bool
+  | [] => true
+  | [.label _] => false
+  | _ :: rest => noTrailingLabels rest
+
 /-- Pure post-peephole sBPF stream certificate checker:
     1. Unique label definitions (no duplicate jump targets)
-    2. Every instruction satisfies `checkSbpfInsn` (valid regs, `r10` read-only, stack `[-4096, -width]`,
-       legal shift/div/mod/sub32/64 immediates, every jump/call target resolves to a defined label)
-    3. Final non-label instruction is `.exit` or `.ja _` (zero fall-through past `.text`!). -/
-def checkSbpfProgram (insns : List Insn) : Bool :=
+    2. `"entrypoint"` label appears at PC 0 (before any non-label instruction)
+    3. No trailing labels (every label is followed by at least one non-label instruction)
+    4. Every instruction satisfies `checkSbpfInsn` (valid regs, `r10` read-only, stack `[-4096, -width]`,
+       `.lddwRodata` offset strictly `< rodataSize`, legal shift/div/mod/sub32/64 immediates,
+       every jump/call target resolves to a defined label)
+    5. Final non-label instruction is `.exit` or `.ja _` (zero fall-through past `.text`!). -/
+def checkSbpfProgram (insns : List Insn) (rodataSize : Nat := 0) : Bool :=
   let (labels, uniqueOk) := insns.foldl
     (fun (acc : Std.HashSet String × Bool) insn =>
       match insn with
@@ -480,12 +523,15 @@ def checkSbpfProgram (insns : List Insn) : Bool :=
     match lastNonLabel? insns with
     | some .exit | some (.ja _) => true
     | _ => false
-  uniqueOk && endsCleanly && insns.all (checkSbpfInsn labels)
+  uniqueOk && hasEntrypointAtPc0 insns && noTrailingLabels insns && endsCleanly &&
+    insns.all (checkSbpfInsn labels rodataSize)
 
 /-- Soundness theorem for post-peephole sBPF translation validation:
-    whenever `checkSbpfProgram insns = true`, EVERY emitted instruction in `insns` satisfies
-    `checkSbpfInsn` against the exact unique label set AND the stream terminates cleanly! -/
-theorem checkSbpfProgram_sound (insns : List Insn) (h : checkSbpfProgram insns = true) :
+    whenever `checkSbpfProgram insns rodataSize = true`, EVERY emitted instruction in `insns`
+    satisfies `checkSbpfInsn` against the exact unique label set and `rodataSize`, `"entrypoint"`
+    is at PC 0, there are no trailing labels, AND the stream terminates cleanly! -/
+theorem checkSbpfProgram_sound (insns : List Insn) (rodataSize : Nat := 0)
+    (h : checkSbpfProgram insns rodataSize = true) :
     let labels := (insns.foldl
       (fun (acc : Std.HashSet String × Bool) insn =>
         match insn with
@@ -493,12 +539,14 @@ theorem checkSbpfProgram_sound (insns : List Insn) (h : checkSbpfProgram insns =
           if acc.1.contains name then (acc.1, false) else (acc.1.insert name, acc.2)
         | _ => acc)
       ({}, true)).1
-    (∀ insn ∈ insns, checkSbpfInsn labels insn = true) ∧
-    (lastNonLabel? insns = some .exit ∨ ∃ tgt, lastNonLabel? insns = some (.ja tgt)) := by
+    (∀ insn ∈ insns, checkSbpfInsn labels rodataSize insn = true) ∧
+    (lastNonLabel? insns = some .exit ∨ ∃ tgt, lastNonLabel? insns = some (.ja tgt)) ∧
+    hasEntrypointAtPc0 insns = true ∧
+    noTrailingLabels insns = true := by
   unfold checkSbpfProgram at h
   dsimp only at h
   simp only [Bool.and_eq_true] at h
-  refine ⟨fun insn hmem => List.all_eq_true.mp h.2 insn hmem, ?_⟩
+  refine ⟨fun insn hmem => List.all_eq_true.mp h.2 insn hmem, ?_, h.1.1.1.2, h.1.1.2⟩
   have hend := h.1.2
   cases hl : lastNonLabel? insns with
   | none => rw [hl] at hend; cases hend
@@ -510,8 +558,9 @@ theorem checkSbpfProgram_sound (insns : List Insn) (h : checkSbpfProgram insns =
     | _ => cases hend
 
 /-- Validate the final post-peephole sBPF instruction stream right before ELF emission. -/
-def validateSbpfProgram (entryName : String) (insns : Array Insn) : Except String Unit :=
-  if checkSbpfProgram insns.toList then
+def validateSbpfProgram (entryName : String) (insns : Array Insn) (rodataSize : Nat := 0) :
+    Except String Unit :=
+  if checkSbpfProgram insns.toList rodataSize then
     .ok ()
   else
     .error s!"[lean-svm] post-peephole sBPF translation validation failed for '{entryName}'"

@@ -322,4 +322,127 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     AccountView.writeDataU64 outAcc 240 loopRes
     AccountView.writeDataU64 outAcc 248 (useRedArg natSeed div64In)
 
+/-! ### Clean-Room Compiler Soundness Regression Tests (Verified on Every `lake build`) -/
+
+/-- Outlined `@[noinline]` helper that attempts to return a `stackAlloc` pointer into its own
+    sBPF call frame. Must be REJECTED by the compiler! -/
+@[noinline] def escapingStackHelper (x : UInt64) : SolanaM Ptr := do
+  let buf ← stackAlloc 16
+  storeU64 buf 0 x
+  pure buf
+
+def escapingStackEntry (input : Ptr) : SolanaM Unit := do
+  let (outAcc, _, _) ← Input.parse1 input
+  let p1 ← escapingStackHelper 11
+  let p2 ← escapingStackHelper 22
+  let v1 ← loadU64 p1 0
+  let v2 ← loadU64 p2 0
+  AccountView.writeDataU64 outAcc 0 (v1 + v2)
+
+/-- Outlined `@[noinline]` fallible helper returning a `stackAlloc`-derived pointer with offset
+    arithmetic (`buf + 8`). Must be REJECTED by the compiler! -/
+@[noinline] def escapingStackOffsetHelper (x : UInt64) : SolanaM Ptr := do
+  SolanaM.require (x != 0) Err.invalidArgument
+  let buf ← stackAlloc 16
+  storeU64 buf 8 x
+  pure (buf + 8)
+
+def escapingStackOffsetEntry (input : Ptr) : SolanaM Unit := do
+  let (outAcc, _, _) ← Input.parse1 input
+  let p ← escapingStackOffsetHelper 7
+  let v ← loadU64 p 0
+  AccountView.writeDataU64 outAcc 0 v
+
+/-- Non-`@[noinline]` helper calling `stackAlloc` and returning the pointer (with enough statements
+    that size-based auto-outlining would otherwise outline it). `shouldAutoOutline` must keep it
+    inlined into the caller's frame so compilation and `--certify` succeed cleanly. -/
+def inlinedStackHelper (x : UInt64) : SolanaM Ptr := do
+  let buf ← stackAlloc 32
+  storeU64 buf 0 (x + 1)
+  storeU64 buf 8 (x + 2)
+  storeU64 buf 16 (x + 3)
+  storeU64 buf 24 (x + 4)
+  pure buf
+
+def inlinedStackEntry (input : Ptr) : SolanaM Unit := do
+  let (outAcc, _, _) ← Input.parse1 input
+  let p1 ← inlinedStackHelper 10
+  let p2 ← inlinedStackHelper 20
+  let v1 ← loadU64 p1 0
+  let v2 ← loadU64 p2 8
+  AccountView.writeDataU64 outAcc 0 (v1 + v2)
+
+/-- Entrypoint calling `SolanaM.fail 0`: in Solana sBPF exit code `0` means success, so the
+    compiler must NEVER emit `mov64 r0, 0; exit` for `SolanaM.fail 0`. -/
+def failZeroEntry (_input : Ptr) : SolanaM Unit :=
+  SolanaM.fail 0
+
+section SoundnessChecks
+open Lean Elab Command in
+run_cmd do
+  let env ← getEnv
+  -- 1. Returning a `stackAlloc` pointer from an `@[noinline]` helper MUST fail compilation
+  --    specifically due to the escaping `stackAlloc` soundness gate.
+  match LeanSVM.Compiler.compileEntrypointCertified env ``escapingStackEntry with
+  | .ok _ =>
+    throwError "REGRESSION: escapingStackEntry (returning stackAlloc Ptr from @[noinline] helper) unexpectedly passed --certify!"
+  | .error e =>
+    if (e.splitOn "stackAlloc-derived pointer").length <= 1 then
+      throwError s!"REGRESSION: escapingStackEntry failed for unexpected reason: {e}"
+  -- 2. Returning a `stackAlloc + 8` pointer from a fallible `@[noinline]` helper MUST fail compilation
+  --    specifically due to the escaping `stackAlloc` soundness gate.
+  match LeanSVM.Compiler.compileEntrypointCertified env ``escapingStackOffsetEntry with
+  | .ok _ =>
+    throwError "REGRESSION: escapingStackOffsetEntry (returning stackAlloc+8 Ptr from fallible @[noinline] helper) unexpectedly passed --certify!"
+  | .error e =>
+    if (e.splitOn "stackAlloc-derived pointer").length <= 1 then
+      throwError s!"REGRESSION: escapingStackOffsetEntry failed for unexpected reason: {e}"
+  -- 3. Non-`@[noinline]` helper returning `stackAlloc` pointer MUST be inlined and pass `--certify`.
+  match LeanSVM.Compiler.compileEntrypointCertified env ``inlinedStackEntry with
+  | .ok _ => pure ()
+  | .error e =>
+    throwError s!"REGRESSION: inlinedStackEntry failed --certify: {e}"
+  -- 4. `SolanaM.fail 0` MUST pass `--certify` and NEVER emit a `mov r0, 0` before `exit`.
+  match LeanSVM.Compiler.compileEntrypointCertified env ``failZeroEntry with
+  | .error e =>
+    throwError s!"REGRESSION: failZeroEntry failed --certify: {e}"
+  | .ok certFailZero =>
+    let hasZeroRet := certFailZero.insns.any fun i =>
+      match i with
+      | .alu64Imm .mov .r0 0 => true
+      | .alu32Imm .mov .r0 0 => true
+      | _ => false
+    if hasZeroRet then
+      throwError "REGRESSION: failZeroEntry emitted mov r0, 0 (would falsely report sBPF success!)"
+  -- 5. `checkSbpfProgram` TCB hardening regressions:
+  if LeanSVM.Compiler.checkSbpfProgram [.label "entrypoint", .lddwRodata .r1 0, .exit] 0 then
+    throwError "REGRESSION: checkSbpfProgram accepted .lddwRodata with empty rodata!"
+  if LeanSVM.Compiler.checkSbpfProgram [.label "entrypoint", .lddwRodata .r1 8, .exit] 8 then
+    throwError "REGRESSION: checkSbpfProgram accepted out-of-bounds .lddwRodata!"
+  if !LeanSVM.Compiler.checkSbpfProgram [.label "entrypoint", .lddwRodata .r1 7, .exit] 8 then
+    throwError "REGRESSION: checkSbpfProgram rejected valid in-bounds .lddwRodata!"
+  if LeanSVM.Compiler.checkSbpfProgram [.label "entrypoint", .exit, .label "dangling"] 0 then
+    throwError "REGRESSION: checkSbpfProgram accepted a trailing label!"
+  if LeanSVM.Compiler.checkSbpfProgram [.alu64Imm .mov .r0 0, .label "entrypoint", .exit] 0 then
+    throwError "REGRESSION: checkSbpfProgram accepted entrypoint not at PC 0!"
+end SoundnessChecks
+
+/-- Kernel-decided regressions for `Validate` & `ISA.assemble` TCB hardening:
+    - `hasEntrypointAtPc0` rejects non-PC-0 entrypoint
+    - `noTrailingLabels` rejects trailing labels
+    - `ISA.assemble` rejects `.lddwRodata` when `rodataSize = 0` or `roOff >= rodataSize`
+    - `checkBlocksStackBounds` rejects out-of-bounds IR stack accesses. -/
+theorem validator_tcb_hardening_regressions :
+    LeanSVM.Compiler.hasEntrypointAtPc0 [.label "entrypoint", .exit] = true ∧
+    LeanSVM.Compiler.hasEntrypointAtPc0 [.alu64Imm .mov .r0 0, .label "entrypoint", .exit] = false ∧
+    LeanSVM.Compiler.noTrailingLabels [.label "entrypoint", .exit] = true ∧
+    LeanSVM.Compiler.noTrailingLabels [.label "entrypoint", .exit, .label "dangling"] = false ∧
+    (LeanSVM.SBPF.assemble #[.label "entrypoint", .lddwRodata .r1 0, .exit] 0 0).isOk = false ∧
+    (LeanSVM.SBPF.assemble #[.label "entrypoint", .lddwRodata .r1 8, .exit] 8 8).isOk = false ∧
+    (LeanSVM.SBPF.assemble #[.label "entrypoint", .lddwRodata .r1 7, .exit] 8 8).isOk = true ∧
+    LeanSVM.Compiler.checkBlocksStackBounds 16 [{ id := 0, params := #[], stmts := #[.loadStack .b8 1 (-4)], term := .ret 1 }] = false ∧
+    LeanSVM.Compiler.checkBlocksStackBounds 16 [{ id := 0, params := #[], stmts := #[.stackAddr 1 (-24)], term := .ret 1 }] = false ∧
+    LeanSVM.Compiler.checkBlocksStackBounds 16 [{ id := 0, params := #[], stmts := #[.loadStack .b8 1 (-16)], term := .ret 1 }] = true := by
+  decide
+
 end Examples.CompilerRegression

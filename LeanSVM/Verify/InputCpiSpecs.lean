@@ -1738,8 +1738,8 @@ theorem cpiPolicy_single_writable_no_signer_frame
     (hNotSelf : readPubkey sPre calleeProgKeyPtr ≠ progId)
     (hOnlyWrt : ∀ info ∈ (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
       sPre.callerProgramId sPre.txDataAllocated).infos,
-      cpiCalleeIsWritable sPre.mem (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
-        sPre.callerProgramId sPre.txDataAllocated) 0 info = true → info = info0)
+      cpiMetaAllowsWrite sPre.mem (decodeCpiInvocation sPre.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        sPre.callerProgramId sPre.txDataAllocated) info = true → info = info0)
     (hInfo0Lam : info0.lamportsPtr = acc0 + ABI.accLamportsOffset)
     (hInfo0Dlen : info0.dataLen = sPre.readU64 (acc0 + ABI.accDataLenOffset))
     (hInfo0Data : info0.dataPtr = AccountView.dataPtr acc0)

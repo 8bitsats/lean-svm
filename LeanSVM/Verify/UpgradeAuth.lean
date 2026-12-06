@@ -12,9 +12,20 @@ import LeanSVM.Verify.World
 namespace LeanSVM.Verify
 
 /-- Canonical `BPFLoaderUpgradeab1e11111111111111111111111` program ID
-    (`0x02, 0xa8, 0xf6, 0x91, 0x4e, 0x88, 0xa1, 0xb0, ...` in LE 4×`UInt64`). -/
+    (`02a8f6914e88a1b0e210153ef763ae2b00c2b93d16c124d2c0537a1004800000` in LE 4×`UInt64`). -/
 def bpfUpgradeableLoaderProgId : Pubkey :=
-  ⟨0xb0a1884e91f6a802, 0x935fb7a7026e26a1, 0x2a6998a19773f337, 0x0000000000000002⟩
+  ⟨0xb0a1884e91f6a802, 0x2bae63f73e1510e2, 0xd224c1163db9c200, 0x00008004107a53c0⟩
+
+/-- Kernel-decided byte verification that `bpfUpgradeableLoaderProgId` encodes the exact 32-byte
+    Solana `BPFLoaderUpgradeab1e11111111111111111111111` Base58-decoded public key
+    `02a8f6914e88a1b0e210153ef763ae2b00c2b93d16c124d2c0537a1004800000`. -/
+theorem bpfUpgradeableLoaderProgId_bytes :
+    (List.range 32).map (pubkeyByte bpfUpgradeableLoaderProgId) =
+      [ 0x02, 0xa8, 0xf6, 0x91, 0x4e, 0x88, 0xa1, 0xb0,
+        0xe2, 0x10, 0x15, 0x3e, 0xf7, 0x63, 0xae, 0x2b,
+        0x00, 0xc2, 0xb9, 0x3d, 0x16, 0xc1, 0x24, 0xd2,
+        0xc0, 0x53, 0x7a, 0x10, 0x04, 0x80, 0x00, 0x00 ] := by
+  decide
 
 /-- Byte offset of the 4-byte `UpgradeableLoaderState` enum tag (`3 = ProgramData`). -/
 def PROGRAM_DATA_TAG_OFF : Nat := 0

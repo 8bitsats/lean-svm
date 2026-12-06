@@ -3028,6 +3028,7 @@ def witnessRawProg : Program :=
     helpers := #[
       { name := "dead_unused_helper"
         labelPrefix := "dead_unused_helper"
+        isEntry := false
         params := #[0]
         nextVReg := 2
         stackAllocBytes := 0

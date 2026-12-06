@@ -261,8 +261,9 @@ structure AssembledText where
 
 /-- Assemble symbolic `Array Insn` into Solana sBPF v3 `.text` bytecode (SIMD-0178 static syscalls,
     0 relocations). `rodataBaseVaddr` is the exact VM virtual address of `.rodata` (`0x8` when
-    non-empty so no `.rodata` pointer is ever NULL `0x0`, or `0` when empty). -/
-def assemble (insns : Array Insn) (rodataBaseVaddr : UInt64 := 0) :
+    non-empty so no `.rodata` pointer is ever NULL `0x0`, or `0` when empty), and `rodataSize`
+    is the unpadded byte length of `.rodata` (every `.lddwRodata` offset must satisfy `< rodataSize`). -/
+def assemble (insns : Array Insn) (rodataBaseVaddr : UInt64 := 0) (rodataSize : Nat := 0) :
     Except String AssembledText := do
   -- Pass 1: record PC (in 8-byte instruction slots) of each label
   let mut labelPc : List (String × Nat) := []
@@ -303,6 +304,8 @@ def assemble (insns : Array Insn) (rodataBaseVaddr : UInt64 := 0) :
       buf := pushRawInsn buf 0x00 0 0 0 hi
       curPc := curPc + 2
     | .lddwRodata dst roOff =>
+      if roOff.toNat >= rodataSize then
+        throw s!"rodata offset out of bounds: {roOff} >= rodataSize ({rodataSize})"
       let va := rodataBaseVaddr + roOff.toUInt64
       let lo := va.toUInt32
       let hi := (va >>> 32).toUInt32
@@ -440,7 +443,8 @@ private theorem list_forIn_except_inv {α σ ε : Type}
 /-- Every successful sBPF v3 assembly emits exact `insnCount = ∑ Insn.slotCount`
     and `bytes.size = 8 * insnCount` (zero Pass-1/Pass-2 PC drift or byte-alignment skew!). -/
 theorem assemble_slot_and_byte_size (insns : Array Insn) (rodataBaseVaddr : UInt64)
-    (out : AssembledText) (h : assemble insns rodataBaseVaddr = .ok out) :
+    (rodataSize : Nat := 0)
+    (out : AssembledText) (h : assemble insns rodataBaseVaddr rodataSize = .ok out) :
     out.insnCount = (insns.toList.map Insn.slotCount).sum ∧
     out.bytes.size = 8 * out.insnCount := by
   unfold assemble at h
