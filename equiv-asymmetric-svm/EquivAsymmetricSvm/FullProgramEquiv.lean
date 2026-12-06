@@ -1652,11 +1652,11 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
     have hValF' := hValF
     unfold validateFuncRefinementFull at hValF'
     simp only [Bool.and_eq_true, List.all_eq_true] at hValF'
-    rcases hValF' with ⟨⟨⟨⟨hParamsLe5, hCert⟩, hBlksEq⟩, hB0Ok⟩, hAllBlks⟩
+    rcases hValF' with ⟨⟨⟨⟨⟨hParamsLe5, hCert⟩, _hOrd0⟩, hBlksEq⟩, hB0Ok⟩, hAllBlks⟩
     have hCert' := hCert
     unfold checkAllocCert at hCert'
     simp only [Bool.and_eq_true, List.all_eq_true] at hCert'
-    rcases hCert' with ⟨⟨⟨⟨⟨hBaseLeTotal, hTotalLe4096⟩, hCfg⟩, hFParamsOk⟩, hFParamsDisj⟩, hBlkChecks⟩
+    rcases hCert' with ⟨⟨⟨⟨⟨⟨⟨hBaseLeTotal, hTotalLe4096⟩, _hStackBounds⟩, _hCertOrd0⟩, hCfg⟩, hFParamsOk⟩, hFParamsDisj⟩, hBlkChecks⟩
     have hCfg' := hCfg
     unfold checkBlocksCFG at hCfg'
     simp only [Bool.and_eq_true, List.all_eq_true] at hCfg'
@@ -2924,11 +2924,11 @@ theorem evalIRProgBlocks_refines_svm_run_v3 {σ : Type}
                   have hValHf' := hValHf
                   unfold validateFuncRefinementFull at hValHf'
                   simp only [Bool.and_eq_true, List.all_eq_true] at hValHf'
-                  rcases hValHf' with ⟨⟨⟨⟨hHfParamsLe5, hHfCert⟩, hHfBlksEq⟩, hHfB0Ok⟩, _⟩
+                  rcases hValHf' with ⟨⟨⟨⟨⟨hHfParamsLe5, hHfCert⟩, _⟩, hHfBlksEq⟩, hHfB0Ok⟩, _⟩
                   have hHfCert' := hHfCert
                   unfold checkAllocCert at hHfCert'
                   simp only [Bool.and_eq_true, List.all_eq_true] at hHfCert'
-                  rcases hHfCert' with ⟨⟨⟨⟨⟨_, hHfTotalLe⟩, hHfCfg⟩, hHfParamsOk⟩, hHfParamsDisj⟩, _⟩
+                  rcases hHfCert' with ⟨⟨⟨⟨⟨⟨⟨_, hHfTotalLe⟩, _⟩, _⟩, hHfCfg⟩, hHfParamsOk⟩, hHfParamsDisj⟩, _⟩
                   have hHfCfg' := hHfCfg
                   unfold checkBlocksCFG at hHfCfg'
                   simp only [Bool.and_eq_true] at hHfCfg'
@@ -3341,11 +3341,11 @@ theorem lowered_program_refines_asymmetric_svm_run {σ : Type}
   have hValE' := hValEntry
   unfold validateFuncRefinementFull at hValE'
   simp only [Bool.and_eq_true, List.all_eq_true] at hValE'
-  rcases hValE' with ⟨⟨⟨⟨hEParamsLe5, hECert⟩, hEBlksEq⟩, hEB0Ok⟩, _⟩
+  rcases hValE' with ⟨⟨⟨⟨⟨hEParamsLe5, hECert⟩, _⟩, hEBlksEq⟩, hEB0Ok⟩, _⟩
   have hECert' := hECert
   unfold checkAllocCert at hECert'
   simp only [Bool.and_eq_true, List.all_eq_true] at hECert'
-  rcases hECert' with ⟨⟨⟨⟨⟨_, hETotalLe⟩, hECfg⟩, hEParamsOk⟩, hEParamsDisj⟩, _⟩
+  rcases hECert' with ⟨⟨⟨⟨⟨⟨⟨_, hETotalLe⟩, _⟩, _⟩, hECfg⟩, hEParamsOk⟩, hEParamsDisj⟩, _⟩
   have hECfg' := hECfg
   unfold checkBlocksCFG at hECfg'
   simp only [Bool.and_eq_true] at hECfg'
@@ -3374,7 +3374,7 @@ theorem lowered_program_refines_asymmetric_svm_run {σ : Type}
       have hValH := (List.all_eq_true.mp hValP.2) _ hMemZip
       unfold validateFuncRefinementFull checkAllocCert at hValH
       simp only [Bool.and_eq_true] at hValH
-      exact of_decide_eq_true hValH.1.1.1.2.1.1.1.1.2
+      exact of_decide_eq_true hValH.1.1.1.1.2.1.1.1.1.1.1.2
   -- Step entry prologue `r1 → prog.entry.params[0]`
   let eBase := alignedBaseStack prog.entry.stackAllocBytes
   let eTotal := entryCert.alloc.totalStackBytes
@@ -3619,6 +3619,7 @@ theorem lowered_program_refines_nonvacuous :
     simp [entryPrologueMoveArray, entryFn, hLoc0, emitParallelLocMoves, emitParallelLocMovesLoop]
   refine ⟨p, prog, entryCert, (fun _ => 0), (fun _ _ => 0), mst0, m0, ?_, ?_, rfl, rfl, ?_⟩
   · simp [validateProgramRefinement, validateFuncRefinementFull, checkAllocCert, checkStmtsBackward,
+      checkBlocksStackBounds, stmtStackBoundsOk, memSizeBytes,
       stmtDstValid, vregLocValid, stmtRegSafety, stmtUsesScratchR5, pairwiseDisjointLocs,
       checkBlocksCFG, checkFuncSSA, collectAllDefVRegs, checkProgramCFG, getLoc,
       prog, entryCert, entryFn, blk0, alloc, locs,
