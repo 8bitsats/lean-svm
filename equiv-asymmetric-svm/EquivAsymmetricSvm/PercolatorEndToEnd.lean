@@ -727,6 +727,8 @@ private theorem checkAllocCert_eq_pure {alloc : AllocResult} {xs : List (VReg ×
       let totalStack := alloc.totalStackBytes
       (baseAligned ≤ totalStack) &&
       (totalStack ≤ 4096) &&
+      checkBlocksStackBounds baseAligned blocks &&
+      (alloc.orderedBlocks[0]?.map (·.id) == some 0) &&
       checkBlocksCFG f.params blocks &&
       (f.params.toList.all fun p =>
         vregLocValidPure baseAligned totalStack xs p &&
@@ -792,7 +794,10 @@ theorem validateFuncRefinementFull_eq_pure {alloc : AllocResult} {xs : List (VRe
       let totalStack := alloc.totalStackBytes
       (f.params.size ≤ 5) &&
       (let blocks := alloc.orderedBlocks.toList
-       (baseAligned ≤ totalStack) && (totalStack ≤ 4096) && checkBlocksCFG f.params blocks &&
+       (baseAligned ≤ totalStack) && (totalStack ≤ 4096) &&
+       checkBlocksStackBounds baseAligned blocks &&
+       (alloc.orderedBlocks[0]?.map (·.id) == some 0) &&
+       checkBlocksCFG f.params blocks &&
        (f.params.toList.all fun p =>
          vregLocValidPure baseAligned totalStack xs p &&
          match getLocPure xs p with | .imm _ => false | _ => true) &&
@@ -838,6 +843,7 @@ theorem validateFuncRefinementFull_eq_pure {alloc : AllocResult} {xs : List (VRe
              liveBefore.all fun v =>
                blk.params.contains v || (blk.id == 0 && f.params.contains v) || bIn.contains v
          paramsOk && edgesOk && termUsesOk && termR5Ok && stmtsOk) &&
+      (alloc.orderedBlocks[0]?.map (·.id) == some 0) &&
       blocksLookupEquiv f.blocks.toList alloc.orderedBlocks.toList &&
       (match findBlock? alloc.orderedBlocks.toList 0 with
        | some b0 => b0.params.isEmpty && (lookupLive inCert 0).all (fun v => f.params.contains v)
