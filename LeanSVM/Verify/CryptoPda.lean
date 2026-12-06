@@ -21,6 +21,7 @@
   - Strictly pure Lean 4 kernel: ZERO `sorry`, ZERO `axiom`, ZERO `native_decide`,
     ZERO `bv_decide`, strictly `[propext, Classical.choice, Quot.sound]`.
 -/
+import LeanSVM.Ed25519
 import LeanSVM.Verify.Cpi
 
 namespace LeanSVM.Verify
@@ -922,47 +923,28 @@ theorem pdaListDistinct_of_fast (entries : List (List UInt8 × Pubkey))
     (`ed25519IsOnCurve`, `ed25519IsOffCurve`, `ConcreteIsOffCurvePda`)
     =========================================================================== -/
 
-/-- Curve25519 / Ed25519 field prime `p = 2^255 - 19`. -/
-def ed25519P : Nat :=
-  57896044618658097711785492504343953926634992332820282019728792003956564819949
+/-- Curve25519 / Ed25519 field prime `p = 2^255 - 19` (shared with `LeanSVM.Ed25519`). -/
+abbrev ed25519P : Nat := LeanSVM.Ed25519.p
 
 /-- Twisted Edwards constant `d = -121665 * 121666^(-1) mod p` for `-x^2 + y^2 = 1 + d*x^2*y^2`. -/
-def ed25519D : Nat :=
-  37095705934669439343138083508754565189542113879843219016388785533085940283555
+abbrev ed25519D : Nat := LeanSVM.Ed25519.d
 
 /-- Square-root exponent `(p - 5) / 8 = 2^252 - 3`. -/
-def ed25519Exp : Nat :=
-  7237005577332262213973186563042994240829374041602535252466099000494570602493
+abbrev ed25519Exp : Nat := LeanSVM.Ed25519.exp
 
 /-- Constant `2^255` used to clear the top sign bit of a 32-byte compressed Edwards point. -/
-def ed25519Mask255 : Nat :=
-  57896044618658097711785492504343953926634992332820282019728792003956564819968
+abbrev ed25519Mask255 : Nat := LeanSVM.Ed25519.mask255
 
-theorem ed25519P_eq : ed25519P = 2 ^ 255 - 19 := by decide
-theorem ed25519D_spec : (ed25519D * 121666 + 121665) % ed25519P = 0 := by decide
-theorem ed25519Exp_eq : ed25519Exp = (ed25519P - 5) / 8 := by decide
-theorem ed25519Mask255_eq : ed25519Mask255 = 2 ^ 255 := by decide
+theorem ed25519P_eq : ed25519P = 2 ^ 255 - 19 := LeanSVM.Ed25519.p_eq
+theorem ed25519D_spec : (ed25519D * 121666 + 121665) % ed25519P = 0 := LeanSVM.Ed25519.d_spec
+theorem ed25519Exp_eq : ed25519Exp = (ed25519P - 5) / 8 := LeanSVM.Ed25519.exp_eq
+theorem ed25519Mask255_eq : ed25519Mask255 = 2 ^ 255 := LeanSVM.Ed25519.mask255_eq
 
-/-- Strict binary square-and-multiply `base^exp mod m` with structural fuel
-    (256 steps suffices for every 255-bit exponent; forces intermediates at every bit). -/
-def ed25519ModPowGo (m : Nat) : Nat → Nat → Nat → Nat → Nat
-  | 0, _, _, acc => acc
-  | fuel + 1, base, exp, acc =>
-    match exp with
-    | 0 => acc
-    | _ =>
-      let acc' := if exp % 2 == 1 then (acc * base) % m else acc
-      let base' := (base * base) % m
-      let exp' := exp / 2
-      match acc', base' with
-      | 0, 0 => ed25519ModPowGo m fuel 0 exp' 0
-      | 0, b + 1 => ed25519ModPowGo m fuel (b + 1) exp' 0
-      | a + 1, 0 => ed25519ModPowGo m fuel 0 exp' (a + 1)
-      | a + 1, b + 1 => ed25519ModPowGo m fuel (b + 1) exp' (a + 1)
+/-- Strict binary square-and-multiply `base^exp mod m` with structural fuel (shared with `LeanSVM.Ed25519`). -/
+abbrev ed25519ModPowGo : Nat → Nat → Nat → Nat → Nat → Nat := LeanSVM.Ed25519.modPowGo
 
 /-- Modular exponentiation `base^exp mod m` for exponents `exp < 2^256`. -/
-def ed25519ModPow (base exp m : Nat) : Nat :=
-  ed25519ModPowGo m 256 (base % m) exp 1
+abbrev ed25519ModPow : Nat → Nat → Nat → Nat := LeanSVM.Ed25519.modPow
 
 /-- Interpret a 32-byte `Pubkey` directly as its little-endian 256-bit natural number. -/
 def pubkeyToNat (pk : Pubkey) : Nat :=
@@ -971,10 +953,8 @@ def pubkeyToNat (pk : Pubkey) : Nat :=
   pk.w2.toNat * 340282366920938463463374607431768211456 +
   pk.w3.toNat * 6277101735386680763835789423207666416102355444464034512896
 
-/-- Interpret any little-endian byte list as a natural number. -/
-def leBytesToNat : List UInt8 → Nat
-  | [] => 0
-  | b :: rest => b.toNat + 256 * leBytesToNat rest
+/-- Interpret any little-endian byte list as a natural number (shared with `LeanSVM.Ed25519`). -/
+abbrev leBytesToNat : List UInt8 → Nat := LeanSVM.Ed25519.leBytesToNat
 
 private theorem leBytesToNat_u64ToLeBytes (v : UInt64) :
     leBytesToNat (u64ToLeBytes v) = v.toNat := by
@@ -993,7 +973,7 @@ private theorem leBytesToNat_u64ToLeBytes (v : UInt64) :
     rw [u64_toUInt8_shiftRight v 48 (by decide), UInt8.toNat_ofNat']; rfl
   have h7 : (v >>> 56).toUInt8.toNat = (v.toNat / 2 ^ 56) % 256 := by
     rw [u64_toUInt8_shiftRight v 56 (by decide), UInt8.toNat_ofNat']; rfl
-  unfold u64ToLeBytes leBytesToNat
+  unfold u64ToLeBytes leBytesToNat LeanSVM.Ed25519.leBytesToNat
   change v.toUInt8.toNat + 256 * ((v >>> 8).toUInt8.toNat +
     256 * ((v >>> 16).toUInt8.toNat + 256 * ((v >>> 24).toUInt8.toNat +
     256 * ((v >>> 32).toUInt8.toNat + 256 * ((v >>> 40).toUInt8.toNat +
@@ -1005,9 +985,9 @@ private theorem leBytesToNat_u64ToLeBytes (v : UInt64) :
 private theorem leBytesToNat_append (xs ys : List UInt8) :
     leBytesToNat (xs ++ ys) = leBytesToNat xs + 256 ^ xs.length * leBytesToNat ys := by
   induction xs with
-  | nil => simp [leBytesToNat]
+  | nil => simp [leBytesToNat, LeanSVM.Ed25519.leBytesToNat]
   | cons b rest ih =>
-    simp only [List.cons_append, leBytesToNat, List.length_cons, Nat.pow_succ, ih]
+    simp only [List.cons_append, leBytesToNat, LeanSVM.Ed25519.leBytesToNat, List.length_cons, Nat.pow_succ, ih]
     rw [Nat.mul_add, Nat.mul_comm (256 ^ rest.length) 256, Nat.mul_assoc]
     omega
 
@@ -1023,34 +1003,23 @@ theorem pubkeyToNat_eq_leBytesToNat (pk : Pubkey) :
   omega
 
 /-- **Exact Agave / `curve25519-dalek` Ed25519 Point Decompression (`ed25519IsOnCurve`)**:
-    Matches `solana_pubkey::Pubkey::is_on_curve` (`CompressedEdwardsY::decompress().is_some()`):
-    1. Mask off the top sign bit (bit 255) and reduce `y = (leNat(pk) % 2^255) % p`
-       (matching `curve25519_dalek::field::FieldElement::from_bytes`, which reduces mod `p`).
-    2. Compute `u = (y^2 - 1) mod p` and `v = (d * y^2 + 1) mod p` (always nonzero since `-1/d`
-       is a non-square in `GF(p)`).
-    3. Compute candidate root `x = u * v^3 * (u * v^7)^((p - 5) / 8) mod p` via `ed25519ModPow`.
-    4. Return `true` iff `v * x^2 ≡ u (mod p)` OR `v * x^2 ≡ -u (mod p)` (since `p ≡ 5 (mod 8)`,
-       `u / v` is a square in `GF(p)` iff `v * x^2 ≡ ±u (mod p)`).
-    *(Note: `curve25519-dalek`'s `CompressedEdwardsY::decompress` does not reject `y_raw ≥ p`
-    or `x = 0, sign = 1`; `solana_pubkey::Pubkey::is_on_curve` delegates directly to `decompress().is_some()`.)* -/
+    Delegates directly to `LeanSVM.Ed25519.isOnCurveNat (pubkeyToNat pk)`, sharing the exact
+    same pure Ed25519 check used by `LeanSVM.Runtime.cpiSignedBySeedsLoop`! -/
 def ed25519IsOnCurve (pk : Pubkey) : Bool :=
-  let yRaw := pubkeyToNat pk % ed25519Mask255
-  let y := yRaw % ed25519P
-  let y2 := (y * y) % ed25519P
-  let u := (y2 + ed25519P - 1) % ed25519P
-  let v := (ed25519D * y2 + 1) % ed25519P
-  let v2 := (v * v) % ed25519P
-  let v3 := (v2 * v) % ed25519P
-  let v4 := (v2 * v2) % ed25519P
-  let uv3 := (u * v3) % ed25519P
-  let uv7 := (uv3 * v4) % ed25519P
-  let pow := ed25519ModPow uv7 ed25519Exp ed25519P
-  let x := (uv3 * pow) % ed25519P
-  let vx2 := (v * ((x * x) % ed25519P)) % ed25519P
-  (vx2 == u) || (vx2 == (ed25519P - u) % ed25519P)
+  LeanSVM.Ed25519.isOnCurveNat (pubkeyToNat pk)
 
 /-- Boolean off-curve PDA predicate (`!ed25519IsOnCurve pk`). -/
 def ed25519IsOffCurve (pk : Pubkey) : Bool := !ed25519IsOnCurve pk
+
+theorem ed25519IsOnCurve_eq_isOnCurveBytes (pk : Pubkey) :
+    ed25519IsOnCurve pk = LeanSVM.Ed25519.isOnCurveBytes (pubkeyToBytes pk) := by
+  unfold ed25519IsOnCurve LeanSVM.Ed25519.isOnCurveBytes
+  rw [pubkeyToNat_eq_leBytesToNat]
+
+theorem ed25519IsOffCurve_eq_isOffCurveBytes (pk : Pubkey) :
+    ed25519IsOffCurve pk = LeanSVM.Ed25519.isOffCurveBytes (pubkeyToBytes pk) := by
+  unfold ed25519IsOffCurve LeanSVM.Ed25519.isOffCurveBytes
+  rw [ed25519IsOnCurve_eq_isOnCurveBytes]
 
 /-- **Concrete `IsOffCurvePda` Instantiation (`ConcreteIsOffCurvePda`)**:
     Instantiates `LeanSVM.Verify.IsOffCurvePda` with the exact kernel-evaluable Ed25519
@@ -1061,6 +1030,11 @@ theorem concreteIsOffCurvePda_iff (pk : Pubkey) :
     ConcreteIsOffCurvePda pk ↔ ed25519IsOnCurve pk = false := by
   unfold ConcreteIsOffCurvePda ed25519IsOffCurve
   cases ed25519IsOnCurve pk <;> simp
+
+theorem concreteIsOffCurvePda_iff_isOffCurveBytes (pk : Pubkey) :
+    ConcreteIsOffCurvePda pk ↔ LeanSVM.Ed25519.isOffCurveBytes (pubkeyToBytes pk) = true := by
+  unfold ConcreteIsOffCurvePda
+  rw [ed25519IsOffCurve_eq_isOffCurveBytes]
 
 theorem concreteIsOffCurvePda_of_true {pk : Pubkey} (h : ed25519IsOffCurve pk = true) :
     ConcreteIsOffCurvePda pk := h
@@ -1084,6 +1058,146 @@ theorem createProgramAddress_isValidPda (seeds : List UInt8) (progId expected : 
     pdaDerive seeds (pubkeyToBytes progId) = pubkeyToBytes expected ∧
     ConcreteIsOffCurvePda expected :=
   ⟨pdaDerive_eq_of_createProgramAddress seeds progId expected hDer, hOff⟩
+
+/-! #### Agave-Exact `cpiSignedBySeeds` Off-Curve & PDD Genesis Theorems -/
+
+/-- Any matching signer-seed group in `cpiSignedBySeedsLoop` proves the derived key lies OFF
+    the Ed25519 curve (`LeanSVM.Ed25519.isOffCurveBytes`). -/
+theorem cpiSignedBySeedsLoop_implies_isOffCurveBytes
+    (mem : UInt64 → UInt8) (callerProgId : List UInt8) (keyPtr signersPtr : UInt64) :
+    ∀ n : Nat,
+      cpiSignedBySeedsLoop mem callerProgId keyPtr signersPtr n = true →
+      LeanSVM.Ed25519.isOffCurveBytes (memReadBytes mem keyPtr 32) = true
+  | 0, h => by simp [cpiSignedBySeedsLoop] at h
+  | k + 1, h => by
+    unfold cpiSignedBySeedsLoop at h
+    simp only [Bool.or_eq_true] at h
+    rcases h with hMatch | hRest
+    · split at hMatch
+      · cases hMatch
+      · split at hMatch
+        · cases hMatch
+        · simp only [Bool.and_eq_true, beq_iff_eq] at hMatch
+          rw [← hMatch.1]
+          exact hMatch.2
+    · exact cpiSignedBySeedsLoop_implies_isOffCurveBytes mem callerProgId keyPtr (signersPtr + 16) k hRest
+
+/-- Byte-level off-curve consequence of `cpiSignedBySeeds = true`. -/
+theorem cpiSignedBySeeds_implies_isOffCurveBytes
+    {mem : UInt64 → UInt8} {callerProgId : List UInt8} {keyPtr seedsPtr seedsLen : UInt64}
+    (h : cpiSignedBySeeds mem callerProgId keyPtr seedsPtr seedsLen = true) :
+    LeanSVM.Ed25519.isOffCurveBytes (memReadBytes mem keyPtr 32) = true := by
+  unfold cpiSignedBySeeds at h
+  split at h
+  · cases h
+  · exact cpiSignedBySeedsLoop_implies_isOffCurveBytes mem callerProgId keyPtr seedsPtr seedsLen.toNat h
+
+/-- **PDD Genesis Theorem 1 (`cpiSignedBySeeds_implies_offCurve`)**:
+    If `cpiSignedBySeeds mem callerProgId keyPtr seedsPtr seedsLen = true`, then the pubkey
+    at `keyPtr` is PROVABLY OFF the Ed25519 curve (`ConcreteIsOffCurvePda (memReadPubkey mem keyPtr)`).
+    Works seamlessly for `readPubkey s keyPtr` as well since `memReadPubkey s.mem keyPtr = readPubkey s keyPtr` by `rfl`. -/
+theorem cpiSignedBySeeds_implies_offCurve
+    {mem : UInt64 → UInt8} {callerProgId : List UInt8} {keyPtr seedsPtr seedsLen : UInt64}
+    (h : cpiSignedBySeeds mem callerProgId keyPtr seedsPtr seedsLen = true) :
+    ConcreteIsOffCurvePda (memReadPubkey mem keyPtr) := by
+  rw [concreteIsOffCurvePda_iff_isOffCurveBytes, ← memReadBytes_32_eq_pubkeyToBytes_mem]
+  exact cpiSignedBySeeds_implies_isOffCurveBytes h
+
+/-- **PDD Genesis Theorem 2 (`nonSigner_cpi_requires_pda_and_offCurve`)**:
+    Under Agave's `cpiPrivilegesValid mem inv = true`, whenever a CPI `SolAccountMeta` `m`
+    requests signer privilege (`m.isSigner = true`) for an account whose matching `SolAccountInfo`
+    `info` is NOT a transaction signer (`info.isSigner = false`), the account MUST be validly
+    signed by PDA seeds (`cpiSignedBySeeds = true`) AND MUST lie OFF the Ed25519 curve
+    (`ConcreteIsOffCurvePda (memReadPubkey mem info.keyPtr)`). -/
+theorem nonSigner_cpi_requires_pda_and_offCurve
+    {mem : UInt64 → UInt8} {inv : CpiInvocation} {m : CpiAccountMeta} {info : CpiAccountInfo}
+    (hPriv : cpiPrivilegesValid mem inv = true)
+    (hm : m ∈ decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
+    (hmSig : m.isSigner = true)
+    (hFind : inv.infos.find? (fun i => memEq32 mem i.keyPtr m.pubkeyPtr) = some info)
+    (hNotSig : info.isSigner = false) :
+    cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen = true ∧
+    ConcreteIsOffCurvePda (memReadPubkey mem info.keyPtr) := by
+  have hMetasNe0 : (inv.metasLen == 0) = false := by
+    cases h0 : (inv.metasLen == 0)
+    · rfl
+    · have heq : inv.metasLen = 0 := beq_iff_eq.mp h0
+      rw [heq] at hm
+      simp [decodeCpiMetas] at hm
+  unfold cpiPrivilegesValid at hPriv
+  split at hPriv
+  · cases hPriv
+  · split at hPriv
+    · cases hPriv
+    · simp only [hMetasNe0, Bool.false_eq_true, ↓reduceIte, List.all_eq_true] at hPriv
+      have hmOk := hPriv m hm
+      rw [hFind] at hmOk
+      simp only [hmSig, hNotSig, Bool.not_true, Bool.false_or, Bool.and_eq_true] at hmOk
+      exact ⟨hmOk.2, cpiSignedBySeeds_implies_offCurve hmOk.2⟩
+
+/-- **Callee-Signer Corollary (`nonSigner_cpiCalleeIsSigner_requires_pda_and_offCurve`)**:
+    When `cpiCalleeIsSigner mem inv idx info = true` and `info.isSigner = false`, the account
+    is provably PDA-signed AND off-curve (`ConcreteIsOffCurvePda (memReadPubkey mem info.keyPtr)`). -/
+theorem nonSigner_cpiCalleeIsSigner_requires_pda_and_offCurve
+    {mem : UInt64 → UInt8} {inv : CpiInvocation} {idx : Nat} {info : CpiAccountInfo}
+    (hNotSig : info.isSigner = false)
+    (hCalleeSig : cpiCalleeIsSigner mem inv idx info = true) :
+    cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen = true ∧
+    ConcreteIsOffCurvePda (memReadPubkey mem info.keyPtr) := by
+  unfold cpiCalleeIsSigner at hCalleeSig
+  simp only [hNotSig, Bool.false_or] at hCalleeSig
+  split at hCalleeSig
+  · cases hCalleeSig
+  · split at hCalleeSig
+    · simp only [Bool.and_eq_true] at hCalleeSig
+      exact ⟨hCalleeSig.2, cpiSignedBySeeds_implies_offCurve hCalleeSig.2⟩
+    · cases hCalleeSig
+
+private theorem list_find?_eq_some {α : Type} {p : α → Bool} :
+    ∀ {l : List α} {a : α}, l.find? p = some a → a ∈ l ∧ p a = true
+  | [], _, h => by cases h
+  | x :: xs, a, h => by
+    simp only [List.find?] at h
+    cases hx : p x with
+    | true => rw [hx] at h; cases h; exact ⟨List.mem_cons_self, hx⟩
+    | false =>
+      rw [hx] at h
+      have ⟨hm, hp⟩ := list_find?_eq_some h
+      exact ⟨List.mem_cons_of_mem x hm, hp⟩
+
+/-- **Meta-Level Corollary (`nonSigner_cpi_meta_requires_offCurve`)**:
+    Under `cpiPrivilegesValid mem inv = true`, if a CPI signer meta `m` (`m.isSigner = true`)
+    has no matching caller-signer `info` in `inv.infos`, then `m.pubkeyPtr` is provably OFF the
+    Ed25519 curve (`ConcreteIsOffCurvePda (memReadPubkey mem m.pubkeyPtr)`). -/
+theorem nonSigner_cpi_meta_requires_offCurve
+    {mem : UInt64 → UInt8} {inv : CpiInvocation} {m : CpiAccountMeta}
+    (hPriv : cpiPrivilegesValid mem inv = true)
+    (hm : m ∈ decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)
+    (hmSig : m.isSigner = true)
+    (hAllNotSig : ∀ info ∈ inv.infos, memEq32 mem info.keyPtr m.pubkeyPtr = true → info.isSigner = false) :
+    ConcreteIsOffCurvePda (memReadPubkey mem m.pubkeyPtr) := by
+  have hMetasNe0 : (inv.metasLen == 0) = false := by
+    cases h0 : (inv.metasLen == 0)
+    · rfl
+    · have heq : inv.metasLen = 0 := beq_iff_eq.mp h0
+      rw [heq] at hm; simp [decodeCpiMetas] at hm
+  have hPrivCopy := hPriv
+  unfold cpiPrivilegesValid at hPriv
+  split at hPriv
+  · cases hPriv
+  · split at hPriv
+    · cases hPriv
+    · simp only [hMetasNe0, Bool.false_eq_true, ↓reduceIte, List.all_eq_true] at hPriv
+      have hmOk := hPriv m hm
+      cases hFind : inv.infos.find? (fun i => memEq32 mem i.keyPtr m.pubkeyPtr) with
+      | none => rw [hFind] at hmOk; cases hmOk
+      | some info =>
+        have ⟨hMemInfo, hEqKey⟩ := list_find?_eq_some hFind
+        have hNotSig := hAllNotSig info hMemInfo hEqKey
+        have hOff := (nonSigner_cpi_requires_pda_and_offCurve hPrivCopy hm hmSig hFind hNotSig).2
+        have hPkEq : memReadPubkey mem info.keyPtr = memReadPubkey mem m.pubkeyPtr :=
+          (memEq32_iff_readPubkey { SvmState.empty with mem := mem } info.keyPtr m.pubkeyPtr).mp hEqKey
+        rwa [← hPkEq]
 
 /-! #### Kernel-Checked Standard Ed25519 Test Vectors (ZERO axioms!) -/
 

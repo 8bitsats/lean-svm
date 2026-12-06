@@ -59,9 +59,16 @@ abbrev STACK_MEM_LO : UInt64 := 0x200000000
 abbrev STACK_MEM_HI : UInt64 := 0x300000000
 abbrev ACC_MEM_LO   : UInt64 := 0x400000000
 
+/-- Read a 32-byte `Pubkey` directly from a raw byte map `mem`. -/
+def memReadPubkey (mem : UInt64 → UInt8) (ptr : Ptr) : Pubkey :=
+  ⟨memReadU64 mem ptr, memReadU64 mem (ptr + 8), memReadU64 mem (ptr + 16), memReadU64 mem (ptr + 24)⟩
+
 /-- Read a 32-byte `Pubkey` at `ptr` from `s`. -/
 def readPubkey (s : SvmState) (ptr : Ptr) : Pubkey :=
   ⟨s.readU64 ptr, s.readU64 (ptr + 8), s.readU64 (ptr + 16), s.readU64 (ptr + 24)⟩
+
+theorem memReadPubkey_eq_readPubkey (s : SvmState) (ptr : Ptr) :
+    memReadPubkey s.mem ptr = readPubkey s ptr := rfl
 
 /-- Write a 32-byte `Pubkey` `k` at `ptr` into `s`. -/
 def writePubkey (s : SvmState) (ptr : Ptr) (k : Pubkey) : SvmState :=

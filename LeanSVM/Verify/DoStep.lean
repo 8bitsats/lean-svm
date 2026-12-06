@@ -66,6 +66,10 @@ theorem do_require_ok_iff (cond : Bool) (code : UInt64) (u : Unit) (s s' : SvmSt
     SolanaM.require cond code s = .ok u s' ↔ cond = true ∧ s' = s :=
   require_ok_iff cond code u s s'
 
+theorem do_require_ok {cond : Bool} {code : UInt64} {u : Unit} {s s' : SvmState}
+    (h : SolanaM.require cond code s = .ok u s') : cond = true ∧ s' = s :=
+  (require_ok_iff cond code u s s').mp h
+
 /-- One-step peel of `SolanaM.require cond code >>= f` (eliminates intermediate `Unit` and state). -/
 theorem do_require_bind_ok {β : Type} (cond : Bool) (code : UInt64) (f : Unit → SolanaM β)
     (b : β) (s s' : SvmState) :
@@ -103,6 +107,15 @@ theorem do_readU16_ok {ptr off : UInt64} {v : UInt16} {s s' : SvmState}
 theorem do_readU32_ok {ptr off : UInt64} {v : UInt32} {s s' : SvmState}
     (h : loadU32 ptr off s = .ok v s') : v = s.readU32 (ptr + off) ∧ s' = s := (loadU32_ok_iff ..).mp h
 theorem do_readU64_ok {ptr off : UInt64} {v : UInt64} {s s' : SvmState}
+    (h : loadU64 ptr off s = .ok v s') : v = s.readU64 (ptr + off) ∧ s' = s := (loadU64_ok_iff ..).mp h
+
+theorem do_loadU8_ok {ptr off : UInt64} {v : UInt8} {s s' : SvmState}
+    (h : loadU8 ptr off s = .ok v s') : v = s.readU8 (ptr + off) ∧ s' = s := (loadU8_ok_iff ..).mp h
+theorem do_loadU16_ok {ptr off : UInt64} {v : UInt16} {s s' : SvmState}
+    (h : loadU16 ptr off s = .ok v s') : v = s.readU16 (ptr + off) ∧ s' = s := (loadU16_ok_iff ..).mp h
+theorem do_loadU32_ok {ptr off : UInt64} {v : UInt32} {s s' : SvmState}
+    (h : loadU32 ptr off s = .ok v s') : v = s.readU32 (ptr + off) ∧ s' = s := (loadU32_ok_iff ..).mp h
+theorem do_loadU64_ok {ptr off : UInt64} {v : UInt64} {s s' : SvmState}
     (h : loadU64 ptr off s = .ok v s') : v = s.readU64 (ptr + off) ∧ s' = s := (loadU64_ok_iff ..).mp h
 
 theorem do_rawReadU8_ok {ptr : Ptr} {v : UInt8} {s s' : SvmState}
@@ -165,6 +178,71 @@ theorem do_writeU64_ok {ptr off v : UInt64} {u : Unit} {s s' : SvmState}
     (hNW : (ptr + off).toNat + 8 ≤ 2 ^ 64) (h : storeU64 ptr off v s = .ok u s') :
     s' = s.writeU64 (ptr + off) v ∧ s'.readU64 (ptr + off) = v ∧
     memEqOutside s'.mem s.mem (inSpan (ptr + off) 8) := do_rawWriteU64_ok hNW h
+
+theorem do_storeU8_ok {ptr off : UInt64} {v : UInt8} {u : Unit} {s s' : SvmState}
+    (h : storeU8 ptr off v s = .ok u s') :
+    s' = s.writeU8 (ptr + off) v ∧ s'.readU8 (ptr + off) = v ∧
+    memEqOutside s'.mem s.mem (inSpan (ptr + off) 1) := do_writeU8_ok h
+
+theorem do_storeU16_ok {ptr off : UInt64} {v : UInt16} {u : Unit} {s s' : SvmState}
+    (hNW : (ptr + off).toNat + 2 ≤ 2 ^ 64) (h : storeU16 ptr off v s = .ok u s') :
+    s' = s.writeU16 (ptr + off) v ∧ s'.readU16 (ptr + off) = v ∧
+    memEqOutside s'.mem s.mem (inSpan (ptr + off) 2) := do_writeU16_ok hNW h
+
+theorem do_storeU32_ok {ptr off : UInt64} {v : UInt32} {u : Unit} {s s' : SvmState}
+    (hNW : (ptr + off).toNat + 4 ≤ 2 ^ 64) (h : storeU32 ptr off v s = .ok u s') :
+    s' = s.writeU32 (ptr + off) v ∧ s'.readU32 (ptr + off) = v ∧
+    memEqOutside s'.mem s.mem (inSpan (ptr + off) 4) := do_writeU32_ok hNW h
+
+theorem do_storeU64_ok {ptr off v : UInt64} {u : Unit} {s s' : SvmState}
+    (hNW : (ptr + off).toNat + 8 ≤ 2 ^ 64) (h : storeU64 ptr off v s = .ok u s') :
+    s' = s.writeU64 (ptr + off) v ∧ s'.readU64 (ptr + off) = v ∧
+    memEqOutside s'.mem s.mem (inSpan (ptr + off) 8) := do_writeU64_ok hNW h
+
+theorem do_pubkeyEq_ok {p1 p2 : Ptr} {b : Bool} {s s' : SvmState}
+    (h : pubkeyEq p1 p2 s = .ok b s') :
+    b = decide (readPubkey s p1 = readPubkey s p2) ∧ s' = s :=
+  (pubkeyEq_ok_iff p1 p2 b s s').mp h
+
+theorem do_checkedAdd64_ok {a b r : UInt64} {s s' : SvmState}
+    (h : checkedAdd64 a b s = .ok r s') :
+    a.toNat + b.toNat < 2 ^ 64 ∧ r = a + b ∧ r.toNat = a.toNat + b.toNat ∧ s' = s :=
+  (checkedAdd64_ok_iff a b r s s').mp h
+
+theorem do_checkedSub64_ok {a b err r : UInt64} {s s' : SvmState}
+    (h : checkedSub64 a b err s = .ok r s') :
+    b.toNat ≤ a.toNat ∧ r = a - b ∧ r.toNat = a.toNat - b.toNat ∧ s' = s :=
+  (checkedSub64_ok_iff a b err r s s').mp h
+
+theorem do_checkedMul64_ok {a b r : UInt64} {s s' : SvmState}
+    (h : checkedMul64 a b s = .ok r s') :
+    a.toNat * b.toNat < 2 ^ 64 ∧ r = a * b ∧ r.toNat = a.toNat * b.toNat ∧ s' = s :=
+  (checkedMul64_ok_iff a b r s s').mp h
+
+theorem do_requireSigner_ok {acc : AccountView} {err : UInt64} {s s' : SvmState}
+    (h : requireSigner acc err s = .ok () s') :
+    s.readU8 (acc + ABI.accIsSignerOffset) ≠ 0 ∧ s' = s :=
+  (requireSigner_ok_iff acc err s s').mp h
+
+theorem do_requireWritable_ok {acc : AccountView} {err : UInt64} {s s' : SvmState}
+    (h : requireWritable acc err s = .ok () s') :
+    s.readU8 (acc + ABI.accIsWritableOffset) ≠ 0 ∧ s' = s :=
+  (requireWritable_ok_iff acc err s s').mp h
+
+theorem do_requireNonDup_ok {acc : AccountView} {err : UInt64} {s s' : SvmState}
+    (h : requireNonDup acc err s = .ok () s') :
+    s.mem acc = ABI.nonDupMarker ∧ s' = s :=
+  (requireNonDup_ok_iff acc err s s').mp h
+
+theorem do_requireKeyEq_ok {p1 p2 : Ptr} {err : UInt64} {s s' : SvmState}
+    (h : requireKeyEq p1 p2 err s = .ok () s') :
+    readPubkey s p1 = readPubkey s p2 ∧ s' = s :=
+  (requireKeyEq_ok_iff p1 p2 err s s').mp h
+
+theorem do_requireKeyNe_ok {p1 p2 : Ptr} {err : UInt64} {s s' : SvmState}
+    (h : requireKeyNe p1 p2 err s = .ok () s') :
+    readPubkey s p1 ≠ readPubkey s p2 ∧ s' = s :=
+  (requireKeyNe_ok_iff p1 p2 err s s').mp h
 
 theorem do_writeDataU8_ok {acc : AccountView} {off : UInt64} {v : UInt8} {u : Unit} {s s' : SvmState}
     (h : AccountView.writeDataU8 acc off v s = .ok u s') :

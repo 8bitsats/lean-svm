@@ -1337,4 +1337,81 @@ theorem offCurve_not_in_signers {isOffCurve : IsOffCurvePda} {pda : Pubkey}
     pda ∉ signers :=
   fun hmem => hOn pda hmem hOff
 
+/-! ### Memory Byte-Read to Little-Endian Serialization Bridges -/
+
+private theorem cpi_byte_of_u32 (b0 b1 b2 b3 : UInt8) :
+    let v : UInt32 := b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
+    v.toUInt8 = b0 ∧ (v >>> 8).toUInt8 = b1 ∧ (v >>> 16).toUInt8 = b2 ∧ (v >>> 24).toUInt8 = b3 := by
+  dsimp only; refine ⟨?_, ?_, ?_, ?_⟩
+  · apply UInt8.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi; simp [hi]
+  · apply UInt8.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp [hi, show 8 + i < 16 by omega, show 8 + i < 24 by omega, show 8 + i < 32 by omega, show ¬ (8 + i < 8) by omega]
+  · apply UInt8.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp [hi, show ¬ (16 + i < 8) by omega, show ¬ (16 + i < 16) by omega, show 16 + i < 24 by omega, show 16 + i < 32 by omega,
+          BitVec.getLsbD_of_ge b0.toBitVec (16 + i) (by omega), BitVec.getLsbD_of_ge b1.toBitVec (16 + i - 8) (by omega)]
+  · apply UInt8.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp [hi, show ¬ (24 + i < 8) by omega, show ¬ (24 + i < 16) by omega, show ¬ (24 + i < 24) by omega, show 24 + i < 32 by omega,
+          BitVec.getLsbD_of_ge b0.toBitVec (24 + i) (by omega), BitVec.getLsbD_of_ge b1.toBitVec (24 + i - 8) (by omega),
+          BitVec.getLsbD_of_ge b2.toBitVec (24 + i - 16) (by omega)]
+
+private theorem cpi_u32_of_u64 (lo hi : UInt32) :
+    let v : UInt64 := lo.toUInt64 ||| (hi.toUInt64 <<< 32)
+    v.toUInt32 = lo ∧ (v >>> 32).toUInt32 = hi := by
+  dsimp only; refine ⟨?_, ?_⟩
+  · apply UInt32.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i h; simp [h]
+  · apply UInt32.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i h
+    simp [h, show ¬ (32 + i < 32) by omega, show 32 + i < 64 by omega]
+
+private theorem cpi_u64_toUInt8_shift (v : UInt64) :
+    v.toUInt8 = v.toUInt32.toUInt8 ∧ (v >>> 8).toUInt8 = (v.toUInt32 >>> 8).toUInt8 ∧
+    (v >>> 16).toUInt8 = (v.toUInt32 >>> 16).toUInt8 ∧ (v >>> 24).toUInt8 = (v.toUInt32 >>> 24).toUInt8 ∧
+    (v >>> 32).toUInt8 = (v >>> 32).toUInt32.toUInt8 ∧ (v >>> 40).toUInt8 = ((v >>> 32).toUInt32 >>> 8).toUInt8 ∧
+    (v >>> 48).toUInt8 = ((v >>> 32).toUInt32 >>> 16).toUInt8 ∧ (v >>> 56).toUInt8 = ((v >>> 32).toUInt32 >>> 24).toUInt8 := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> (
+    apply UInt8.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp [hi, show 8 + i < 32 by omega, show 16 + i < 32 by omega, show 24 + i < 32 by omega,
+          show 32 + (8 + i) = 40 + i by omega, show 32 + (16 + i) = 48 + i by omega, show 32 + (24 + i) = 56 + i by omega] )
+
+theorem memReadBytes_4_eq_u32ToLeBytes (mem : UInt64 → UInt8) (p : UInt64) :
+    memReadBytes mem p 4 = u32ToLeBytes (memReadU32 mem p) := by
+  have hb := cpi_byte_of_u32 (mem p) (mem (p + 1)) (mem (p + 2)) (mem (p + 3))
+  simp only [memReadBytes, u32ToLeBytes, memReadU32, u64_add_assoc]; rw [hb.1, hb.2.1, hb.2.2.1, hb.2.2.2]; rfl
+
+theorem memReadBytes_8_eq_u64ToLeBytes (mem : UInt64 → UInt8) (p : UInt64) :
+    memReadBytes mem p 8 = u64ToLeBytes (memReadU64 mem p) := by
+  have h32 := cpi_u32_of_u64 (memReadU32 mem p) (memReadU32 mem (p + 4))
+  have hs := cpi_u64_toUInt8_shift (memReadU64 mem p)
+  have hbL := cpi_byte_of_u32 (mem p) (mem (p + 1)) (mem (p + 2)) (mem (p + 3))
+  have hbH := cpi_byte_of_u32 (mem (p + 4)) (mem (p + 5)) (mem (p + 6)) (mem (p + 7))
+  simp only [memReadBytes, u64ToLeBytes, u64_add_assoc]
+  rw [hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2.1, hs.2.2.2.2.2.2.1, hs.2.2.2.2.2.2.2,
+      show memReadU64 mem p = (memReadU32 mem p).toUInt64 ||| ((memReadU32 mem (p + 4)).toUInt64 <<< 32) from rfl, h32.1, h32.2]
+  simp only [memReadU32, u64_add_assoc, show (4 : UInt64) + 1 = 5 from rfl,
+    show (4 : UInt64) + 2 = 6 from rfl, show (4 : UInt64) + 3 = 7 from rfl] at hbL hbH ⊢
+  rw [hbL.1, hbL.2.1, hbL.2.2.1, hbL.2.2.2, hbH.1, hbH.2.1, hbH.2.2.1, hbH.2.2.2]; rfl
+
+theorem memReadBytes_add (mem : UInt64 → UInt8) (p : UInt64) :
+    ∀ n m : Nat, memReadBytes mem p (n + m) = memReadBytes mem p n ++ memReadBytes mem (p + UInt64.ofNat n) m
+  | 0, m => by simp [memReadBytes]
+  | n + 1, m => by
+    rw [show n + 1 + m = (n + m) + 1 by omega]
+    simp only [memReadBytes, List.cons_append, memReadBytes_add mem (p + 1) n m]
+    congr 2; rw [u64_add_assoc]; congr 1
+    apply UInt64.toNat_inj.mp; simp [UInt64.toNat_add, UInt64.toNat_ofNat']; omega
+
+theorem memReadBytes_32_eq_pubkeyToBytes_mem (mem : UInt64 → UInt8) (p : UInt64) :
+    memReadBytes mem p 32 = pubkeyToBytes (memReadPubkey mem p) := by
+  have h1 := memReadBytes_add mem p 8 24; have h2 := memReadBytes_add mem (p + 8) 8 16
+  have h3 := memReadBytes_add mem (p + 16) 8 8
+  simp only [show (8 : Nat) + 24 = 32 from rfl, show (8 : Nat) + 16 = 24 from rfl, show (8 : Nat) + 8 = 16 from rfl,
+    show UInt64.ofNat 8 = 8 from rfl, u64_add_assoc, show (8 : UInt64) + 8 = 16 from rfl,
+    show (16 : UInt64) + 8 = 24 from rfl] at h1 h2 h3
+  rw [h1, h2, h3, memReadBytes_8_eq_u64ToLeBytes, memReadBytes_8_eq_u64ToLeBytes,
+      memReadBytes_8_eq_u64ToLeBytes, memReadBytes_8_eq_u64ToLeBytes]
+  simp only [pubkeyToBytes, memReadPubkey, List.append_assoc]
+
+theorem memReadBytes_32_eq_pubkeyToBytes (s : SvmState) (p : UInt64) :
+    memReadBytes s.mem p 32 = pubkeyToBytes (readPubkey s p) :=
+  memReadBytes_32_eq_pubkeyToBytes_mem s.mem p
+
 end LeanSVM.Verify

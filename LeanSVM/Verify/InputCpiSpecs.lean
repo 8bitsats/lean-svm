@@ -40,6 +40,7 @@
 -/
 import LeanSVM.Verify.ChainExt
 import LeanSVM.Verify.CommitLift
+import LeanSVM.Verify.CryptoPda
 
 namespace LeanSVM.Verify
 

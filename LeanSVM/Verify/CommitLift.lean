@@ -978,6 +978,117 @@ theorem commitTx_writable_slot_read
     fun off hfit => readChainAcctFromSlot_readU64 sPost k p _ off (by rw [hLenNat]; exact hfit) (by omega),
     fun off hfit => readChainAcctFromSlot_readPubkey sPost k p _ off (by rw [hLenNat]; exact hfit) (by rw [hLenNat]; exact hDNW)⟩
 
+/-- **Generic Owned + Exact-Size + Magic Header Bridge (`checkOwnedExactMagic_chain_facts_of_mem_eq`)**:
+    Converts memory-level checks (`accOwner s p = ownerId`, `s.readU64 (p + 80) = exactLen`,
+    `s.readU32 (dataPtr p) = magic`, with `4 ≤ exactLen.toNat`) on any state `s` agreeing with
+    `serializeTx c metas signers ix progId` on `[p, p + 92)` directly into `ChainAcct` facts:
+    `∃ a, c.accts (metas[j]'hj).key = some a ∧ a.owner = ownerId ∧ a.data.size = exactLen.toNat ∧ byteArrayReadU32 a.data 0 = magic`. -/
+theorem checkOwnedExactMagic_chain_facts_of_mem_eq
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (hB : AgaveTxBounds c metas signers ix)
+    {j : Nat} (hj : j < metas.length)
+    (hnd : ((txAccSpecs c metas signers)[j]'(by rw [txAccSpecs_length]; exact hj)).isDup = false)
+    {s : SvmState} {ownerId : Pubkey} {exactLen : UInt64} {magic : UInt32}
+    (hLenGe4 : 4 ≤ exactLen.toNat)
+    (hAgree : ∀ x : UInt64, inSpanNat (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) 92 x →
+      s.mem x = (serializeTx c metas signers ix progId).mem x)
+    (hOwn : accOwner s (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) = ownerId)
+    (hLen : s.readU64 (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j + ABI.accDataLenOffset) = exactLen)
+    (hMag : s.readU32 (AccountView.dataPtr (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j)) = magic) :
+    ∃ a : ChainAcct, c.accts (metas[j]'hj).key = some a ∧
+      a.owner = ownerId ∧ a.data.size = exactLen.toNat ∧ byteArrayReadU32 a.data 0 = magic := by
+  have hI := serializeTx_slot_info c metas signers ix progId hB hj hnd
+  have hPHi : (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j).toNat + 88 +
+      (c.acctOrEmpty (metas[j]'hj).key).data.size + ABI.maxPermittedDataIncrease.toNat < 2 ^ 64 := hI.2.1
+  have hMax : ABI.maxPermittedDataIncrease.toNat = 10240 := rfl
+  have hOwnNW := ownerPtr_toNat_of_lt (a := accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) (by omega)
+  have hLen80 : (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j + ABI.accDataLenOffset).toNat =
+      (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j).toNat + 80 :=
+    u64_add_toNat_noWrap (by have : ABI.accDataLenOffset.toNat = 80 := rfl; omega)
+  have hDataNW := dataPtr_toNat_of_lt (a := accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) (by omega)
+  have hOwnPre : accOwner (serializeTx c metas signers ix progId)
+      (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) = ownerId := by
+    unfold accOwner at hOwn ⊢
+    rw [← readPubkey_eq_of_memEqRange (s1 := s) (s2 := serializeTx c metas signers ix progId) (by rw [hOwnNW]; omega)
+      (fun x hx => hAgree x (by unfold inSpan at hx; unfold inSpanNat; have : (32 : UInt64).toNat = 32 := rfl; omega))]
+    exact hOwn
+  have hLenPre : (serializeTx c metas signers ix progId).readU64
+      (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j + ABI.accDataLenOffset) = exactLen := by
+    rw [← readU64_eq_of_memEqRange (s1 := s) (s2 := serializeTx c metas signers ix progId) (by rw [hLen80]; omega)
+      (fun x hx => hAgree x (by unfold inSpan at hx; unfold inSpanNat; have : (8 : UInt64).toNat = 8 := rfl; omega))]
+    exact hLen
+  have hMagPre : (serializeTx c metas signers ix progId).readU32
+      (AccountView.dataPtr (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j)) = magic := by
+    rw [← readU32_eq_of_memEqRange (s1 := s) (s2 := serializeTx c metas signers ix progId) (by rw [hDataNW]; omega)
+      (fun x hx => hAgree x (by unfold inSpan at hx; unfold inSpanNat; have : (4 : UInt64).toNat = 4 := rfl; omega))]
+    exact hMag
+  have hAcctOwn : (c.acctOrEmpty (metas[j]'hj).key).owner = ownerId :=
+    hI.2.2.2.2.1.symm.trans hOwnPre
+  have hSzLt := hB.2.1 (metas[j]'hj) (List.getElem_mem hj)
+  have hAcctSz : (c.acctOrEmpty (metas[j]'hj).key).data.size = exactLen.toNat := by
+    have hEq := congrArg UInt64.toNat (hI.2.2.2.2.2.2.1.symm.trans hLenPre)
+    rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by have : ABI.accStrideRoundAdd.toNat = 10343 := rfl; omega)] at hEq
+    exact hEq
+  cases hGet : c.accts (metas[j]'hj).key with
+  | none =>
+    have hSz0 : (c.acctOrEmpty (metas[j]'hj).key).data.size = 0 := by unfold Chain.acctOrEmpty; rw [hGet]; rfl
+    omega
+  | some a =>
+    have hOr : c.acctOrEmpty (metas[j]'hj).key = a := by unfold Chain.acctOrEmpty; rw [hGet]
+    rw [hOr] at hAcctOwn hAcctSz
+    have hR32 := serializeTx_slot_readU32 c metas signers ix progId hB hj hnd 0 (by rw [hOr]; omega)
+    rw [show UInt64.ofNat 0 = 0 from rfl, u64_add_0, hOr] at hR32
+    exact ⟨a, rfl, hAcctOwn, hAcctSz, hR32.symm.trans hMagPre⟩
+
+/-- **Direct `serializeTx` Owned + Exact-Size + Magic Header Bridge (`checkOwnedExactMagic_chain_facts`)**:
+    Converts `accOwner (serializeTx ...) p = ownerId`, `dataLen = exactLen`, and `readU32 data 0 = magic`
+    directly into `∃ a, c.accts k = some a ∧ a.owner = ownerId ∧ a.data.size = exactLen.toNat ∧ byteArrayReadU32 a.data 0 = magic`. -/
+theorem checkOwnedExactMagic_chain_facts
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (hB : AgaveTxBounds c metas signers ix)
+    {j : Nat} (hj : j < metas.length)
+    (hnd : ((txAccSpecs c metas signers)[j]'(by rw [txAccSpecs_length]; exact hj)).isDup = false)
+    {ownerId : Pubkey} {exactLen : UInt64} {magic : UInt32}
+    (hLenGe4 : 4 ≤ exactLen.toNat)
+    (hOwn : accOwner (serializeTx c metas signers ix progId)
+      (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) = ownerId)
+    (hLen : (serializeTx c metas signers ix progId).readU64
+      (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j + ABI.accDataLenOffset) = exactLen)
+    (hMag : (serializeTx c metas signers ix progId).readU32
+      (AccountView.dataPtr (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j)) = magic) :
+    ∃ a : ChainAcct, c.accts (metas[j]'hj).key = some a ∧
+      a.owner = ownerId ∧ a.data.size = exactLen.toNat ∧ byteArrayReadU32 a.data 0 = magic :=
+  checkOwnedExactMagic_chain_facts_of_mem_eq hB hj hnd hLenGe4 (fun _ _ => rfl) hOwn hLen hMag
+
+/-- **Post-Commit Owned + Exact-Size + Magic Header Bridge (`checkOwnedExactMagic_commit_facts`)**:
+    For any writable non-duplicate slot `j` in `sPost`, lifts `accOwner sPost p = ownerId`,
+    `sPost.readU64 (p + 80) = exactLen` (`≥ 4`), and `sPost.readU32 (dataPtr p) = magic`
+    directly into `commitTx c metas signers sPost`. -/
+theorem checkOwnedExactMagic_commit_facts
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (hB : AgaveTxBounds c metas signers ix)
+    {sPost : SvmState} {j : Nat} (hj : j < metas.length)
+    (hnd : ((txAccSpecs c metas signers)[j]'(by rw [txAccSpecs_length]; exact hj)).isDup = false)
+    (hWrt : metaIsWritable metas (metas[j]'hj).key = true)
+    {ownerId : Pubkey} {exactLen : UInt64} {magic : UInt32}
+    (hLenGe4 : 4 ≤ exactLen.toNat)
+    (hLenNW : (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j).toNat + 88 + exactLen.toNat < 2 ^ 64)
+    (hOwn : accOwner sPost (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) = ownerId)
+    (hLen : sPost.readU64 (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j + ABI.accDataLenOffset) = exactLen)
+    (hMag : sPost.readU32 (AccountView.dataPtr (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j)) = magic) :
+    ∃ a' : ChainAcct, (commitTx c metas signers sPost).accts (metas[j]'hj).key = some a' ∧
+      a'.owner = ownerId ∧ a'.data.size = exactLen.toNat ∧ byteArrayReadU32 a'.data 0 = magic := by
+  have hCommit := commitTx_writable_at_slot c metas signers sPost hWrt hj rfl hnd
+  have hI := serializeTx_slot_info c metas signers ix progId hB hj hnd
+  have hPD := dataPtr_toNat_of_lt (a := accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) (by have := hI.2.1; omega)
+  have hLenN : (sPost.readU64 (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j + ABI.accDataLenOffset)).toNat = exactLen.toNat := by rw [hLen]
+  refine ⟨readChainAcctFromSlot sPost (metas[j]'hj).key (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) (c.acctOrEmpty (metas[j]'hj).key).executable,
+    hCommit, hOwn, by rw [readChainAcctFromSlot_size, hLenN], ?_⟩
+  have hR32 := readChainAcctFromSlot_readU32 sPost (metas[j]'hj).key (accPtr ACC_MEM_LO (txAccSpecs c metas signers) j)
+    (c.acctOrEmpty (metas[j]'hj).key).executable 0 (by rw [hLenN]; omega) (by rw [hLenN, hPD]; omega)
+  rw [show UInt64.ofNat 0 = 0 from rfl, u64_add_0] at hR32
+  exact hR32.trans hMag
+
 private theorem readChainAcctFromSlot_eq_acctOrEmpty_data
     (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey) (ix : ByteArray) (progId : Pubkey)
     (sPost : SvmState) (k : Pubkey) (hB : AgaveTxBounds c metas signers ix)

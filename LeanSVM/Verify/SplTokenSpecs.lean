@@ -87,77 +87,6 @@ private theorem u64_eq_abv {s1 s2 : SvmState} (p : Ptr)
     (hAbv : ∀ x, ACC_MEM_LO.toNat ≤ x.toNat → s1.mem x = s2.mem x) : s1.readU64 p = s2.readU64 p :=
   readU64_eq_of_memEqRange hNW fun x hx => hAbv x (by unfold inSpan at hx; omega)
 
-private theorem byte_of_u32 (b0 b1 b2 b3 : UInt8) :
-    let v : UInt32 := b0.toUInt32 ||| (b1.toUInt32 <<< 8) ||| (b2.toUInt32 <<< 16) ||| (b3.toUInt32 <<< 24)
-    v.toUInt8 = b0 ∧ (v >>> 8).toUInt8 = b1 ∧ (v >>> 16).toUInt8 = b2 ∧ (v >>> 24).toUInt8 = b3 := by
-  dsimp only; refine ⟨?_, ?_, ?_, ?_⟩
-  · apply UInt8.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi; simp [hi]
-  · apply UInt8.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp [hi, show 8 + i < 16 by omega, show 8 + i < 24 by omega, show 8 + i < 32 by omega, show ¬ (8 + i < 8) by omega]
-  · apply UInt8.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp [hi, show ¬ (16 + i < 8) by omega, show ¬ (16 + i < 16) by omega, show 16 + i < 24 by omega, show 16 + i < 32 by omega,
-          BitVec.getLsbD_of_ge b0.toBitVec (16 + i) (by omega), BitVec.getLsbD_of_ge b1.toBitVec (16 + i - 8) (by omega)]
-  · apply UInt8.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp [hi, show ¬ (24 + i < 8) by omega, show ¬ (24 + i < 16) by omega, show ¬ (24 + i < 24) by omega, show 24 + i < 32 by omega,
-          BitVec.getLsbD_of_ge b0.toBitVec (24 + i) (by omega), BitVec.getLsbD_of_ge b1.toBitVec (24 + i - 8) (by omega),
-          BitVec.getLsbD_of_ge b2.toBitVec (24 + i - 16) (by omega)]
-
-private theorem u32_of_u64 (lo hi : UInt32) :
-    let v : UInt64 := lo.toUInt64 ||| (hi.toUInt64 <<< 32)
-    v.toUInt32 = lo ∧ (v >>> 32).toUInt32 = hi := by
-  dsimp only; refine ⟨?_, ?_⟩
-  · apply UInt32.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i h; simp [h]
-  · apply UInt32.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i h
-    simp [h, show ¬ (32 + i < 32) by omega, show 32 + i < 64 by omega]
-
-private theorem u64_toUInt8_shift (v : UInt64) :
-    v.toUInt8 = v.toUInt32.toUInt8 ∧ (v >>> 8).toUInt8 = (v.toUInt32 >>> 8).toUInt8 ∧
-    (v >>> 16).toUInt8 = (v.toUInt32 >>> 16).toUInt8 ∧ (v >>> 24).toUInt8 = (v.toUInt32 >>> 24).toUInt8 ∧
-    (v >>> 32).toUInt8 = (v >>> 32).toUInt32.toUInt8 ∧ (v >>> 40).toUInt8 = ((v >>> 32).toUInt32 >>> 8).toUInt8 ∧
-    (v >>> 48).toUInt8 = ((v >>> 32).toUInt32 >>> 16).toUInt8 ∧ (v >>> 56).toUInt8 = ((v >>> 32).toUInt32 >>> 24).toUInt8 := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> (
-    apply UInt8.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp [hi, show 8 + i < 32 by omega, show 16 + i < 32 by omega, show 24 + i < 32 by omega,
-          show 32 + (8 + i) = 40 + i by omega, show 32 + (16 + i) = 48 + i by omega, show 32 + (24 + i) = 56 + i by omega] )
-
-private theorem memReadBytes_4_eq_u32ToLeBytes (mem : UInt64 → UInt8) (p : UInt64) :
-    memReadBytes mem p 4 = u32ToLeBytes (memReadU32 mem p) := by
-  have hb := byte_of_u32 (mem p) (mem (p + 1)) (mem (p + 2)) (mem (p + 3))
-  simp only [memReadBytes, u32ToLeBytes, memReadU32, u64_add_assoc]; rw [hb.1, hb.2.1, hb.2.2.1, hb.2.2.2]; rfl
-
-private theorem memReadBytes_8_eq_u64ToLeBytes (mem : UInt64 → UInt8) (p : UInt64) :
-    memReadBytes mem p 8 = u64ToLeBytes (memReadU64 mem p) := by
-  have h32 := u32_of_u64 (memReadU32 mem p) (memReadU32 mem (p + 4))
-  have hs := u64_toUInt8_shift (memReadU64 mem p)
-  have hbL := byte_of_u32 (mem p) (mem (p + 1)) (mem (p + 2)) (mem (p + 3))
-  have hbH := byte_of_u32 (mem (p + 4)) (mem (p + 5)) (mem (p + 6)) (mem (p + 7))
-  simp only [memReadBytes, u64ToLeBytes, u64_add_assoc]
-  rw [hs.1, hs.2.1, hs.2.2.1, hs.2.2.2.1, hs.2.2.2.2.1, hs.2.2.2.2.2.1, hs.2.2.2.2.2.2.1, hs.2.2.2.2.2.2.2,
-      show memReadU64 mem p = (memReadU32 mem p).toUInt64 ||| ((memReadU32 mem (p + 4)).toUInt64 <<< 32) from rfl, h32.1, h32.2]
-  simp only [memReadU32, u64_add_assoc, show (4 : UInt64) + 1 = 5 from rfl,
-    show (4 : UInt64) + 2 = 6 from rfl, show (4 : UInt64) + 3 = 7 from rfl] at hbL hbH ⊢
-  rw [hbL.1, hbL.2.1, hbL.2.2.1, hbL.2.2.2, hbH.1, hbH.2.1, hbH.2.2.1, hbH.2.2.2]; rfl
-
-private theorem memReadBytes_add (mem : UInt64 → UInt8) (p : UInt64) :
-    ∀ n m : Nat, memReadBytes mem p (n + m) = memReadBytes mem p n ++ memReadBytes mem (p + UInt64.ofNat n) m
-  | 0, m => by simp [memReadBytes]
-  | n + 1, m => by
-    rw [show n + 1 + m = (n + m) + 1 by omega]
-    simp only [memReadBytes, List.cons_append, memReadBytes_add mem (p + 1) n m]
-    congr 2; rw [u64_add_assoc]; congr 1
-    apply UInt64.toNat_inj.mp; simp [UInt64.toNat_add, UInt64.toNat_ofNat']; omega
-
-private theorem memReadBytes_32_eq_pubkeyToBytes (s : SvmState) (p : UInt64) :
-    memReadBytes s.mem p 32 = pubkeyToBytes (readPubkey s p) := by
-  have h1 := memReadBytes_add s.mem p 8 24; have h2 := memReadBytes_add s.mem (p + 8) 8 16
-  have h3 := memReadBytes_add s.mem (p + 16) 8 8
-  simp only [show (8 : Nat) + 24 = 32 from rfl, show (8 : Nat) + 16 = 24 from rfl, show (8 : Nat) + 8 = 16 from rfl,
-    show UInt64.ofNat 8 = 8 from rfl, u64_add_assoc, show (8 : UInt64) + 8 = 16 from rfl,
-    show (16 : UInt64) + 8 = 24 from rfl] at h1 h2 h3
-  rw [h1, h2, h3, memReadBytes_8_eq_u64ToLeBytes, memReadBytes_8_eq_u64ToLeBytes,
-      memReadBytes_8_eq_u64ToLeBytes, memReadBytes_8_eq_u64ToLeBytes]
-  simp only [pubkeyToBytes, readPubkey, memReadU64_eq_readU64, List.append_assoc]
-
 private theorem readPubkey_eq_of_32bytes {s1 s2 : SvmState} {p q : Ptr}
     (hp : p.toNat + 32 < 2 ^ 64) (hq : q.toNat + 32 < 2 ^ 64)
     (h : ∀ i < 32, s1.mem (p + UInt64.ofNat i) = s2.mem (q + UInt64.ofNat i)) :
@@ -347,7 +276,12 @@ private theorem pda3_derive_from_buf {s s0 : SvmState} {sbuf keySeedPtr keyPtr :
     (hBuf : Pda3BufAt s sbuf tagU32 keySeedPtr bump)
     (hSigned : cpiSignedBySeeds s.mem progBytes keyPtr (sbuf + 56) 1 = true) :
     pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) progBytes =
-      pubkeyToBytes (readPubkey s0 keyPtr) := by
+      pubkeyToBytes (readPubkey s0 keyPtr) ∧
+    ConcreteIsOffCurvePda (readPubkey s0 keyPtr) := by
+  have hOffS : ConcreteIsOffCurvePda (readPubkey s keyPtr) := cpiSignedBySeeds_implies_offCurve hSigned
+  have hOff : ConcreteIsOffCurvePda (readPubkey s0 keyPtr) := by
+    rwa [pk_eq_abv keyPtr hKeyLo (by omega) hAbv] at hOffS
+  refine ⟨?_, hOff⟩
   rcases hBuf with ⟨hTag, hBump, hA0, hL0, hA1, hL1, hA2, hL2, hS0, hSL⟩
   have hNe : ∀ c : UInt64, c.toNat ≤ 64 → sbuf + c ≠ 0 := fun c hc h => by
     have := congrArg UInt64.toNat h; rw [u64_add_toNat_noWrap (by omega)] at this; change _ = 0 at this; omega
@@ -382,11 +316,13 @@ private theorem pda3_derive_from_buf {s s0 : SvmState} {sbuf keySeedPtr keyPtr :
         Bool.true_and, Bool.false_or, Bool.false_eq_true, ↓reduceIte,
         show (4 : UInt64).toNat = 4 from rfl, show (32 : UInt64).toNat = 32 from rfl, show (1 : UInt64).toNat = 1 from rfl, List.append_nil]
     rw [hDec] at hSigned; dsimp only at hSigned
-    rw [beq_iff_eq, memReadBytes_4_eq_u32ToLeBytes, memReadBytes_32_eq_pubkeyToBytes, memReadBytes_32_eq_pubkeyToBytes,
+    simp only [Bool.and_eq_true, beq_iff_eq] at hSigned
+    have hEq := hSigned.1
+    rw [memReadBytes_4_eq_u32ToLeBytes, memReadBytes_32_eq_pubkeyToBytes, memReadBytes_32_eq_pubkeyToBytes,
         show memReadU32 s.mem sbuf = s.readU32 sbuf from rfl, hTag,
-        pk_eq_abv keySeedPtr hSeedLo (by omega) hAbv, pk_eq_abv keyPtr hKeyLo (by omega) hAbv] at hSigned
-    simp only [memReadBytes, hBump] at hSigned
-    unfold pdaDerive pda3SeedsBytes; simpa only [List.append_assoc] using hSigned
+        pk_eq_abv keySeedPtr hSeedLo (by omega) hAbv, pk_eq_abv keyPtr hKeyLo (by omega) hAbv] at hEq
+    simp only [memReadBytes, hBump] at hEq
+    unfold pdaDerive pda3SeedsBytes; simpa only [List.append_assoc] using hEq
 
 private theorem pda3Buf_transfer {s1 s2 : SvmState} {sbuf : Ptr} {tagU32 : UInt32} {keySeedPtr : Ptr} {bump : UInt8}
     (hNW : sbuf.toNat + 72 ≤ 2 ^ 64) (hEq : ∀ x, inSpanNat sbuf 72 x → s2.mem x = s1.mem x)
@@ -898,8 +834,8 @@ theorem tokenTransferChecked_ok
     · simp only [beq_self_eq_true, ↓reduceIte, cpiSignedBySeeds_eq_false_of_zero] at hSeed; cases hSeed
   exact ⟨hSp.trans hSpEq, hH, hC, hBL, hNO, hSB, hDB, hSO, hDO, hSL, hDL, hSM, hDM, hSOw, hDOw, hSS, hDS, hD0, hSN, hDN, hSW, hDW, hSig, hFr⟩
 
-/-- **Compiled `CPI.tokenTransferCheckedSigned` (PDA-Signed) State-Level Spec**. -/
-theorem tokenTransferCheckedSigned_ok
+/-- **Compiled `CPI.tokenTransferCheckedSigned` (PDA-Signed + Off-Curve) Full State-Level Spec**. -/
+theorem tokenTransferCheckedSigned_ok_spec
     {progId : Pubkey} {hCpi : VerifyCpiHandler} (hPol : CpiPolicyAgave progId hCpi)
     {tokProg source mint dest pdaAuthority : AccountView} {amount : UInt64} {decimals : UInt8}
     {tagU32 : UInt32} {keySeedPtr : Ptr} {bump : UInt8} {s0 sPost : SvmState}
@@ -925,7 +861,8 @@ theorem tokenTransferCheckedSigned_ok
     sPost.readU32 (AccountView.dataPtr source + 109) = 0 ∧ sPost.readU32 (AccountView.dataPtr dest + 109) = 0 ∧
     s0.mem (source + ABI.accIsWritableOffset) ≠ 0 ∧ s0.mem (dest + ABI.accIsWritableOffset) ≠ 0 ∧
     (s0.mem (pdaAuthority + ABI.accIsSignerOffset) = 0 →
-      pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAuthority)) ∧
+      pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAuthority) ∧
+      ConcreteIsOffCurvePda (accKey s0 pdaAuthority)) ∧
     (∀ x : UInt64, ACC_MEM_LO.toNat ≤ x.toNat → ¬ SplTransferFootprint source dest x → sPost.mem x = s0.mem x) := by
   have hDef : CPI.tokenTransferCheckedSigned tokProg source mint dest pdaAuthority amount decimals tagU32 keySeedPtr bump =
       (do let sbuf ← stackAlloc 104; storeU64 sbuf 0 source; storeU64 sbuf 8 mint; storeU64 sbuf 16 dest; storeU64 sbuf 24 pdaAuthority
@@ -978,6 +915,65 @@ theorem tokenTransferCheckedSigned_ok
       (by rw [keyPtr_toNat_of_lt (by omega)]; omega) (by rw [keyPtr_toNat_of_lt (by omega)]; omega)
       (fun x hx => (hGeA x (by omega)).trans (hAbvA x hx))
       (pda3Buf_transfer (by omega) (fun x hx => hGeA x (by unfold inSpanNat at hx; omega)) hPdaBuf) hSeeds
+
+/-- **Compiled `CPI.tokenTransferCheckedSigned` (PDA-Signed) State-Level Spec**. -/
+theorem tokenTransferCheckedSigned_ok
+    {progId : Pubkey} {hCpi : VerifyCpiHandler} (hPol : CpiPolicyAgave progId hCpi)
+    {tokProg source mint dest pdaAuthority : AccountView} {amount : UInt64} {decimals : UInt8}
+    {tagU32 : UInt32} {keySeedPtr : Ptr} {bump : UInt8} {s0 sPost : SvmState}
+    (hHand : s0.cpiHandler = hCpi) (hSpLo : 449 ≤ s0.stackSp.toNat) (hSpHi : s0.stackSp.toNat ≤ STACK_MEM_HI.toNat)
+    (hTokLo : ACC_MEM_LO.toNat ≤ tokProg.toNat) (hTokNW : tokProg.toNat + 88 < 2 ^ 64) (hTokId : accKey s0 tokProg = splTokenProgId)
+    (hSrcLo : ACC_MEM_LO.toNat ≤ source.toNat) (hSrcNW : source.toNat + 253 + 10240 < 2 ^ 64)
+    (hDstLo : ACC_MEM_LO.toNat ≤ dest.toNat) (hDstNW : dest.toNat + 253 + 10240 < 2 ^ 64)
+    (hMintLo : ACC_MEM_LO.toNat ≤ mint.toNat) (hMintNW : mint.toNat + 170 < 2 ^ 64)
+    (hAuthLo : ACC_MEM_LO.toNat ≤ pdaAuthority.toNat) (hAuthNW : pdaAuthority.toNat + 88 < 2 ^ 64)
+    (hSeedLo : ACC_MEM_LO.toNat ≤ keySeedPtr.toNat) (hSeedNW : keySeedPtr.toNat + 32 < 2 ^ 64)
+    (hDistinct : accKey s0 source ≠ accKey s0 dest) (hSlotsDisj : spansDisjoint source 253 dest 253)
+    (hDel0 : s0.readU32 (AccountView.dataPtr source + 72) = 0) (hNonNat : s0.readU32 (AccountView.dataPtr source + 109) = 0)
+    (hOk : CPI.tokenTransferCheckedSigned tokProg source mint dest pdaAuthority amount decimals tagU32 keySeedPtr bump s0 = .ok () sPost) :
+    sPost.stackSp = s0.stackSp - 448 ∧ sPost.cpiHandler = s0.cpiHandler ∧ sPost.callerProgramId = s0.callerProgramId ∧
+    amount.toNat ≤ (splBalance s0 source).toNat ∧ (splBalance s0 dest).toNat + amount.toNat < 2 ^ 64 ∧
+    splBalance sPost source = splBalance s0 source - amount ∧ splBalance sPost dest = splBalance s0 dest + amount ∧
+    accOwner sPost source = splTokenProgId ∧ accOwner sPost dest = splTokenProgId ∧
+    sPost.readU64 (source + ABI.accDataLenOffset) = 165 ∧ sPost.readU64 (dest + ABI.accDataLenOffset) = 165 ∧
+    splMint sPost source = accKey s0 mint ∧ splMint sPost dest = accKey s0 mint ∧
+    splOwner sPost source = accKey s0 pdaAuthority ∧ splOwner sPost dest = splOwner s0 dest ∧
+    splState sPost source = 1 ∧ splState sPost dest = 1 ∧
+    sPost.readU32 (AccountView.dataPtr source + 72) = 0 ∧
+    sPost.readU32 (AccountView.dataPtr source + 109) = 0 ∧ sPost.readU32 (AccountView.dataPtr dest + 109) = 0 ∧
+    s0.mem (source + ABI.accIsWritableOffset) ≠ 0 ∧ s0.mem (dest + ABI.accIsWritableOffset) ≠ 0 ∧
+    (s0.mem (pdaAuthority + ABI.accIsSignerOffset) = 0 →
+      pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAuthority)) ∧
+    (∀ x : UInt64, ACC_MEM_LO.toNat ≤ x.toNat → ¬ SplTransferFootprint source dest x → sPost.mem x = s0.mem x) := by
+  rcases tokenTransferCheckedSigned_ok_spec hPol hHand hSpLo hSpHi hTokLo hTokNW hTokId hSrcLo hSrcNW hDstLo hDstNW
+    hMintLo hMintNW hAuthLo hAuthNW hSeedLo hSeedNW hDistinct hSlotsDisj hDel0 hNonNat hOk with
+    ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20, h21, h22, hPda, hFr⟩
+  exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20, h21, h22,
+    fun hNS => (hPda hNS).1, hFr⟩
+
+/-- **One-Line `CPI.tokenTransferCheckedSigned` PDA + Off-Curve Extractor (`cpi_tokenTransferCheckedSigned_implies_pda_and_offCurve`)**:
+    When `pdaAuthority` is NOT a transaction signer, a succeeding `CPI.tokenTransferCheckedSigned`
+    provably derives `accKey s0 pdaAuthority` from `(tagU32, keySeedPtr, bump)` AND certifies it
+    OFF the Ed25519 curve (`ConcreteIsOffCurvePda`). -/
+theorem cpi_tokenTransferCheckedSigned_implies_pda_and_offCurve
+    {progId : Pubkey} {hCpi : VerifyCpiHandler} (hPol : CpiPolicyAgave progId hCpi)
+    {tokProg source mint dest pdaAuthority : AccountView} {amount : UInt64} {decimals : UInt8}
+    {tagU32 : UInt32} {keySeedPtr : Ptr} {bump : UInt8} {s0 sPost : SvmState}
+    (hHand : s0.cpiHandler = hCpi) (hSpLo : 449 ≤ s0.stackSp.toNat) (hSpHi : s0.stackSp.toNat ≤ STACK_MEM_HI.toNat)
+    (hTokLo : ACC_MEM_LO.toNat ≤ tokProg.toNat) (hTokNW : tokProg.toNat + 88 < 2 ^ 64) (hTokId : accKey s0 tokProg = splTokenProgId)
+    (hSrcLo : ACC_MEM_LO.toNat ≤ source.toNat) (hSrcNW : source.toNat + 253 + 10240 < 2 ^ 64)
+    (hDstLo : ACC_MEM_LO.toNat ≤ dest.toNat) (hDstNW : dest.toNat + 253 + 10240 < 2 ^ 64)
+    (hMintLo : ACC_MEM_LO.toNat ≤ mint.toNat) (hMintNW : mint.toNat + 170 < 2 ^ 64)
+    (hAuthLo : ACC_MEM_LO.toNat ≤ pdaAuthority.toNat) (hAuthNW : pdaAuthority.toNat + 88 < 2 ^ 64)
+    (hSeedLo : ACC_MEM_LO.toNat ≤ keySeedPtr.toNat) (hSeedNW : keySeedPtr.toNat + 32 < 2 ^ 64)
+    (hDistinct : accKey s0 source ≠ accKey s0 dest) (hSlotsDisj : spansDisjoint source 253 dest 253)
+    (hDel0 : s0.readU32 (AccountView.dataPtr source + 72) = 0) (hNonNat : s0.readU32 (AccountView.dataPtr source + 109) = 0)
+    (hNotSig : s0.mem (pdaAuthority + ABI.accIsSignerOffset) = 0)
+    (hOk : CPI.tokenTransferCheckedSigned tokProg source mint dest pdaAuthority amount decimals tagU32 keySeedPtr bump s0 = .ok () sPost) :
+    pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAuthority) ∧
+    ConcreteIsOffCurvePda (accKey s0 pdaAuthority) :=
+  (tokenTransferCheckedSigned_ok_spec hPol hHand hSpLo hSpHi hTokLo hTokNW hTokId hSrcLo hSrcNW hDstLo hDstNW
+    hMintLo hMintNW hAuthLo hAuthNW hSeedLo hSeedNW hDistinct hSlotsDisj hDel0 hNonNat hOk).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hNotSig
 
 /-- **PDA Signer-Seed Uniqueness Helper (`tokenTransferCheckedSigned_pda_seed_unique`)**. -/
 theorem tokenTransferCheckedSigned_pda_seed_unique
@@ -1325,7 +1321,8 @@ private theorem sys1SignedTail_ok
       defaultCpiHandler sPrep.mem inv = (0, proposedMem) ∧
       (∀ a, s1.mem a = if cpiAddrWritable sPrep.mem proposedMem inv a then proposedMem a else sPrep.mem a) ∧
       (s0.mem (pdaAcc + ABI.accIsSignerOffset) = 0 → cpiCalleeIsSigner sPrep.mem inv 0 info0 = true →
-        pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAcc)) := by
+        pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAcc) ∧
+        ConcreteIsOffCurvePda (accKey s0 pdaAcc)) := by
   unfold sys1SignedTail at hOk
   rcases (bind_ok_iff _ _ _ _ _).mp hOk with ⟨_, sM, hM, hOk⟩; rcases (bind_ok_iff _ _ _ _ _).mp hOk with ⟨_, sI, hI, hOk⟩
   rcases (bind_ok_iff _ _ _ _ _).mp hOk with ⟨_, sIx, hIx, hOk⟩; rcases (bind_ok_iff _ _ _ _ _).mp hOk with ⟨signersArr, sPrep, hPdaW, hOk⟩
@@ -1380,8 +1377,11 @@ private theorem sys1SignedTail_ok
   exact pda3_derive_from_buf (s := sPrep) (s0 := s0) (by omega) (by omega) hSeedLo hSeedNW
     (by rw [keyPtr_toNat_of_lt (by omega)]; omega) (by rw [keyPtr_toNat_of_lt (by omega)]; omega) hAbv hPdaBuf hSd
 
-/-- **Compiled `CPI.systemAllocateSigned` State-Level Spec**. -/
-theorem systemAllocateSigned_ok
+/-- **Compiled `CPI.systemAllocateSigned` Full State-Level Spec (with Agave Off-Curve Certification)**:
+    Returns stack/handler/caller preservation, pre-allocation `dataLen = 0` & System ownership,
+    post-allocation `dataLen = space` & zeroed data, frame outside `dataLen`/`data`, AND when
+    `pdaAcc` is NOT a transaction signer, BOTH exact `pdaDerive` equality AND `ConcreteIsOffCurvePda`! -/
+theorem systemAllocateSigned_ok_spec
     {progId : Pubkey} {hCpi : VerifyCpiHandler} (hPol : CpiPolicyAgave progId hCpi)
     {sysProg pdaAcc : AccountView} {space : UInt64} {tagU32 : UInt32} {keySeedPtr : Ptr} {bump : UInt8} {s0 s1 : SvmState}
     (hHand : s0.cpiHandler = hCpi) (hSpLo : 201 ≤ s0.stackSp.toNat) (hSpHi : s0.stackSp.toNat ≤ STACK_MEM_HI.toNat)
@@ -1394,7 +1394,8 @@ theorem systemAllocateSigned_ok
     s1.readU64 (pdaAcc + ABI.accDataLenOffset) = space ∧
     (∀ x : UInt64, inSpanNat (AccountView.dataPtr pdaAcc) space.toNat x → s1.mem x = 0) ∧
     (s0.mem (pdaAcc + ABI.accIsSignerOffset) = 0 →
-      pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAcc)) ∧
+      pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAcc) ∧
+      ConcreteIsOffCurvePda (accKey s0 pdaAcc)) ∧
     (∀ x : UInt64, ACC_MEM_LO.toNat ≤ x.toNat →
       ¬ inSpan (pdaAcc + ABI.accDataLenOffset) 8 x → ¬ inSpanNat (AccountView.dataPtr pdaAcc) space.toNat x → s1.mem x = s0.mem x) := by
   have hDef : CPI.systemAllocateSigned sysProg pdaAcc space tagU32 keySeedPtr bump =
@@ -1475,8 +1476,50 @@ theorem systemAllocateSigned_ok
         (fun h23 => h23.elim (fun h2 => by rw [hLam8] at h2; exact hNotDL h2) hNotData))]; exact hAbv x hx
     · exact hAbv x hx
 
-/-- **Compiled `CPI.systemAssignSigned` State-Level Spec**. -/
-theorem systemAssignSigned_ok
+/-- **Compiled `CPI.systemAllocateSigned` State-Level Spec** (backwards-compatible projection of
+    `systemAllocateSigned_ok_spec`). -/
+theorem systemAllocateSigned_ok
+    {progId : Pubkey} {hCpi : VerifyCpiHandler} (hPol : CpiPolicyAgave progId hCpi)
+    {sysProg pdaAcc : AccountView} {space : UInt64} {tagU32 : UInt32} {keySeedPtr : Ptr} {bump : UInt8} {s0 s1 : SvmState}
+    (hHand : s0.cpiHandler = hCpi) (hSpLo : 201 ≤ s0.stackSp.toNat) (hSpHi : s0.stackSp.toNat ≤ STACK_MEM_HI.toNat)
+    (hSysLo : ACC_MEM_LO.toNat ≤ sysProg.toNat) (hSysNW : sysProg.toNat + 88 < 2 ^ 64) (hSysId : accKey s0 sysProg = systemProgId)
+    (hAccLo : ACC_MEM_LO.toNat ≤ pdaAcc.toNat) (hAccNW : pdaAcc.toNat + 88 + space.toNat < 2 ^ 64)
+    (hSeedLo : ACC_MEM_LO.toNat ≤ keySeedPtr.toNat) (hSeedNW : keySeedPtr.toNat + 32 < 2 ^ 64)
+    (hOk : CPI.systemAllocateSigned sysProg pdaAcc space tagU32 keySeedPtr bump s0 = .ok () s1) :
+    s1.stackSp = s0.stackSp - 200 ∧ s1.cpiHandler = s0.cpiHandler ∧ s1.callerProgramId = s0.callerProgramId ∧
+    s0.readU64 (pdaAcc + ABI.accDataLenOffset) = 0 ∧ accOwner s0 pdaAcc = systemProgId ∧ s0.mem (pdaAcc + ABI.accIsWritableOffset) ≠ 0 ∧
+    s1.readU64 (pdaAcc + ABI.accDataLenOffset) = space ∧
+    (∀ x : UInt64, inSpanNat (AccountView.dataPtr pdaAcc) space.toNat x → s1.mem x = 0) ∧
+    (s0.mem (pdaAcc + ABI.accIsSignerOffset) = 0 →
+      pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAcc)) ∧
+    (∀ x : UInt64, ACC_MEM_LO.toNat ≤ x.toNat →
+      ¬ inSpan (pdaAcc + ABI.accDataLenOffset) 8 x → ¬ inSpanNat (AccountView.dataPtr pdaAcc) space.toNat x → s1.mem x = s0.mem x) := by
+  rcases systemAllocateSigned_ok_spec hPol hHand hSpLo hSpHi hSysLo hSysNW hSysId hAccLo hAccNW hSeedLo hSeedNW hOk with
+    ⟨h1, h2, h3, h4, h5, h6, h7, h8, hPda, hFr⟩
+  exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, fun hNS => (hPda hNS).1, hFr⟩
+
+/-- **One-Line `CPI.systemAllocateSigned` PDA + Off-Curve Extractor (`cpi_systemAllocateSigned_implies_pda_and_offCurve`)**:
+    When `pdaAcc` is NOT a transaction signer, a succeeding `CPI.systemAllocateSigned` provably
+    derives `accKey s0 pdaAcc` from `(tagU32, keySeedPtr, bump)` AND certifies it OFF the Ed25519
+    curve (`ConcreteIsOffCurvePda`). -/
+theorem cpi_systemAllocateSigned_implies_pda_and_offCurve
+    {progId : Pubkey} {hCpi : VerifyCpiHandler} (hPol : CpiPolicyAgave progId hCpi)
+    {sysProg pdaAcc : AccountView} {space : UInt64} {tagU32 : UInt32} {keySeedPtr : Ptr} {bump : UInt8} {s0 s1 : SvmState}
+    (hHand : s0.cpiHandler = hCpi) (hSpLo : 201 ≤ s0.stackSp.toNat) (hSpHi : s0.stackSp.toNat ≤ STACK_MEM_HI.toNat)
+    (hSysLo : ACC_MEM_LO.toNat ≤ sysProg.toNat) (hSysNW : sysProg.toNat + 88 < 2 ^ 64) (hSysId : accKey s0 sysProg = systemProgId)
+    (hAccLo : ACC_MEM_LO.toNat ≤ pdaAcc.toNat) (hAccNW : pdaAcc.toNat + 88 + space.toNat < 2 ^ 64)
+    (hSeedLo : ACC_MEM_LO.toNat ≤ keySeedPtr.toNat) (hSeedNW : keySeedPtr.toNat + 32 < 2 ^ 64)
+    (hNotSig : s0.mem (pdaAcc + ABI.accIsSignerOffset) = 0)
+    (hOk : CPI.systemAllocateSigned sysProg pdaAcc space tagU32 keySeedPtr bump s0 = .ok () s1) :
+    pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAcc) ∧
+    ConcreteIsOffCurvePda (accKey s0 pdaAcc) :=
+  (systemAllocateSigned_ok_spec hPol hHand hSpLo hSpHi hSysLo hSysNW hSysId hAccLo hAccNW hSeedLo hSeedNW hOk).2.2.2.2.2.2.2.2.1 hNotSig
+
+/-- **Compiled `CPI.systemAssignSigned` Full State-Level Spec (with Agave Off-Curve Certification)**:
+    Returns stack/handler/caller preservation, post-owner equality, frame outside `ownerPtr`, AND
+    when `accOwner s0 pdaAcc ≠ readPubkey s0 newOwnerKeyPtr` and `pdaAcc` is NOT a transaction signer,
+    BOTH exact `pdaDerive` equality AND `ConcreteIsOffCurvePda`! -/
+theorem systemAssignSigned_ok_spec
     {progId : Pubkey} {hCpi : VerifyCpiHandler} (hPol : CpiPolicyAgave progId hCpi)
     {sysProg pdaAcc : AccountView} {newOwnerKeyPtr : Ptr} {tagU32 : UInt32} {keySeedPtr : Ptr} {bump : UInt8} {s0 s1 : SvmState}
     (hHand : s0.cpiHandler = hCpi) (hSpLo : 225 ≤ s0.stackSp.toNat) (hSpHi : s0.stackSp.toNat ≤ STACK_MEM_HI.toNat)
@@ -1490,7 +1533,8 @@ theorem systemAssignSigned_ok
     (accOwner s0 pdaAcc ≠ readPubkey s0 newOwnerKeyPtr →
       accOwner s0 pdaAcc = systemProgId ∧ s0.mem (pdaAcc + ABI.accIsWritableOffset) ≠ 0 ∧
       (s0.mem (pdaAcc + ABI.accIsSignerOffset) = 0 →
-        pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAcc))) ∧
+        pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAcc) ∧
+        ConcreteIsOffCurvePda (accKey s0 pdaAcc))) ∧
     (∀ x : UInt64, ACC_MEM_LO.toNat ≤ x.toNat → ¬ inSpanNat (AccountView.ownerPtr pdaAcc) 32 x → s1.mem x = s0.mem x) := by
   have hDef : CPI.systemAssignSigned sysProg pdaAcc newOwnerKeyPtr tagU32 keySeedPtr bump =
       (do let buf ← stackAlloc 224; storeU32 (buf + 112) 0 1; pubkeyCopy (buf + 112 + 4) newOwnerKeyPtr
@@ -1578,6 +1622,47 @@ theorem systemAssignSigned_ok
     · rw [hMem1 x]; split
       · rw [hFr (by dsimp only; omega) x hNotOwn]; exact hAbv x hx
       · exact hAbv x hx
+
+/-- **Compiled `CPI.systemAssignSigned` State-Level Spec** (backwards-compatible projection of
+    `systemAssignSigned_ok_spec`). -/
+theorem systemAssignSigned_ok
+    {progId : Pubkey} {hCpi : VerifyCpiHandler} (hPol : CpiPolicyAgave progId hCpi)
+    {sysProg pdaAcc : AccountView} {newOwnerKeyPtr : Ptr} {tagU32 : UInt32} {keySeedPtr : Ptr} {bump : UInt8} {s0 s1 : SvmState}
+    (hHand : s0.cpiHandler = hCpi) (hSpLo : 225 ≤ s0.stackSp.toNat) (hSpHi : s0.stackSp.toNat ≤ STACK_MEM_HI.toNat)
+    (hSysLo : ACC_MEM_LO.toNat ≤ sysProg.toNat) (hSysNW : sysProg.toNat + 88 < 2 ^ 64) (hSysId : accKey s0 sysProg = systemProgId)
+    (hAccLo : ACC_MEM_LO.toNat ≤ pdaAcc.toNat) (hAccNW : pdaAcc.toNat + 88 < 2 ^ 64)
+    (hNewLo : ACC_MEM_LO.toNat ≤ newOwnerKeyPtr.toNat) (hNewNW : newOwnerKeyPtr.toNat + 32 < 2 ^ 64)
+    (hSeedLo : ACC_MEM_LO.toNat ≤ keySeedPtr.toNat) (hSeedNW : keySeedPtr.toNat + 32 < 2 ^ 64)
+    (hOk : CPI.systemAssignSigned sysProg pdaAcc newOwnerKeyPtr tagU32 keySeedPtr bump s0 = .ok () s1) :
+    s1.stackSp = s0.stackSp - 224 ∧ s1.cpiHandler = s0.cpiHandler ∧ s1.callerProgramId = s0.callerProgramId ∧
+    accOwner s1 pdaAcc = readPubkey s0 newOwnerKeyPtr ∧
+    (accOwner s0 pdaAcc ≠ readPubkey s0 newOwnerKeyPtr →
+      accOwner s0 pdaAcc = systemProgId ∧ s0.mem (pdaAcc + ABI.accIsWritableOffset) ≠ 0 ∧
+      (s0.mem (pdaAcc + ABI.accIsSignerOffset) = 0 →
+        pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAcc))) ∧
+    (∀ x : UInt64, ACC_MEM_LO.toNat ≤ x.toNat → ¬ inSpanNat (AccountView.ownerPtr pdaAcc) 32 x → s1.mem x = s0.mem x) := by
+  rcases systemAssignSigned_ok_spec hPol hHand hSpLo hSpHi hSysLo hSysNW hSysId hAccLo hAccNW hNewLo hNewNW hSeedLo hSeedNW hOk with
+    ⟨h1, h2, h3, h4, hNe, hFr⟩
+  exact ⟨h1, h2, h3, h4, fun hne => let ⟨ho, hw, hp⟩ := hNe hne; ⟨ho, hw, fun hNS => (hp hNS).1⟩, hFr⟩
+
+/-- **One-Line `CPI.systemAssignSigned` PDA + Off-Curve Extractor (`cpi_systemAssignSigned_implies_pda_and_offCurve`)**:
+    When `accOwner s0 pdaAcc ≠ readPubkey s0 newOwnerKeyPtr` and `pdaAcc` is NOT a transaction signer,
+    a succeeding `CPI.systemAssignSigned` provably derives `accKey s0 pdaAcc` from `(tagU32, keySeedPtr, bump)`
+    AND certifies it OFF the Ed25519 curve (`ConcreteIsOffCurvePda`). -/
+theorem cpi_systemAssignSigned_implies_pda_and_offCurve
+    {progId : Pubkey} {hCpi : VerifyCpiHandler} (hPol : CpiPolicyAgave progId hCpi)
+    {sysProg pdaAcc : AccountView} {newOwnerKeyPtr : Ptr} {tagU32 : UInt32} {keySeedPtr : Ptr} {bump : UInt8} {s0 s1 : SvmState}
+    (hHand : s0.cpiHandler = hCpi) (hSpLo : 225 ≤ s0.stackSp.toNat) (hSpHi : s0.stackSp.toNat ≤ STACK_MEM_HI.toNat)
+    (hSysLo : ACC_MEM_LO.toNat ≤ sysProg.toNat) (hSysNW : sysProg.toNat + 88 < 2 ^ 64) (hSysId : accKey s0 sysProg = systemProgId)
+    (hAccLo : ACC_MEM_LO.toNat ≤ pdaAcc.toNat) (hAccNW : pdaAcc.toNat + 88 < 2 ^ 64)
+    (hNewLo : ACC_MEM_LO.toNat ≤ newOwnerKeyPtr.toNat) (hNewNW : newOwnerKeyPtr.toNat + 32 < 2 ^ 64)
+    (hSeedLo : ACC_MEM_LO.toNat ≤ keySeedPtr.toNat) (hSeedNW : keySeedPtr.toNat + 32 < 2 ^ 64)
+    (hOwnerNe : accOwner s0 pdaAcc ≠ readPubkey s0 newOwnerKeyPtr)
+    (hNotSig : s0.mem (pdaAcc + ABI.accIsSignerOffset) = 0)
+    (hOk : CPI.systemAssignSigned sysProg pdaAcc newOwnerKeyPtr tagU32 keySeedPtr bump s0 = .ok () s1) :
+    pdaDerive (pda3SeedsBytes tagU32 (readPubkey s0 keySeedPtr) bump) s0.callerProgramId = pubkeyToBytes (accKey s0 pdaAcc) ∧
+    ConcreteIsOffCurvePda (accKey s0 pdaAcc) :=
+  ((systemAssignSigned_ok_spec hPol hHand hSpLo hSpHi hSysLo hSysNW hSysId hAccLo hAccNW hNewLo hNewNW hSeedLo hSeedNW hOk).2.2.2.2.1 hOwnerNe).2.2 hNotSig
 
 /-- **Compiled `CPI.tokenInitializeAccount3` State-Level Spec**. -/
 theorem tokenInitializeAccount3_ok
@@ -1820,5 +1905,39 @@ theorem commitTx_createVaultTokenAccount_ok
     have hPJ40 := ptr_add (b := accPtr ACC_MEM_LO (txAccSpecs c metas signers) j) 40 40 (by have := hIJ.2.1; rw [hOrJ] at this; omega)
     unfold inSpanNat at hx
     rw [hFrAll x (by have := hIJ.1; omega) (fun hin => by unfold inSpanNat at hin; rcases hDJ with h1 | h2 <;> omega), hAgreeK j hj hkj hndj x hx]
+
+/-- **Chain-Level Off-Curve Vault PDA Genesis Corollary (`commitTx_createVaultTokenAccount_pda_and_offCurve`)**:
+    When the vault PDA account is NOT in `signers`, a succeeding `CPI.systemAllocateSigned`
+    provably derives `(metas[iVault]'hiVault).key` from `(tagU32, readPubkey sMid keySeedPtr, bump)`
+    AND certifies it OFF the Ed25519 curve (`ConcreteIsOffCurvePda`). -/
+theorem commitTx_createVaultTokenAccount_pda_and_offCurve
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    {hCpi : VerifyCpiHandler} (hB : AgaveTxBounds c metas signers ix) (hPol : CpiPolicyAgave progId hCpi)
+    {sMid s1 : SvmState} (hHand : sMid.cpiHandler = hCpi) (hCaller : sMid.callerProgramId = pubkeyToBytes progId)
+    (hSpLo : 201 ≤ sMid.stackSp.toNat) (hSpHi : sMid.stackSp.toNat ≤ STACK_MEM_HI.toNat)
+    {iSys iVault : Nat} (hiSys : iSys < metas.length) (hiVault : iVault < metas.length)
+    (hNdSys : ((txAccSpecs c metas signers)[iSys]'(by rw [txAccSpecs_length]; exact hiSys)).isDup = false)
+    (hNdVault : ((txAccSpecs c metas signers)[iVault]'(by rw [txAccSpecs_length]; exact hiVault)).isDup = false)
+    (hSysKey : (metas[iSys]'hiSys).key = systemProgId)
+    (hAgreeSys : ∀ x, inSpanNat (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iSys) 88 x → sMid.mem x = (serializeTx c metas signers ix progId).mem x)
+    (hAgreeVault : ∀ x, inSpanNat (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iVault) 88 x → sMid.mem x = (serializeTx c metas signers ix progId).mem x)
+    {space : UInt64} (hSpaceLe : space.toNat ≤ ABI.maxPermittedDataIncrease.toNat)
+    {tagU32 : UInt32} {keySeedPtr : Ptr} {bump : UInt8}
+    (hSeedLo : ACC_MEM_LO.toNat ≤ keySeedPtr.toNat) (hSeedNW : keySeedPtr.toNat + 32 < 2 ^ 64)
+    (hNotMem : (metas[iVault]'hiVault).key ∉ signers)
+    (hAlloc : CPI.systemAllocateSigned (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iSys) (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iVault) space tagU32 keySeedPtr bump sMid = .ok () s1) :
+    pdaDerive (pda3SeedsBytes tagU32 (readPubkey sMid keySeedPtr) bump) (pubkeyToBytes progId) = pubkeyToBytes (metas[iVault]'hiVault).key ∧
+    ConcreteIsOffCurvePda (metas[iVault]'hiVault).key := by
+  have hIS := serializeTx_slot_info c metas signers ix progId hB hiSys hNdSys
+  have hIV := serializeTx_slot_info c metas signers ix progId hB hiVault hNdVault
+  have hSig0 : sMid.mem (accPtr ACC_MEM_LO (txAccSpecs c metas signers) iVault + ABI.accIsSignerOffset) = 0 := by
+    rw [hAgreeVault _ ⟨by rw [ptr_add ABI.accIsSignerOffset 1 (by have := hIV.2.1; omega)]; omega,
+                        by rw [ptr_add ABI.accIsSignerOffset 1 (by have := hIV.2.1; omega)]; omega⟩]
+    exact Classical.byContradiction fun hne => hNotMem (hIV.2.2.2.2.2.2.2.1.mp hne)
+  have hPda := cpi_systemAllocateSigned_implies_pda_and_offCurve hPol hHand hSpLo hSpHi
+    hIS.1 (by have := hIS.2.1; omega) ((slot_key_eq_of_agree hB hiSys hNdSys (by decide) hAgreeSys).trans hSysKey)
+    hIV.1 (by have := hIV.2.1; omega) hSeedLo hSeedNW hSig0 hAlloc
+  rw [hCaller, slot_key_eq_of_agree hB hiVault hNdVault (by decide) hAgreeVault] at hPda
+  exact hPda
 
 end LeanSVM.Verify.SplTokenSpecs

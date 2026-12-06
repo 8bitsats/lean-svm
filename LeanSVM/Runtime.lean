@@ -10,6 +10,7 @@
 -/
 import LeanSVM.Types
 import LeanSVM.Sha256
+import LeanSVM.Ed25519
 
 namespace LeanSVM
 
@@ -189,9 +190,10 @@ def decodeSignerSeedGroup (mem : UInt64 → UInt8) (seedsArrPtr : UInt64) : Nat 
       | some rest => some (memReadBytes mem addr len.toNat ++ rest)
 
 /-- Check whether any of `n` consecutive 16-byte `SolSignerSeedsC` groups derives `keyPtr`
-    via `SHA256(seeds || callerProgramId || "ProgramDerivedAddress")` (enforcing Agave's
-    `MAX_SEEDS = 16` and `MAX_SEED_LEN = 32` bounds).
-    Note: checks exact SHA-256 PDA hash derivation without ed25519 off-curve decompression. -/
+    via `SHA256(seeds || callerProgramId || "ProgramDerivedAddress")` AND lies OFF the
+    Ed25519 curve (matching Agave `Pubkey::create_program_address`, which rejects on-curve
+    digests with `PubkeyError::InvalidSeeds`, and enforcing Agave's `MAX_SEEDS = 16` and
+    `MAX_SEED_LEN = 32` bounds). -/
 def cpiSignedBySeedsLoop (mem : UInt64 → UInt8) (callerProgId : List UInt8)
     (keyPtr signersPtr : UInt64) : Nat → Bool
   | 0 => false
@@ -206,7 +208,7 @@ def cpiSignedBySeedsLoop (mem : UInt64 → UInt8) (callerProgId : List UInt8)
         | none => false
         | some seedBytes =>
           let digest := LeanSVM.Sha256.hash (seedBytes ++ callerProgId ++ pdaMarkerBytes)
-          digest == memReadBytes mem keyPtr 32
+          digest == memReadBytes mem keyPtr 32 && LeanSVM.Ed25519.isOffCurveBytes digest
     matched || cpiSignedBySeedsLoop mem callerProgId keyPtr (signersPtr + 16) k
 
 /-- Returns `true` iff `keyPtr` is validly authorized by one of `seedsLen` PDA signer-seed groups. -/
@@ -397,8 +399,9 @@ def cpiTotalDataIncrease (origMem proposedMem : UInt64 → UInt8) (inv : CpiInvo
         32 bytes of `delegate` (`+76..108`) (`COption::None`)
       - `InitializeAccount3`: zeroes ALL remaining bytes `+72..165` before setting `state := 1`
       **Explicit model abstractions**: SPL Token-2022 extensions (`TransferFee`, `TransferHook`,
-      `ConfidentialTransfer`, etc.) and multisig (`355B`) authorities are not modeled, and
-      `cpiSignedBySeedsLoop` checks SHA-256 PDA derivation without ed25519 off-curve decompression.
+      `ConfidentialTransfer`, etc.) and multisig (`355B`) authorities are not modeled;
+      `cpiSignedBySeedsLoop` enforces BOTH exact SHA-256 PDA derivation AND exact Agave Ed25519
+      off-curve decompression (`LeanSVM.Ed25519.isOffCurveBytes`).
     Returns `(1, mem)` for unknown programs (including Token-2022) or failed precondition checks.
     Note: Universal proofs over `∀ s : SvmState` quantify over arbitrary `s.cpiHandler`, so
     proving unsound "CPI leaves writable accounts unchanged" theorems is impossible! -/
@@ -2401,12 +2404,15 @@ theorem sysInvokeSignedC_system_assign_agave_preconditions_and_noop :
 
 set_option maxRecDepth 20000 in
 /-- **THEOREM (`sysInvokeSignedC_pda_seeds_and_privilege_escalation`)** (Issue #9):
-    Verifies full Agave CPI privilege checking via `SolAccountMeta` + `SolSignerSeedsC`:
+    Verifies full Agave CPI privilege checking via `SolAccountMeta` + `SolSignerSeedsC`
+    including Agave-exact Ed25519 off-curve rejection:
     1. Escalating a read-only or non-signer `SolAccountInfo` in `SolAccountMeta` without valid PDA
        signer seeds is unconditionally rejected (`rc = 1`).
-    2. Supplying valid SHA-256 PDA signer seeds matching `s.callerProgramId` authorizes `Allocate`
-       on an account with `info.isSigner = false` (`rc = 0`, `dataLen = 8`).
-    3. Supplying wrong `callerProgramId` with the same seeds is rejected (`rc = 1`). -/
+    2. Supplying wrong `callerProgramId` with the same seeds is rejected (`rc = 1`).
+    3. Supplying matching SHA-256 seeds whose digest lies ON the Ed25519 curve (`[0x01]`) is
+       rejected (`rc = 1`, matching Agave `PubkeyError::InvalidSeeds`).
+    4. Supplying valid OFF-CURVE SHA-256 PDA signer seeds (`[0x02]`) matching `s.callerProgramId`
+       authorizes `Allocate` on an account with `info.isSigner = false` (`rc = 0`, `dataLen = 8`). -/
 theorem sysInvokeSignedC_pda_seeds_and_privilege_escalation :
     let sysKeyPtr  : UInt64 := 0x200000000
     let ixPtr      : UInt64 := 0x200000040
@@ -2419,12 +2425,16 @@ theorem sysInvokeSignedC_pda_seeds_and_privilege_escalation :
     let pdaAcc     : UInt64 := 0x400000200
     let progId : List UInt8 := 0x55 :: List.replicate 31 0
     let wrongProgId : List UInt8 := 0x66 :: List.replicate 31 0
-    -- Exact 1-block SHA256([0x01] ++ progId ++ "ProgramDerivedAddress")
-    let expectedPda : List UInt8 :=
+    -- Exact 1-block SHA256([0x01] ++ progId ++ "ProgramDerivedAddress") — ON the Ed25519 curve!
+    let onCurveDigest : List UInt8 :=
       [111, 126, 64, 227, 53, 181, 200, 31, 164, 95, 17, 190, 212, 13, 154, 135,
        82, 15, 245, 200, 89, 166, 217, 105, 157, 244, 148, 161, 61, 138, 49, 194]
-    let base (caller : List UInt8) (infoW : UInt8) : SvmState :=
-      let s0 := { SvmState.empty.writeBytes (pdaAcc + 8) expectedPda with callerProgramId := caller }
+    -- Exact 1-block SHA256([0x02] ++ progId ++ "ProgramDerivedAddress") — OFF the Ed25519 curve!
+    let expectedPda : List UInt8 :=
+      [0, 150, 206, 30, 34, 187, 90, 153, 103, 101, 13, 117, 114, 66, 39, 158,
+       115, 229, 239, 148, 6, 227, 190, 150, 63, 236, 182, 203, 116, 251, 92, 39]
+    let base (caller : List UInt8) (infoW : UInt8) (seedByte : UInt8) (pdaBytes : List UInt8) : SvmState :=
+      let s0 := { SvmState.empty.writeBytes (pdaAcc + 8) pdaBytes with callerProgramId := caller }
       -- SolAccountInfo: isSigner = 0, isWritable = infoW
       let s1 := ((((((s0.writeU64 infosPtr (pdaAcc + 8)).writeU64 (infosPtr + 8) (pdaAcc + 72)).writeU64
         (infosPtr + 16) 0).writeU64 (infosPtr + 24) (pdaAcc + 88)).writeU64
@@ -2435,16 +2445,17 @@ theorem sysInvokeSignedC_pda_seeds_and_privilege_escalation :
       let s3 := ((((((s2.writeU64 ixPtr sysKeyPtr).writeU64 (ixPtr + 8) metasPtr).writeU64
         (ixPtr + 16) 1).writeU64 (ixPtr + 24) dataPtr).writeU64 (ixPtr + 32) 12).writeU32
         dataPtr 8).writeU64 (dataPtr + 4) 8
-      -- SolSignerSeedsC: 1 signer group with 1 seed [0x01] (len 1)
-      ((((s3.writeU8 seedBuf 0x01).writeU64 seedsArr seedBuf).writeU64
+      -- SolSignerSeedsC: 1 signer group with 1 seed [seedByte] (len 1)
+      ((((s3.writeU8 seedBuf seedByte).writeU64 seedsArr seedBuf).writeU64
         (seedsArr + 8) 1).writeU64 signersArr seedsArr).writeU64 (signersArr + 8) 1
-    (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (base progId 1) with | .ok 1 _ => true | _ => false) = true ∧
-    (match sysInvokeSignedC ixPtr infosPtr 1 signersArr 1 (base progId 0) with | .ok 1 _ => true | _ => false) = true ∧
-    (match sysInvokeSignedC ixPtr infosPtr 1 signersArr 1 (base wrongProgId 1) with | .ok 1 _ => true | _ => false) = true ∧
-    (match sysInvokeSignedC ixPtr infosPtr 1 signersArr 1 (base progId 1) with
+    (match sysInvokeSignedC ixPtr infosPtr 1 0 0 (base progId 1 0x02 expectedPda) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 signersArr 1 (base progId 0 0x02 expectedPda) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 signersArr 1 (base wrongProgId 1 0x02 expectedPda) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 signersArr 1 (base progId 1 0x01 onCurveDigest) with | .ok 1 _ => true | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr infosPtr 1 signersArr 1 (base progId 1 0x02 expectedPda) with
       | .ok 0 s' => s'.readU64 (infosPtr + 16) == 8 && s'.readU64 (pdaAcc + 80) == 8 && s'.txDataAllocated == 8
       | _ => false) = true := by
-  exact ⟨rfl, rfl, rfl, rfl⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 /-! ### Ergonomic `SolanaM` Wrappers -/
 
