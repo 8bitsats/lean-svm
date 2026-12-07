@@ -1133,21 +1133,154 @@ theorem commitCpiCalleeWritable_lamports_u64 (origMem : UInt64 → UInt8) (inv :
     SECTION 3: CALLEE-LINKED `VerifyCpiHandler` & ZERO-ASSUMPTION BRIDGE
     =========================================================================== -/
 
+theorem memEq32_iff_memReadPubkey (mem : UInt64 → UInt8) (p1 p2 : UInt64) :
+    memEq32 mem p1 p2 = true ↔ memReadPubkey mem p1 = memReadPubkey mem p2 :=
+  memEq32_iff_readPubkey { SvmState.empty with mem := mem } p1 p2
+
+theorem decodeCpiMetas_length (mem : UInt64 → UInt8) (metasPtr : UInt64) :
+    ∀ n : Nat, (decodeCpiMetas mem metasPtr n).length = n
+  | 0 => rfl
+  | k + 1 => by simp [decodeCpiMetas, decodeCpiMetas_length mem (metasPtr + 16) k]
+
+/-- Check one CPI `SolAccountMeta` against the corresponding `SolAccountInfo` at the same index:
+    1. Exact pubkey match (`memEq32 mem info.keyPtr m.pubkeyPtr`).
+    2. No writable privilege escalation (`!m.isWritable || info.isWritable`).
+    3. No signer privilege escalation (`!m.isSigner || info.isSigner || cpiSignedBySeeds ...`). -/
+def cpiMetaMatchesInfo (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (m : CpiAccountMeta) (info : CpiAccountInfo) : Bool :=
+  memEq32 mem info.keyPtr m.pubkeyPtr &&
+  (!m.isWritable || info.isWritable) &&
+  (!m.isSigner || info.isSigner ||
+    cpiSignedBySeeds mem inv.callerProgramId info.keyPtr inv.seedsPtr inv.seedsLen)
+
+/-- Elementwise check that decoded `AccountMeta`s match `AccountInfo`s in exact order, keys,
+    and privilege compatibility. -/
+def cpiMetaListMatchesInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    List CpiAccountMeta → List CpiAccountInfo → Bool
+  | [], [] => true
+  | m :: ms, info :: infos =>
+    cpiMetaMatchesInfo mem inv m info && cpiMetaListMatchesInfos mem inv ms infos
+  | _, _ => false
+
+/-- Agave CPI `AccountMeta` vs `AccountInfo` order, key, and privilege-compatibility check:
+    enforces signer-seed bounds, meta-array bounds (`≤ 255`, non-null when non-empty),
+    exact list length equality, exact positional pubkey equality, and no writable/signer escalation. -/
+def cpiMetasMatchInfos (mem : UInt64 → UInt8) (inv : CpiInvocation) : Bool :=
+  if inv.seedsLen > MAX_CPI_SIGNERS || (inv.seedsLen != 0 && inv.seedsPtr == 0) then false
+  else if inv.metasLen > 255 || (inv.metasLen != 0 && inv.metasPtr == 0) then false
+  else
+    let metas := decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat
+    cpiMetaListMatchesInfos mem inv metas inv.infos
+
+theorem cpiMetaListMatchesInfos_eq_true_iff (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    ∀ (ms : List CpiAccountMeta) (infos : List CpiAccountInfo),
+      cpiMetaListMatchesInfos mem inv ms infos = true ↔
+        ms.length = infos.length ∧
+        ∀ (i : Nat) (hm : i < ms.length) (hi : i < infos.length),
+          cpiMetaMatchesInfo mem inv (ms[i]'hm) (infos[i]'hi) = true
+  | [], [] => by simp [cpiMetaListMatchesInfos]
+  | [], _ :: _ => by simp [cpiMetaListMatchesInfos]
+  | _ :: _, [] => by simp [cpiMetaListMatchesInfos]
+  | m :: ms, info :: infos => by
+    have ih := cpiMetaListMatchesInfos_eq_true_iff mem inv ms infos
+    unfold cpiMetaListMatchesInfos
+    rw [Bool.and_eq_true, ih]
+    constructor
+    · rintro ⟨hHead, hLen, hTail⟩
+      refine ⟨by simp [hLen], fun i hm hi => ?_⟩
+      cases i with
+      | zero => exact hHead
+      | succ i' => exact hTail i' (Nat.lt_of_succ_lt_succ hm) (Nat.lt_of_succ_lt_succ hi)
+    · rintro ⟨hLen, hAll⟩
+      have hLen' : ms.length = infos.length := by simpa using hLen
+      refine ⟨hAll 0 (by simp) (by simp), hLen', fun i hm hi =>
+        hAll (i + 1) (Nat.succ_lt_succ hm) (Nat.succ_lt_succ hi)⟩
+
+theorem cpiMetasMatchInfos_eq_true_iff (mem : UInt64 → UInt8) (inv : CpiInvocation) :
+    cpiMetasMatchInfos mem inv = true ↔
+      inv.seedsLen ≤ MAX_CPI_SIGNERS ∧
+      (inv.seedsLen ≠ 0 → inv.seedsPtr ≠ 0) ∧
+      inv.metasLen ≤ 255 ∧
+      (inv.metasLen ≠ 0 → inv.metasPtr ≠ 0) ∧
+      inv.metasLen.toNat = inv.infos.length ∧
+      ∀ (i : Nat) (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
+        (hi : i < inv.infos.length),
+        cpiMetaMatchesInfo mem inv
+          ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm)
+          (inv.infos[i]'hi) = true := by
+  unfold cpiMetasMatchInfos
+  by_cases hSeed : (inv.seedsLen > MAX_CPI_SIGNERS || (inv.seedsLen != 0 && inv.seedsPtr == 0)) = true
+  · simp only [hSeed, ↓reduceIte]
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq] at hSeed
+    constructor
+    · intro h; cases h
+    · rintro ⟨h1, h2, _⟩
+      rcases hSeed with hGt | ⟨hNe, hZero⟩
+      · exact absurd (UInt64.not_lt.mpr h1) (by simpa [GT.gt] using hGt)
+      · exact absurd hZero (h2 hNe)
+  · simp only [hSeed, Bool.false_eq_true, ↓reduceIte]
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq,
+      not_or, not_and] at hSeed
+    by_cases hMeta : (inv.metasLen > 255 || (inv.metasLen != 0 && inv.metasPtr == 0)) = true
+    · simp only [hMeta, ↓reduceIte]
+      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq] at hMeta
+      constructor
+      · intro h; cases h
+      · rintro ⟨_, _, h3, h4, _⟩
+        rcases hMeta with hGt | ⟨hNe, hZero⟩
+        · exact absurd (UInt64.not_lt.mpr h3) (by simpa [GT.gt] using hGt)
+        · exact absurd hZero (h4 hNe)
+    · simp only [hMeta, Bool.false_eq_true, ↓reduceIte]
+      simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq,
+        not_or, not_and] at hMeta
+      rw [cpiMetaListMatchesInfos_eq_true_iff]
+      rw (occs := .pos [1]) [decodeCpiMetas_length]
+      have hSeedOk : inv.seedsLen ≤ MAX_CPI_SIGNERS ∧ (inv.seedsLen ≠ 0 → inv.seedsPtr ≠ 0) :=
+        ⟨UInt64.not_lt.mp (by simpa [GT.gt] using hSeed.1), hSeed.2⟩
+      have hMetaOk : inv.metasLen ≤ 255 ∧ (inv.metasLen ≠ 0 → inv.metasPtr ≠ 0) :=
+        ⟨UInt64.not_lt.mp (by simpa [GT.gt] using hMeta.1), hMeta.2⟩
+      exact ⟨fun h => ⟨hSeedOk.1, hSeedOk.2, hMetaOk.1, hMetaOk.2, h⟩, fun h => h.2.2.2.2⟩
+
+/-- When `cpiMetasMatchInfos mem inv = true`, the marshaled callee `SerializedAccSpec` list
+    has the EXACT same pubkeys in the EXACT same order and count as `decodeCpiMetas`. -/
+theorem cpiMetasMatchInfos_keys_eq (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hMatch : cpiMetasMatchInfos mem inv = true) :
+    (cpiCalleeAccSpecs mem inv).map (·.key) =
+      (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).map (fun m => memReadPubkey mem m.pubkeyPtr) := by
+  obtain ⟨_, _, _, _, hLen, hAll⟩ := (cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch
+  have hDecLen : (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length = inv.infos.length := by
+    rw [decodeCpiMetas_length, hLen]
+  apply List.ext_getElem
+  · simp [cpiCalleeAccSpecs_length, hDecLen]
+  · intro i h1 h2
+    have hi : i < inv.infos.length := by simpa [cpiCalleeAccSpecs_length] using h1
+    have hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length := by
+      rw [hDecLen]; exact hi
+    have hPair := hAll i hm hi
+    unfold cpiMetaMatchesInfo at hPair
+    simp only [Bool.and_eq_true] at hPair
+    have hKeyEq := (memEq32_iff_memReadPubkey mem _ _).mp hPair.1.1
+    simp [cpiCalleeAccSpecs, cpiCalleeAccSpec, hKeyEq]
+
 /-- **Concrete Callee-Linked `VerifyCpiHandler` (`calleeLinkedCpiHandler`)**:
-    When a CPI invokes `calleeProgId`, marshals `(mem, inv)` via `marshalCpiCalleeState`,
-    executes the real `calleeEntry : SolanaM UInt64`, and on `.ok 0 cs'` commits ONLY
-    writable accounts via `commitCpiCalleeWritable`; otherwise returns `(1, mem)`.
-    For all other target programs, delegates to `fallback mem inv`. -/
+    When a CPI invokes `calleeProgId`, FIRST verifies `cpiMetasMatchInfos mem inv` (exact
+    count, exact positional pubkey order, and compatible writable/signer privileges against
+    the CPI instruction's `AccountMeta` list), THEN marshals `(mem, inv)` via
+    `marshalCpiCalleeState`, executes the real `calleeEntry : SolanaM UInt64`, and on `.ok 0 cs'`
+    commits ONLY writable accounts via `commitCpiCalleeWritable`; otherwise fails closed with
+    `(1, mem)`. For all other target programs, delegates to `fallback mem inv`. -/
 def calleeLinkedCpiHandler (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64)
     (fallback : VerifyCpiHandler) : VerifyCpiHandler :=
   fun mem inv =>
     if isProgInvBool calleeProgId mem inv then
-      match marshalCpiCalleeState calleeProgId mem inv with
-      | none => (1, mem)
-      | some cs =>
-        match calleeEntry cs with
-        | .ok rc cs' => if rc == 0 then (0, commitCpiCalleeWritable mem inv cs') else (1, mem)
-        | .err _ _   => (1, mem)
+      if !cpiMetasMatchInfos mem inv then (1, mem)
+      else
+        match marshalCpiCalleeState calleeProgId mem inv with
+        | none => (1, mem)
+        | some cs =>
+          match calleeEntry cs with
+          | .ok rc cs' => if rc == 0 then (0, commitCpiCalleeWritable mem inv cs') else (1, mem)
+          | .err _ _   => (1, mem)
     else
       fallback mem inv
 
@@ -1201,21 +1334,43 @@ theorem calleeLinkedCpiHandler_callee_ok
   unfold calleeLinkedCpiHandler at hOk
   rw [(isProgInvBool_eq_true_iff calleeProgId mem inv).mpr hProg] at hOk
   simp only [↓reduceIte] at hOk
-  cases hM : marshalCpiCalleeState calleeProgId mem inv with
-  | none => rw [hM] at hOk; cases hOk
-  | some cs =>
-    rw [hM] at hOk
-    dsimp only at hOk
-    cases hRun : calleeEntry cs with
-    | err c st => rw [hRun] at hOk; cases hOk
-    | ok rc cs' =>
-      rw [hRun] at hOk
-      by_cases hrc : (rc == 0) = true
-      · simp only [hrc, ↓reduceIte, Prod.mk.injEq] at hOk
-        have hrc0 : rc = 0 := beq_iff_eq.mp hrc
-        subst hrc0
-        exact ⟨cs, cs', rfl, hRun, hOk.2.symm⟩
-      · simp only [hrc, Bool.false_eq_true, ↓reduceIte] at hOk; cases hOk
+  cases hMatch : cpiMetasMatchInfos mem inv with
+  | false => simp [hMatch] at hOk
+  | true =>
+    simp only [hMatch, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hOk
+    cases hM : marshalCpiCalleeState calleeProgId mem inv with
+    | none => rw [hM] at hOk; cases hOk
+    | some cs =>
+      rw [hM] at hOk
+      dsimp only at hOk
+      cases hRun : calleeEntry cs with
+      | err c st => rw [hRun] at hOk; cases hOk
+      | ok rc cs' =>
+        rw [hRun] at hOk
+        by_cases hrc : (rc == 0) = true
+        · simp only [hrc, ↓reduceIte, Prod.mk.injEq] at hOk
+          have hrc0 : rc = 0 := beq_iff_eq.mp hrc
+          subst hrc0
+          exact ⟨cs, cs', rfl, hRun, hOk.2.symm⟩
+        · simp only [hrc, Bool.false_eq_true, ↓reduceIte] at hOk; cases hOk
+
+/-- Whenever `calleeLinkedCpiHandler` succeeds with `(0, proposedMem)` on `calleeProgId`,
+    `cpiMetasMatchInfos mem inv = true` holds and the callee's marshaled account keys match
+    `decodeCpiMetas` in exact order and count! -/
+theorem calleeLinkedCpiHandler_callee_ok_metasMatch
+    (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
+    (mem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hProg : isProgInv calleeProgId mem inv)
+    (hOk : calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (0, proposedMem)) :
+    cpiMetasMatchInfos mem inv = true ∧
+    (cpiCalleeAccSpecs mem inv).map (·.key) =
+      (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).map (fun m => memReadPubkey mem m.pubkeyPtr) := by
+  unfold calleeLinkedCpiHandler at hOk
+  rw [(isProgInvBool_eq_true_iff calleeProgId mem inv).mpr hProg] at hOk
+  simp only [↓reduceIte] at hOk
+  cases hMatch : cpiMetasMatchInfos mem inv with
+  | false => simp [hMatch] at hOk
+  | true => exact ⟨rfl, cpiMetasMatchInfos_keys_eq mem inv hMatch⟩
 
 /-- `SvmProgram` specialization of `calleeLinkedCpiHandler_callee_ok`, also returning `ValidSerializedInput`. -/
 theorem calleeLinkedProgramCpiHandler_callee_ok
@@ -1234,18 +1389,152 @@ theorem calleeLinkedProgramCpiHandler_callee_ok
   exact ⟨cs, cs', hM, marshalCpiCalleeState_valid_input hM,
     (calleeEntryOfProgram_ok0_iff calleeProg cs cs').mp hRun, hMem⟩
 
-/-- Converse liveness theorem for `calleeLinkedCpiHandler` (proves non-vacuity!). -/
+/-- `SvmProgram` specialization of `calleeLinkedCpiHandler_callee_ok_metasMatch`. -/
+theorem calleeLinkedProgramCpiHandler_callee_ok_metasMatch
+    (calleeProgId : Pubkey) (calleeProg : SvmProgram) (fallback : VerifyCpiHandler)
+    (mem proposedMem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hProg : isProgInv calleeProgId mem inv)
+    (hOk : calleeLinkedProgramCpiHandler calleeProgId calleeProg fallback mem inv = (0, proposedMem)) :
+    cpiMetasMatchInfos mem inv = true ∧
+    (cpiCalleeAccSpecs mem inv).map (·.key) =
+      (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).map (fun m => memReadPubkey mem m.pubkeyPtr) :=
+  calleeLinkedCpiHandler_callee_ok_metasMatch calleeProgId (calleeEntryOfProgram calleeProg)
+    fallback mem proposedMem inv hProg hOk
+
+/-- Converse liveness theorem for `calleeLinkedCpiHandler` (proves non-vacuity when metas match infos!). -/
 theorem calleeLinkedCpiHandler_callee_succeeds
     (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
     (mem : UInt64 → UInt8) (inv : CpiInvocation) (cs cs' : SvmState)
     (hProg : isProgInv calleeProgId mem inv)
+    (hMatch : cpiMetasMatchInfos mem inv = true)
     (hM : marshalCpiCalleeState calleeProgId mem inv = some cs)
     (hRun : calleeEntry cs = .ok 0 cs') :
     calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv =
       (0, commitCpiCalleeWritable mem inv cs') := by
   unfold calleeLinkedCpiHandler
   rw [(isProgInvBool_eq_true_iff calleeProgId mem inv).mpr hProg]
-  simp [hM, hRun]
+  simp [hMatch, hM, hRun]
+
+/-- **Fail-Closed Rejection Theorem**: whenever `cpiMetasMatchInfos mem inv = false`,
+    `calleeLinkedCpiHandler` rejects with `(1, mem)` without invoking `calleeEntry`. -/
+theorem calleeLinkedCpiHandler_rejects_of_metas_mismatch
+    (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hProg : isProgInv calleeProgId mem inv)
+    (hMismatch : cpiMetasMatchInfos mem inv = false) :
+    calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
+  unfold calleeLinkedCpiHandler
+  rw [(isProgInvBool_eq_true_iff calleeProgId mem inv).mpr hProg]
+  simp [hMismatch]
+
+/-- **Negative Theorem (Account-List Length Mismatch)**:
+    If `inv.metasLen.toNat ≠ inv.infos.length` (equivalently `metas.length ≠ inv.infos.length`),
+    `calleeLinkedCpiHandler` fails closed with `(1, mem)`. -/
+theorem calleeLinkedCpiHandler_rejects_of_length_ne
+    (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hProg : isProgInv calleeProgId mem inv)
+    (hLenNe : inv.metasLen.toNat ≠ inv.infos.length) :
+    calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
+  apply calleeLinkedCpiHandler_rejects_of_metas_mismatch calleeProgId calleeEntry fallback mem inv hProg
+  cases hMatch : cpiMetasMatchInfos mem inv with
+  | false => rfl
+  | true =>
+    exfalso
+    exact hLenNe ((cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch).2.2.2.2.1
+
+/-- **Negative Theorem (Account Key Order / Key Mismatch at Index `i`)**:
+    If at ANY index `i`, the pubkey of `metas[i]` differs from the pubkey of `infos[i]`,
+    `calleeLinkedCpiHandler` fails closed with `(1, mem)`! -/
+theorem calleeLinkedCpiHandler_rejects_of_key_mismatch_at
+    (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hProg : isProgInv calleeProgId mem inv)
+    (i : Nat)
+    (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
+    (hi : i < inv.infos.length)
+    (hKeyNe : memReadPubkey mem ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).pubkeyPtr ≠
+              memReadPubkey mem (inv.infos[i]'hi).keyPtr) :
+    calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
+  apply calleeLinkedCpiHandler_rejects_of_metas_mismatch calleeProgId calleeEntry fallback mem inv hProg
+  cases hMatch : cpiMetasMatchInfos mem inv with
+  | false => rfl
+  | true =>
+    exfalso
+    have hPair := ((cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch).2.2.2.2.2 i hm hi
+    unfold cpiMetaMatchesInfo at hPair
+    simp only [Bool.and_eq_true] at hPair
+    exact hKeyNe ((memEq32_iff_memReadPubkey mem _ _).mp hPair.1.1).symm
+
+/-- **Negative Theorem (Writable Privilege Escalation at Index `i`)**:
+    If `metas[i].isWritable = true` while `infos[i].isWritable = false`,
+    `calleeLinkedCpiHandler` fails closed with `(1, mem)`. -/
+theorem calleeLinkedCpiHandler_rejects_of_writable_escalation_at
+    (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hProg : isProgInv calleeProgId mem inv)
+    (i : Nat)
+    (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
+    (hi : i < inv.infos.length)
+    (hMetaW : ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).isWritable = true)
+    (hInfoRo : (inv.infos[i]'hi).isWritable = false) :
+    calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
+  apply calleeLinkedCpiHandler_rejects_of_metas_mismatch calleeProgId calleeEntry fallback mem inv hProg
+  cases hMatch : cpiMetasMatchInfos mem inv with
+  | false => rfl
+  | true =>
+    exfalso
+    have hPair := ((cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch).2.2.2.2.2 i hm hi
+    unfold cpiMetaMatchesInfo at hPair
+    simp [hMetaW, hInfoRo] at hPair
+
+/-- **Negative Theorem (Signer Privilege Escalation at Index `i`)**:
+    If `metas[i].isSigner = true` while `infos[i].isSigner = false` and no valid PDA signer seeds
+    authorize `(infos[i]).keyPtr`, `calleeLinkedCpiHandler` fails closed with `(1, mem)`. -/
+theorem calleeLinkedCpiHandler_rejects_of_signer_escalation_at
+    (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64) (fallback : VerifyCpiHandler)
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hProg : isProgInv calleeProgId mem inv)
+    (i : Nat)
+    (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
+    (hi : i < inv.infos.length)
+    (hMetaS : ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).isSigner = true)
+    (hInfoNoS : (inv.infos[i]'hi).isSigner = false)
+    (hNoPda : cpiSignedBySeeds mem inv.callerProgramId (inv.infos[i]'hi).keyPtr
+        inv.seedsPtr inv.seedsLen = false) :
+    calleeLinkedCpiHandler calleeProgId calleeEntry fallback mem inv = (1, mem) := by
+  apply calleeLinkedCpiHandler_rejects_of_metas_mismatch calleeProgId calleeEntry fallback mem inv hProg
+  cases hMatch : cpiMetasMatchInfos mem inv with
+  | false => rfl
+  | true =>
+    exfalso
+    have hPair := ((cpiMetasMatchInfos_eq_true_iff mem inv).mp hMatch).2.2.2.2.2 i hm hi
+    unfold cpiMetaMatchesInfo at hPair
+    simp [hMetaS, hInfoNoS, hNoPda] at hPair
+
+/-- `SvmProgram` specialization of `calleeLinkedCpiHandler_rejects_of_length_ne`. -/
+theorem calleeLinkedProgramCpiHandler_rejects_of_length_ne
+    (calleeProgId : Pubkey) (calleeProg : SvmProgram) (fallback : VerifyCpiHandler)
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hProg : isProgInv calleeProgId mem inv)
+    (hLenNe : inv.metasLen.toNat ≠ inv.infos.length) :
+    calleeLinkedProgramCpiHandler calleeProgId calleeProg fallback mem inv = (1, mem) :=
+  calleeLinkedCpiHandler_rejects_of_length_ne calleeProgId (calleeEntryOfProgram calleeProg)
+    fallback mem inv hProg hLenNe
+
+/-- `SvmProgram` specialization of `calleeLinkedCpiHandler_rejects_of_key_mismatch_at`. -/
+theorem calleeLinkedProgramCpiHandler_rejects_of_key_mismatch_at
+    (calleeProgId : Pubkey) (calleeProg : SvmProgram) (fallback : VerifyCpiHandler)
+    (mem : UInt64 → UInt8) (inv : CpiInvocation)
+    (hProg : isProgInv calleeProgId mem inv)
+    (i : Nat)
+    (hm : i < (decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat).length)
+    (hi : i < inv.infos.length)
+    (hKeyNe : memReadPubkey mem ((decodeCpiMetas mem inv.metasPtr inv.metasLen.toNat)[i]'hm).pubkeyPtr ≠
+              memReadPubkey mem (inv.infos[i]'hi).keyPtr) :
+    calleeLinkedProgramCpiHandler calleeProgId calleeProg fallback mem inv = (1, mem) :=
+  calleeLinkedCpiHandler_rejects_of_key_mismatch_at calleeProgId (calleeEntryOfProgram calleeProg)
+    fallback mem inv hProg i hm hi hKeyNe
 
 /-- **THEOREM 3a (`calleeLinkedCpiHandler_preserves_readonly`)**:
     When `calleeLinkedCpiHandler` succeeds on `calleeProgId`, EVERY address `x` outside all
