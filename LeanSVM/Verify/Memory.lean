@@ -57,7 +57,7 @@ abbrev SPL_TOKEN_CLOSE_AUTH_OFF   : UInt64 := 133
 /-- Solana sBPF virtual memory region boundaries. -/
 abbrev STACK_MEM_LO : UInt64 := 0x200000000
 abbrev STACK_MEM_HI : UInt64 := 0x300000000
-abbrev ACC_MEM_LO   : UInt64 := 0x400000000
+export LeanSVM (ACC_MEM_LO)
 
 /-- Read a 32-byte `Pubkey` directly from a raw byte map `mem`. -/
 def memReadPubkey (mem : UInt64 → UInt8) (ptr : Ptr) : Pubkey :=

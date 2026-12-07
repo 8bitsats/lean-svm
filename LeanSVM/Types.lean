@@ -60,6 +60,9 @@ namespace ABI
   abbrev pubkeySize               : UInt64 := 32
 end ABI
 
+/-- Start of Solana sBPF serialized account/input memory region (`MM_INPUT_START = 0x400000000`). -/
+abbrev ACC_MEM_LO : UInt64 := 0x400000000
+
 /-- Zero-copy handle to an account inside the SVM serialized input buffer.
     Compiled directly to a single 64-bit register holding the account's base address. -/
 abbrev AccountView := Ptr

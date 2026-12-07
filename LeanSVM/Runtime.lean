@@ -1203,9 +1203,19 @@ theorem SvmState.memcmpLoop_eq_zero_iff (s : SvmState) (a b : UInt64) (n : Nat) 
         exact absurd hzero heq
 
 /-- Compare `len` bytes at `a` and `b`, storing signed i32 first-byte difference at `resultPtr`,
-    via `sol_memcmp_`. -/
+    via `sol_memcmp_`. Aborts with `.err Err.invalidArgument s` when `resultPtr` is not
+    4-byte aligned (`resultPtr.toNat % 4 != 0`, matching Agave `translate_type_mut::<i32>`). -/
 @[noinline] def sysMemcmp (a b len resultPtr : UInt64) (s : SvmState) : SvmStep Unit :=
-  .ok () (s.writeU32 resultPtr (s.memcmpLoop a b len.toNat 0))
+  if resultPtr.toNat % 4 != 0 then
+    .err Err.invalidArgument s
+  else
+    .ok () (s.writeU32 resultPtr (s.memcmpLoop a b len.toNat 0))
+
+theorem sysMemcmp_unaligned_aborts (a b len resultPtr : UInt64) (s : SvmState)
+    (hUnaligned : resultPtr.toNat % 4 ≠ 0) :
+    sysMemcmp a b len resultPtr s = .err Err.invalidArgument s := by
+  unfold sysMemcmp
+  simp [bne_iff_ne.mpr hUnaligned]
 
 /-- Read `n` consecutive bytes starting at `addr`. -/
 def SvmState.readBytes (s : SvmState) (addr : UInt64) : Nat → List UInt8
@@ -1278,38 +1288,55 @@ theorem SvmState.readBytes_writeBytes_same (s : SvmState) (addr : UInt64) (bs : 
 
 /-- Compute byte-exact FIPS 180-4 SHA-256 over `valsLen` `(ptr, len)` slice descriptors at `valsPtr`,
     writing all 32 digest bytes into `resultPtr`, via `sol_sha256`.
-    Returns error code `1` without mutating memory on null `resultPtr`, null `valsPtr` with
-    `valsLen > 0`, or `valsLen > 20000` (Agave `HASH_BYTES_MAX_SLICES`). -/
+    Aborts with `.err Err.invalidArgument s` (matching Agave `SyscallHash::rust` /
+    `translate_slice::<VmSlice<u8>>`) on null `resultPtr`, null or misaligned
+    (`valsPtr.toNat % 8 != 0`) `valsPtr` with `valsLen > 0`, or `valsLen > 20000`
+    (Agave `HASH_BYTES_MAX_SLICES`). -/
 @[noinline] def sysSha256 (valsPtr valsLen resultPtr : UInt64) (s : SvmState) : SvmStep UInt64 :=
-  if resultPtr == 0 || (valsLen != 0 && valsPtr == 0) || valsLen > 20000 then
-    .ok 1 s
+  if resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) || valsLen > 20000 then
+    .err Err.invalidArgument s
   else
     let msg := s.readSliceVec valsPtr valsLen.toNat
     let digest := Sha256.hash msg
     .ok 0 (s.writeBytes resultPtr digest)
 
-/-- **THEOREM (`sysSha256_spec` — Null-Safety, Exact 32-Byte FIPS 180-4 Digest & Frame)**:
-    1. Null `resultPtr = 0` returns `.ok 1 s` without mutating memory.
-    2. For valid non-wrapping `resultPtr` and `valsLen ≤ 20000`, `sysSha256` returns `.ok 0 s'`
+/-- **THEOREM (`sysSha256_spec` — Abort-on-Invalid-Args, Exact 32-Byte FIPS 180-4 Digest & Frame)**:
+    1. Invalid arguments (`resultPtr = 0`, `valsLen ≠ 0 ∧ (valsPtr = 0 ∨ valsPtr.toNat % 8 ≠ 0)`,
+       or `valsLen > 20000`) abort with `.err Err.invalidArgument s` without mutating memory.
+    2. For valid non-wrapping `resultPtr`, 8-byte aligned non-null `valsPtr` (when `valsLen ≠ 0`),
+       and `valsLen ≤ 20000`, `sysSha256` returns `.ok 0 s'`
        where `s'.readBytes resultPtr 32 = Sha256.hash (s.readSliceVec valsPtr valsLen.toNat)`
        and every byte outside `[resultPtr, resultPtr + 32)` is preserved unchanged! -/
 theorem sysSha256_spec (valsPtr valsLen resultPtr : UInt64) (s : SvmState) :
-    (resultPtr = 0 → sysSha256 valsPtr valsLen resultPtr s = .ok 1 s) ∧
-    (resultPtr ≠ 0 → (valsLen = 0 ∨ valsPtr ≠ 0) → valsLen ≤ 20000 →
+    ((resultPtr = 0 ∨ (valsLen ≠ 0 ∧ (valsPtr = 0 ∨ valsPtr.toNat % 8 ≠ 0)) ∨ valsLen > 20000) →
+      sysSha256 valsPtr valsLen resultPtr s = .err Err.invalidArgument s) ∧
+    (resultPtr ≠ 0 → (valsLen = 0 ∨ (valsPtr ≠ 0 ∧ valsPtr.toNat % 8 = 0)) → valsLen ≤ 20000 →
       resultPtr.toNat + 32 ≤ 2 ^ 64 →
       ∃ s', sysSha256 valsPtr valsLen resultPtr s = .ok 0 s' ∧
         s'.readBytes resultPtr 32 = Sha256.hash (s.readSliceVec valsPtr valsLen.toNat) ∧
         ∀ x : UInt64, (x.toNat < resultPtr.toNat ∨ resultPtr.toNat + 32 ≤ x.toNat) →
           s'.mem x = s.mem x) := by
   constructor
-  · intro h0; subst h0; simp [sysSha256]
+  · intro hBad
+    unfold sysSha256
+    have hcond : (resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+        valsLen > 20000) = true := by
+      rcases hBad with rfl | ⟨hv, hp⟩ | hgt
+      · simp
+      · have h1 : (valsLen != 0) = true := bne_iff_ne.mpr hv
+        rcases hp with rfl | hmod
+        · simp [h1]
+        · simp [h1, bne_iff_ne.mpr hmod]
+      · simp [decide_eq_true hgt]
+    simp [hcond]
   · intro hres hvp hlen hnoWrap
-    have hcond : (resultPtr == 0 || (valsLen != 0 && valsPtr == 0) || valsLen > 20000) = false := by
+    have hcond : (resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+        valsLen > 20000) = false := by
       have h1 : (resultPtr == 0) = false := beq_false_of_ne hres
-      have h2 : (valsLen != 0 && valsPtr == 0) = false := by
-        rcases hvp with hv0 | hpn
+      have h2 : (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) = false := by
+        rcases hvp with hv0 | ⟨hpn, hmod⟩
         · subst hv0; rfl
-        · simp [beq_false_of_ne hpn]
+        · simp [beq_false_of_ne hpn, hmod]
       have h3 : decide (valsLen > 20000) = false :=
         decide_eq_false (UInt64.not_lt.mpr hlen)
       simp [h1, h2, h3]
@@ -1364,38 +1391,55 @@ theorem sysSha256_multislice_and_distinct_same_ptr :
 /-- Compute byte-exact Original Keccak-256 (pad `0x01`, final `|= 0x80`, rate `136`) over
     `valsLen` `(ptr, len)` slice descriptors at `valsPtr`, writing all 32 digest bytes into
     `resultPtr`, via `sol_keccak256`.
-    Returns error code `1` without mutating memory on null `resultPtr`, null `valsPtr` with
-    `valsLen > 0`, or `valsLen > 20000` (Agave `HASH_BYTES_MAX_SLICES`). -/
+    Aborts with `.err Err.invalidArgument s` (matching Agave `SyscallHash::rust` /
+    `translate_slice::<VmSlice<u8>>`) on null `resultPtr`, null or misaligned
+    (`valsPtr.toNat % 8 != 0`) `valsPtr` with `valsLen > 0`, or `valsLen > 20000`
+    (Agave `HASH_BYTES_MAX_SLICES`). -/
 @[noinline] def sysKeccak256 (valsPtr valsLen resultPtr : UInt64) (s : SvmState) : SvmStep UInt64 :=
-  if resultPtr == 0 || (valsLen != 0 && valsPtr == 0) || valsLen > 20000 then
-    .ok 1 s
+  if resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) || valsLen > 20000 then
+    .err Err.invalidArgument s
   else
     let msg := s.readSliceVec valsPtr valsLen.toNat
     let digest := Keccak256.hash msg
     .ok 0 (s.writeBytes resultPtr digest)
 
-/-- **THEOREM (`sysKeccak256_spec` — Null-Safety, Exact 32-Byte Keccak-256 Digest & Frame)**:
-    1. Null `resultPtr = 0` returns `.ok 1 s` without mutating memory.
-    2. For valid non-wrapping `resultPtr` and `valsLen ≤ 20000`, `sysKeccak256` returns `.ok 0 s'`
+/-- **THEOREM (`sysKeccak256_spec` — Abort-on-Invalid-Args, Exact 32-Byte Keccak-256 Digest & Frame)**:
+    1. Invalid arguments (`resultPtr = 0`, `valsLen ≠ 0 ∧ (valsPtr = 0 ∨ valsPtr.toNat % 8 ≠ 0)`,
+       or `valsLen > 20000`) abort with `.err Err.invalidArgument s` without mutating memory.
+    2. For valid non-wrapping `resultPtr`, 8-byte aligned non-null `valsPtr` (when `valsLen ≠ 0`),
+       and `valsLen ≤ 20000`, `sysKeccak256` returns `.ok 0 s'`
        where `s'.readBytes resultPtr 32 = Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat)`
        and every byte outside `[resultPtr, resultPtr + 32)` is preserved unchanged. -/
 theorem sysKeccak256_spec (valsPtr valsLen resultPtr : UInt64) (s : SvmState) :
-    (resultPtr = 0 → sysKeccak256 valsPtr valsLen resultPtr s = .ok 1 s) ∧
-    (resultPtr ≠ 0 → (valsLen = 0 ∨ valsPtr ≠ 0) → valsLen ≤ 20000 →
+    ((resultPtr = 0 ∨ (valsLen ≠ 0 ∧ (valsPtr = 0 ∨ valsPtr.toNat % 8 ≠ 0)) ∨ valsLen > 20000) →
+      sysKeccak256 valsPtr valsLen resultPtr s = .err Err.invalidArgument s) ∧
+    (resultPtr ≠ 0 → (valsLen = 0 ∨ (valsPtr ≠ 0 ∧ valsPtr.toNat % 8 = 0)) → valsLen ≤ 20000 →
       resultPtr.toNat + 32 ≤ 2 ^ 64 →
       ∃ s', sysKeccak256 valsPtr valsLen resultPtr s = .ok 0 s' ∧
         s'.readBytes resultPtr 32 = Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat) ∧
         ∀ x : UInt64, (x.toNat < resultPtr.toNat ∨ resultPtr.toNat + 32 ≤ x.toNat) →
           s'.mem x = s.mem x) := by
   constructor
-  · intro h0; subst h0; simp [sysKeccak256]
+  · intro hBad
+    unfold sysKeccak256
+    have hcond : (resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+        valsLen > 20000) = true := by
+      rcases hBad with rfl | ⟨hv, hp⟩ | hgt
+      · simp
+      · have h1 : (valsLen != 0) = true := bne_iff_ne.mpr hv
+        rcases hp with rfl | hmod
+        · simp [h1]
+        · simp [h1, bne_iff_ne.mpr hmod]
+      · simp [decide_eq_true hgt]
+    simp [hcond]
   · intro hres hvp hlen hnoWrap
-    have hcond : (resultPtr == 0 || (valsLen != 0 && valsPtr == 0) || valsLen > 20000) = false := by
+    have hcond : (resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+        valsLen > 20000) = false := by
       have h1 : (resultPtr == 0) = false := beq_false_of_ne hres
-      have h2 : (valsLen != 0 && valsPtr == 0) = false := by
-        rcases hvp with hv0 | hpn
+      have h2 : (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) = false := by
+        rcases hvp with hv0 | ⟨hpn, hmod⟩
         · subst hv0; rfl
-        · simp [beq_false_of_ne hpn]
+        · simp [beq_false_of_ne hpn, hmod]
       have h3 : decide (valsLen > 20000) = false :=
         decide_eq_false (UInt64.not_lt.mpr hlen)
       simp [h1, h2, h3]
@@ -1448,10 +1492,14 @@ theorem sysKeccak256_multislice_and_distinct_same_ptr :
 
 /-- Read the Solana Clock sysvar (40 bytes: `slot`, `epoch_start_timestamp`, `epoch`,
     `leader_schedule_epoch`, `unix_timestamp`) into `outPtr` via `sol_get_clock_sysvar`.
-    Returns error code `1` without mutating memory when `outPtr == 0`. -/
+    Returns `.ok 1 s` without mutating memory when `outPtr == 0`; aborts with
+    `.err Err.invalidArgument s` when `outPtr` lies in the input region
+    (`outPtr.toNat ≥ ACC_MEM_LO.toNat`) or is not 8-byte aligned (`outPtr.toNat % 8 != 0`). -/
 @[noinline] def sysGetClock (outPtr : UInt64) (s : SvmState) : SvmStep UInt64 :=
   if outPtr == 0 then
     .ok 1 s
+  else if outPtr.toNat ≥ ACC_MEM_LO.toNat || outPtr.toNat % 8 != 0 then
+    .err Err.invalidArgument s
   else
     let s1 := s.writeU64 outPtr        s.slot
     let s2 := s1.writeU64 (outPtr + 8)  s.epochStartTimestamp
@@ -1460,14 +1508,30 @@ theorem sysKeccak256_multislice_and_distinct_same_ptr :
     let s5 := s4.writeU64 (outPtr + 32) s.unixTimestamp
     .ok 0 s5
 
+/-- Aborts with `.err Err.invalidArgument s` when `outPtr` lies in the input region
+    (`outPtr.toNat ≥ ACC_MEM_LO.toNat`) or is misaligned (`outPtr.toNat % 8 ≠ 0`). -/
+theorem sysGetClock_abort (outPtr : UInt64) (s : SvmState)
+    (hBad : outPtr.toNat ≥ ACC_MEM_LO.toNat ∨ outPtr.toNat % 8 ≠ 0) :
+    sysGetClock outPtr s = .err Err.invalidArgument s := by
+  have hAcc : ACC_MEM_LO.toNat = 0x400000000 := rfl
+  have hne : outPtr ≠ 0 := by
+    intro h0; subst h0; simp [hAcc] at hBad
+  have hbeq : (outPtr == 0) = false := beq_false_of_ne hne
+  have hcond : (decide (outPtr.toNat ≥ ACC_MEM_LO.toNat) || (outPtr.toNat % 8 != 0)) = true := by
+    rcases hBad with hge | hmod
+    · simp [decide_eq_true hge]
+    · simp [bne_iff_ne.mpr hmod]
+  unfold sysGetClock
+  simp [hbeq, hcond]
+
 /-- **THEOREM (`sysGetClock` Null-Pointer Safety & Full 40-Byte Spec)**:
     1. `sysGetClock 0 s = .ok 1 s` (returns error without mutating memory).
-    2. For valid non-wrapping `outPtr ≠ 0`, `sysGetClock outPtr s` returns `.ok 0 s'`
+    2. For valid non-input-region, 8-byte aligned `outPtr ≠ 0`, `sysGetClock outPtr s` returns `.ok 0 s'`
        writing ALL 5 `Clock` fields (`slot`, `epochStartTimestamp`, `epoch`,
        `leaderScheduleEpoch`, `unixTimestamp`) at offsets `0, 8, 16, 24, 32`. -/
 theorem sysGetClock_spec (outPtr : UInt64) (s : SvmState) :
     (outPtr = 0 → sysGetClock outPtr s = .ok 1 s) ∧
-    (outPtr ≠ 0 → outPtr ≤ 0xFFFFFFFFFFFFFFD7 →
+    (outPtr ≠ 0 → outPtr.toNat < ACC_MEM_LO.toNat → outPtr.toNat % 8 = 0 →
       ∃ s', sysGetClock outPtr s = .ok 0 s' ∧
         s'.readU64 outPtr = s.slot ∧
         s'.readU64 (outPtr + 8) = s.epochStartTimestamp ∧
@@ -1476,12 +1540,15 @@ theorem sysGetClock_spec (outPtr : UInt64) (s : SvmState) :
         s'.readU64 (outPtr + 32) = s.unixTimestamp) := by
   constructor
   · intro h0; subst h0; rfl
-  · intro hne hle
+  · intro hne hAcc hAlign
     have hbeq : (outPtr == 0) = false := beq_false_of_ne hne
-    unfold sysGetClock; rw [hbeq]; simp only [Bool.false_eq_true, ↓reduceIte]
+    have hcond : (decide (outPtr.toNat ≥ ACC_MEM_LO.toNat) || (outPtr.toNat % 8 != 0)) = false := by
+      have h1 : decide (outPtr.toNat ≥ ACC_MEM_LO.toNat) = false :=
+        decide_eq_false (Nat.not_le.mpr hAcc)
+      simp [h1, hAlign]
+    unfold sysGetClock; rw [hbeq]; simp only [Bool.false_eq_true, ↓reduceIte, hcond]
     have hleNat : outPtr.toNat ≤ 2 ^ 64 - 41 := by
-      have := UInt64.le_iff_toNat_le.mp hle
-      have hmax : (0xFFFFFFFFFFFFFFD7 : UInt64).toNat = 2 ^ 64 - 41 := by decide
+      have hAccVal : ACC_MEM_LO.toNat = 0x400000000 := rfl
       omega
     have hOffLe : ∀ c : UInt64, c.toNat ≤ 32 → outPtr + c ≤ 0xFFFFFFFFFFFFFFF7 := fun c hc => by
       apply UInt64.le_iff_toNat_le.mpr
@@ -1523,12 +1590,32 @@ theorem sysGetClock_spec (outPtr : UInt64) (s : SvmState) :
     Writes `lamportsPerByteYear` (bytes `0..7`), `exemptionThresholdBits` (bytes `8..15`),
     `burnPercent` (byte `16`), AND all 7 zeroed alignment padding bytes `17..23` (matching
     Agave's `#[repr(C)]` `CloneZeroed` behavior on dirty buffers!).
-    Returns error code `1` without mutating memory when `outPtr == 0`. -/
+    Returns `.ok 1 s` without mutating memory when `outPtr == 0`; aborts with
+    `.err Err.invalidArgument s` when `outPtr` lies in the input region
+    (`outPtr.toNat ≥ ACC_MEM_LO.toNat`) or is not 8-byte aligned (`outPtr.toNat % 8 != 0`). -/
 @[noinline] def sysGetRent (outPtr : Ptr) (s : SvmState) : SvmStep UInt64 :=
   if outPtr == 0 then
     .ok 1 s
+  else if outPtr.toNat ≥ ACC_MEM_LO.toNat || outPtr.toNat % 8 != 0 then
+    .err Err.invalidArgument s
   else
     .ok 0 (s.writeBytes outPtr s.rent.toBytes)
+
+/-- Aborts with `.err Err.invalidArgument s` when `outPtr` lies in the input region
+    (`outPtr.toNat ≥ ACC_MEM_LO.toNat`) or is misaligned (`outPtr.toNat % 8 ≠ 0`). -/
+theorem sysGetRent_abort (outPtr : Ptr) (s : SvmState)
+    (hBad : outPtr.toNat ≥ ACC_MEM_LO.toNat ∨ outPtr.toNat % 8 ≠ 0) :
+    sysGetRent outPtr s = .err Err.invalidArgument s := by
+  have hAcc : ACC_MEM_LO.toNat = 0x400000000 := rfl
+  have hne : outPtr ≠ 0 := by
+    intro h0; subst h0; simp [hAcc] at hBad
+  have hbeq : (outPtr == 0) = false := beq_false_of_ne hne
+  have hcond : (decide (outPtr.toNat ≥ ACC_MEM_LO.toNat) || (outPtr.toNat % 8 != 0)) = true := by
+    rcases hBad with hge | hmod
+    · simp [decide_eq_true hge]
+    · simp [bne_iff_ne.mpr hmod]
+  unfold sysGetRent
+  simp [hbeq, hcond]
 
 private theorem u64_reconstruct_le_bytes (v : UInt64) :
     ((v.toUInt8.toUInt32 ||| ((v >>> 8).toUInt8.toUInt32 <<< 8) |||
@@ -1621,8 +1708,8 @@ private theorem readBytes_getElem_eq (s : SvmState) (addr : UInt64) (n : Nat) :
 /-- **THEOREM (`sysGetRent_spec` — Null-Safety, Exact 24-Byte Layout, Zeroed Padding `17..23` & Frame)**:
     Pure kernel Lean (ZERO `bv_decide`)!
     1. `sysGetRent 0 s = .ok 1 s` (returns error without mutating memory).
-    2. For valid non-wrapping `outPtr ≠ 0` (`outPtr.toNat + 24 ≤ 2^64`), `sysGetRent outPtr s`
-       returns `.ok 0 s'` with:
+    2. For valid non-input-region, 8-byte aligned `outPtr ≠ 0` (`outPtr.toNat < ACC_MEM_LO.toNat ∧ outPtr.toNat % 8 = 0`),
+       `sysGetRent outPtr s` returns `.ok 0 s'` with:
        - `s'.readBytes outPtr 24 = s.rent.toBytes`,
        - `s'.readU64 outPtr = s.rent.lamportsPerByteYear`,
        - `s'.readU64 (outPtr + 8) = s.rent.exemptionThresholdBits`,
@@ -1631,7 +1718,7 @@ private theorem readBytes_getElem_eq (s : SvmState) (addr : UInt64) (n : Nat) :
        - every byte outside `[outPtr, outPtr + 24)` is preserved unchanged! -/
 theorem sysGetRent_spec (outPtr : Ptr) (s : SvmState) :
     (outPtr = 0 → sysGetRent outPtr s = .ok 1 s) ∧
-    (outPtr ≠ 0 → outPtr.toNat + 24 ≤ 2 ^ 64 →
+    (outPtr ≠ 0 → outPtr.toNat < ACC_MEM_LO.toNat → outPtr.toNat % 8 = 0 →
       ∃ s', sysGetRent outPtr s = .ok 0 s' ∧
         s'.readBytes outPtr 24 = s.rent.toBytes ∧
         s'.readU64 outPtr = s.rent.lamportsPerByteYear ∧
@@ -1641,9 +1728,16 @@ theorem sysGetRent_spec (outPtr : Ptr) (s : SvmState) :
         (∀ x : UInt64, (x.toNat < outPtr.toNat ∨ outPtr.toNat + 24 ≤ x.toNat) → s'.mem x = s.mem x)) := by
   constructor
   · intro h0; subst h0; rfl
-  · intro hne hnoWrap
+  · intro hne hAcc hAlign
     have hbeq : (outPtr == 0) = false := beq_false_of_ne hne
-    unfold sysGetRent; rw [hbeq]; simp only [Bool.false_eq_true, ↓reduceIte]
+    have hcond : (decide (outPtr.toNat ≥ ACC_MEM_LO.toNat) || (outPtr.toNat % 8 != 0)) = false := by
+      have h1 : decide (outPtr.toNat ≥ ACC_MEM_LO.toNat) = false :=
+        decide_eq_false (Nat.not_le.mpr hAcc)
+      simp [h1, hAlign]
+    have hnoWrap : outPtr.toNat + 24 ≤ 2 ^ 64 := by
+      have hAccVal : ACC_MEM_LO.toNat = 0x400000000 := rfl
+      omega
+    unfold sysGetRent; rw [hbeq]; simp only [Bool.false_eq_true, ↓reduceIte, hcond]
     let s' := s.writeBytes outPtr s.rent.toBytes
     have hBytes : s'.readBytes outPtr 24 = s.rent.toBytes := by
       have hnw : outPtr.toNat + s.rent.toBytes.length ≤ 2 ^ 64 := by
@@ -1903,6 +1997,8 @@ theorem sysGetReturnData_spec (dataOutPtr len programIdOutPtr : UInt64) (s : Svm
     - Returns `.ok 1 s` without mutating memory on null `addressPtr`/`programIdPtr`,
       `seedsLen > MAX_PDA_SEEDS` (`16`), `(seedsLen != 0 && seedsPtr == 0)`, or any seed slice
       with `len > MAX_PDA_SEED_LEN` (`32`) or `(len != 0 && ptr == 0)`.
+    - Aborts with `.err Err.invalidArgument s` when `seedsLen != 0 && seedsPtr.toNat % 8 != 0`
+      (Agave `translate_slice::<VmSlice<u8>>` 8-byte alignment check).
     - Computes `digest = SHA256(seedBytes ++ programId ++ "ProgramDerivedAddress")`.
     - Checks `LeanSVM.Ed25519.isOffCurveBytes digest`: if ON-CURVE, returns `.ok 1 s` WITHOUT
       writing `addressPtr`; if OFF-CURVE, writes 32 bytes to `addressPtr` and returns `.ok 0 s'`. -/
@@ -1911,6 +2007,8 @@ theorem sysGetReturnData_spec (dataOutPtr len programIdOutPtr : UInt64) (s : Svm
   if addressPtr == 0 || programIdPtr == 0 || seedsLen > MAX_PDA_SEEDS ||
      (seedsLen != 0 && seedsPtr == 0) then
     .ok 1 s
+  else if seedsLen != 0 && seedsPtr.toNat % 8 != 0 then
+    .err Err.invalidArgument s
   else
     match decodeSignerSeedGroup s.mem seedsPtr seedsLen.toNat with
     | none => .ok 1 s
@@ -1926,7 +2024,8 @@ theorem sysGetReturnData_spec (dataOutPtr len programIdOutPtr : UInt64) (s : Svm
     Pure kernel Lean (ZERO `bv_decide`):
     1. Null `addressPtr`, null `programIdPtr`, `seedsLen > 16`, or `(seedsLen ≠ 0 ∧ seedsPtr = 0)`
        returns `.ok 1 s` without mutating memory.
-    2. For valid decoded `seedBytes`, if `digest = Sha256.hash (seedBytes ++ progId ++ pdaMarkerBytes)`
+    2. For valid decoded `seedBytes` with 8-byte aligned non-null `seedsPtr` (when `seedsLen ≠ 0`),
+       if `digest = Sha256.hash (seedBytes ++ progId ++ pdaMarkerBytes)`
        lies ON the Ed25519 curve (`isOffCurveBytes digest = false`), returns `.ok 1 s` WITHOUT
        writing `addressPtr`!
     3. If `digest` lies OFF the Ed25519 curve (`isOffCurveBytes digest = true`) and `addressPtr`
@@ -1938,7 +2037,7 @@ theorem sysCreateProgramAddress_spec (seedsPtr seedsLen programIdPtr addressPtr 
       sysCreateProgramAddress seedsPtr seedsLen programIdPtr addressPtr s = .ok 1 s) ∧
     (∀ seedBytes,
       addressPtr ≠ 0 → programIdPtr ≠ 0 → seedsLen ≤ MAX_PDA_SEEDS →
-      (seedsLen = 0 ∨ seedsPtr ≠ 0) →
+      (seedsLen = 0 ∨ (seedsPtr ≠ 0 ∧ seedsPtr.toNat % 8 = 0)) →
       decodeSignerSeedGroup s.mem seedsPtr seedsLen.toNat = some seedBytes →
       let digest := Sha256.hash (seedBytes ++ s.readBytes programIdPtr 32 ++ pdaMarkerBytes)
       (LeanSVM.Ed25519.isOffCurveBytes digest = false →
@@ -1967,18 +2066,22 @@ theorem sysCreateProgramAddress_spec (seedsPtr seedsLen programIdPtr addressPtr 
       have h3 : decide (seedsLen > MAX_PDA_SEEDS) = false :=
         decide_eq_false (UInt64.not_lt.mpr hLen)
       have h4 : (seedsLen != 0 && seedsPtr == 0) = false := by
-        rcases hSp with rfl | hpn
+        rcases hSp with rfl | ⟨hpn, _⟩
         · rfl
         · simp [beq_false_of_ne hpn]
       simp [h1, h2, h3, h4]
+    have hAlignCond : (seedsLen != 0 && seedsPtr.toNat % 8 != 0) = false := by
+      rcases hSp with rfl | ⟨_, hmod⟩
+      · rfl
+      · simp [hmod]
     dsimp only
     constructor
     · intro hOn
       unfold sysCreateProgramAddress
-      rw [hCond]; simp only [Bool.false_eq_true, ↓reduceIte, hDec, hOn]
+      rw [hCond]; simp only [Bool.false_eq_true, ↓reduceIte, hAlignCond, hDec, hOn]
     · intro hOff hNoWrap
       unfold sysCreateProgramAddress
-      rw [hCond]; simp only [Bool.false_eq_true, ↓reduceIte, hDec, hOff]
+      rw [hCond]; simp only [Bool.false_eq_true, ↓reduceIte, hAlignCond, hDec, hOff]
       refine ⟨_, rfl, ?_, ?_⟩
       · have h32 : (Sha256.hash (seedBytes ++ s.readBytes programIdPtr 32 ++ pdaMarkerBytes)).length = 32 :=
           Sha256.hash_length _

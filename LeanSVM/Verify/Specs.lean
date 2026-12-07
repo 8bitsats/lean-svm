@@ -499,40 +499,46 @@ theorem getClockSlot_ok_spec (slotOut : UInt64) (s s' : SvmState)
   unfold getClock sysGetClock at hclk
   have hne : (s.stackSp - 40 == 0) = false := beq_false_of_ne hSpNe
   rw [hne] at hclk; simp only [Bool.false_eq_true, ↓reduceIte] at hclk
-  cases hclk
-  have hSubNat : (s.stackSp - 40).toNat = s.stackSp.toNat - 40 := by
+  split at hclk
+  · cases hclk
+  · rename_i hNotBad
+    have hF : (decide ((s.stackSp - 40).toNat ≥ ACC_MEM_LO.toNat) ||
+        ((s.stackSp - 40).toNat % 8 != 0)) = false := Bool.eq_false_iff.mpr hNotBad
+    simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq] at hF
+    have hAcc : (s.stackSp - 40).toNat < ACC_MEM_LO.toNat := Nat.lt_of_not_le hF.1
+    have hMod : (s.stackSp - 40).toNat % 8 = 0 := hF.2
+    cases hclk
+    have hSubNat : (s.stackSp - 40).toNat = s.stackSp.toNat - 40 := by
+      have h40 : (40 : UInt64).toNat = 40 := rfl
+      rw [u64_sub_toNat_noWrap (by rw [h40]; exact hSp), h40]
+    rcases (sysGetClock_spec (s.stackSp - 40) { s with stackSp := s.stackSp - 40 }).2 hSpNe hAcc hMod with
+      ⟨sClk, hClkEq, hSlot, _, _, _, _⟩
+    unfold sysGetClock at hClkEq
+    rw [hne] at hClkEq
+    simp only [Bool.false_eq_true, ↓reduceIte, Bool.eq_false_iff.mpr hNotBad] at hClkEq
+    cases hClkEq
+    refine ⟨hSlot, rfl, ?_⟩
+    intro x hx
     have h40 : (40 : UInt64).toNat = 40 := rfl
-    rw [u64_sub_toNat_noWrap (by rw [h40]; exact hSp), h40]
-  have hLeD7 : s.stackSp - 40 ≤ 0xFFFFFFFFFFFFFFD7 := by
-    apply UInt64.le_iff_toNat_le.mpr
-    have : (0xFFFFFFFFFFFFFFD7 : UInt64).toNat = 2 ^ 64 - 41 := by decide
-    have := s.stackSp.toNat_lt
-    omega
-  rcases (sysGetClock_spec (s.stackSp - 40) { s with stackSp := s.stackSp - 40 }).2 hSpNe hLeD7 with
-    ⟨sClk, hClkEq, hSlot, _, _, _, _⟩
-  unfold sysGetClock at hClkEq; rw [hne] at hClkEq; simp only [Bool.false_eq_true, ↓reduceIte] at hClkEq
-  cases hClkEq
-  refine ⟨hSlot, rfl, ?_⟩
-  intro x hx
-  have h40 : (40 : UInt64).toNat = 40 := rfl
-  have h8 : (8 : UInt64).toNat = 8 := rfl
-  have h16 : (16 : UInt64).toNat = 16 := rfl
-  have h24 : (24 : UInt64).toNat = 24 := rfl
-  have h32 : (32 : UInt64).toNat = 32 := rfl
-  have hb := s.stackSp.toNat_lt
-  have hOff : ∀ c : UInt64, c.toNat ≤ 32 → (s.stackSp - 40 + c).toNat = (s.stackSp - 40).toNat + c.toNat :=
-    fun c hc => u64_add_toNat_noWrap (by omega)
-  have hOut : ∀ c : UInt64, c.toNat ≤ 32 → ¬ inSpan (s.stackSp - 40 + c) 8 x := by
-    intro c hc hin
-    apply hx; unfold inSpan at hin ⊢; rw [hOff c hc] at hin; omega
-  rw [mem_writeU64_outside_span _ _ _ _ (by rw [hOff 32 (by decide)]; omega) (hOut 32 (by decide)),
-      mem_writeU64_outside_span _ _ _ _ (by rw [hOff 24 (by decide)]; omega) (hOut 24 (by decide)),
-      mem_writeU64_outside_span _ _ _ _ (by rw [hOff 16 (by decide)]; omega) (hOut 16 (by decide)),
-      mem_writeU64_outside_span _ _ _ _ (by rw [hOff 8  (by decide)]; omega) (hOut 8  (by decide)),
-      mem_writeU64_outside_span _ _ _ _ (by omega) (by intro hin; apply hx; unfold inSpan at hin ⊢; omega)]
+    have h8 : (8 : UInt64).toNat = 8 := rfl
+    have h16 : (16 : UInt64).toNat = 16 := rfl
+    have h24 : (24 : UInt64).toNat = 24 := rfl
+    have h32 : (32 : UInt64).toNat = 32 := rfl
+    have hb := s.stackSp.toNat_lt
+    have hOff : ∀ c : UInt64, c.toNat ≤ 32 → (s.stackSp - 40 + c).toNat = (s.stackSp - 40).toNat + c.toNat :=
+      fun c hc => u64_add_toNat_noWrap (by omega)
+    have hOut : ∀ c : UInt64, c.toNat ≤ 32 → ¬ inSpan (s.stackSp - 40 + c) 8 x := by
+      intro c hc hin
+      apply hx; unfold inSpan at hin ⊢; rw [hOff c hc] at hin; omega
+    rw [mem_writeU64_outside_span _ _ _ _ (by rw [hOff 32 (by decide)]; omega) (hOut 32 (by decide)),
+        mem_writeU64_outside_span _ _ _ _ (by rw [hOff 24 (by decide)]; omega) (hOut 24 (by decide)),
+        mem_writeU64_outside_span _ _ _ _ (by rw [hOff 16 (by decide)]; omega) (hOut 16 (by decide)),
+        mem_writeU64_outside_span _ _ _ _ (by rw [hOff 8  (by decide)]; omega) (hOut 8  (by decide)),
+        mem_writeU64_outside_span _ _ _ _ (by omega) (by intro hin; apply hx; unfold inSpan at hin ⊢; omega)]
 
 theorem getClockSlot_succeeds (s : SvmState)
-    (hSp : 40 ≤ s.stackSp.toNat) (hSpNe : s.stackSp - 40 ≠ 0) :
+    (hSp : 40 ≤ s.stackSp.toNat) (hSpNe : s.stackSp - 40 ≠ 0)
+    (hSpBound : s.stackSp.toNat < ACC_MEM_LO.toNat) (hSpAlign : s.stackSp.toNat % 8 = 0) :
     ∃ s', getClockSlot s = .ok s.slot s' ∧
       s'.stackSp = s.stackSp - 40 ∧
       ∀ x : UInt64, ¬ inSpan (s.stackSp - 40) 40 x → s'.mem x = s.mem x := by
@@ -540,7 +546,15 @@ theorem getClockSlot_succeeds (s : SvmState)
     unfold getClockSlot stackAlloc rawStackAlloc getClock sysGetClock rawLoadU64 SolanaM.require
     have hAlign : ((40 : UInt64) + 7) &&& 0xFFFFFFFFFFFFFFF8 = 40 := by decide
     have hne : (s.stackSp - 40 == 0) = false := beq_false_of_ne hSpNe
-    simp only [Bind.bind, SolanaM.bind, SolanaM.pure, hAlign, hne,
+    have hSubNat : (s.stackSp - 40).toNat = s.stackSp.toNat - 40 := by
+      have h40 : (40 : UInt64).toNat = 40 := rfl
+      rw [u64_sub_toNat_noWrap (by rw [h40]; exact hSp), h40]
+    have hNotGe : ¬ ((s.stackSp - 40).toNat ≥ ACC_MEM_LO.toNat) := by omega
+    have hMod : (s.stackSp - 40).toNat % 8 = 0 := by omega
+    have hCond : (decide ((s.stackSp - 40).toNat ≥ ACC_MEM_LO.toNat) ||
+        ((s.stackSp - 40).toNat % 8 != 0)) = false := by
+      simp [decide_eq_false hNotGe, hMod]
+    simp only [Bind.bind, SolanaM.bind, SolanaM.pure, hAlign, hne, hCond,
       Bool.false_eq_true, ↓reduceIte, beq_self_eq_true]
     exact ⟨_, _, rfl⟩
   rcases hEx with ⟨slotOut, s', hok⟩
@@ -550,49 +564,56 @@ theorem getClockSlot_succeeds (s : SvmState)
 
 theorem sysKeccak256_ok_iff (valsPtr valsLen resultPtr rc : UInt64) (s s' : SvmState) :
     sysKeccak256 valsPtr valsLen resultPtr s = .ok rc s' ↔
-      if resultPtr == 0 || (valsLen != 0 && valsPtr == 0) || valsLen > 20000 then
-        rc = 1 ∧ s' = s
-      else
-        rc = 0 ∧ s' = s.writeBytes resultPtr (Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat)) := by
+      resultPtr ≠ 0 ∧ (valsLen = 0 ∨ (valsPtr ≠ 0 ∧ valsPtr.toNat % 8 = 0)) ∧
+      valsLen ≤ 20000 ∧ rc = 0 ∧
+      s' = s.writeBytes resultPtr (Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat)) := by
   unfold sysKeccak256
   split
-  · constructor
-    · intro h; cases h; exact ⟨rfl, rfl⟩
-    · rintro ⟨rfl, rfl⟩; rfl
-  · constructor
-    · intro h; cases h; exact ⟨rfl, rfl⟩
-    · rintro ⟨rfl, rfl⟩; rfl
+  · rename_i hBad
+    constructor
+    · intro h; cases h
+    · rintro ⟨hres, hvp, hlen, _, _⟩
+      have h1 : (resultPtr == 0) = false := beq_false_of_ne hres
+      have h2 : (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) = false := by
+        rcases hvp with hv0 | ⟨hpn, hmod⟩
+        · subst hv0; rfl
+        · simp [beq_false_of_ne hpn, hmod]
+      have h3 : decide (valsLen > 20000) = false :=
+        decide_eq_false (UInt64.not_lt.mpr hlen)
+      simp [h1, h2, h3] at hBad
+  · rename_i hNotBad
+    constructor
+    · intro h
+      cases h
+      have hF : (resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+          valsLen > 20000) = false := Bool.eq_false_iff.mpr hNotBad
+      simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, beq_eq_false_iff_ne,
+        bne_eq_false_iff_eq, decide_eq_false_iff_not] at hF
+      rcases hF with ⟨⟨hres, hvp⟩, hlen⟩
+      refine ⟨hres, ?_, UInt64.not_lt.mp hlen, rfl, rfl⟩
+      rcases hvp with hv0 | ⟨hpn, hmod⟩
+      · exact Or.inl hv0
+      · exact Or.inr ⟨hpn, hmod⟩
+    · rintro ⟨_, _, _, rfl, rfl⟩; rfl
 
 theorem keccak256_ok_iff (valsPtr valsLen resultPtr rc : UInt64) (s s' : SvmState) :
     keccak256 valsPtr valsLen resultPtr s = .ok rc s' ↔
-      if resultPtr == 0 || (valsLen != 0 && valsPtr == 0) || valsLen > 20000 then
-        rc = 1 ∧ s' = s
-      else
-        rc = 0 ∧ s' = s.writeBytes resultPtr (Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat)) :=
+      resultPtr ≠ 0 ∧ (valsLen = 0 ∨ (valsPtr ≠ 0 ∧ valsPtr.toNat % 8 = 0)) ∧
+      valsLen ≤ 20000 ∧ rc = 0 ∧
+      s' = s.writeBytes resultPtr (Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat)) :=
   sysKeccak256_ok_iff valsPtr valsLen resultPtr rc s s'
 
 theorem keccak256_succeeds (valsPtr valsLen resultPtr : UInt64) (s : SvmState)
-    (hres : resultPtr ≠ 0) (hvp : valsLen = 0 ∨ valsPtr ≠ 0) (hlen : valsLen ≤ 20000)
-    (hnoWrap : resultPtr.toNat + 32 ≤ 2 ^ 64) :
+    (hres : resultPtr ≠ 0) (hvp : valsLen = 0 ∨ (valsPtr ≠ 0 ∧ valsPtr.toNat % 8 = 0))
+    (hlen : valsLen ≤ 20000) (hnoWrap : resultPtr.toNat + 32 ≤ 2 ^ 64) :
     let s' := s.writeBytes resultPtr (Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat))
     keccak256 valsPtr valsLen resultPtr s = .ok 0 s' ∧
     s'.readBytes resultPtr 32 = Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat) ∧
     ∀ x : UInt64, ¬ inSpan resultPtr 32 x → s'.mem x = s.mem x := by
   rcases (sysKeccak256_spec valsPtr valsLen resultPtr s).2 hres hvp hlen hnoWrap with
     ⟨s', hok, hrb, hfr⟩
-  have hcond : (resultPtr == 0 || (valsLen != 0 && valsPtr == 0) || valsLen > 20000) = false := by
-    have h1 : (resultPtr == 0) = false := beq_false_of_ne hres
-    have h2 : (valsLen != 0 && valsPtr == 0) = false := by
-      rcases hvp with hv0 | hpn
-      · subst hv0; rfl
-      · simp [beq_false_of_ne hpn]
-    have h3 : decide (valsLen > 20000) = false :=
-      decide_eq_false (UInt64.not_lt.mpr hlen)
-    simp [h1, h2, h3]
-  have hsEq : s' = s.writeBytes resultPtr (Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat)) := by
-    have hiff := (sysKeccak256_ok_iff valsPtr valsLen resultPtr 0 s s').mp hok
-    rw [hcond] at hiff
-    exact hiff.2
+  have hsEq : s' = s.writeBytes resultPtr (Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat)) :=
+    ((sysKeccak256_ok_iff valsPtr valsLen resultPtr 0 s s').mp hok).2.2.2.2
   subst hsEq
   refine ⟨hok, hrb, fun x hx => hfr x ?_⟩
   unfold inSpan at hx
@@ -903,18 +924,19 @@ theorem stackAlloc_spec (size : UInt64) (s0 : SvmState) :
 
 @[spec]
 theorem getClockSlot_spec (s0 : SvmState) :
-    ⦃fun s => ⌜s = s0 ∧ 40 ≤ s0.stackSp.toNat ∧ s0.stackSp - 40 ≠ 0⌝⦄ getClockSlot
+    ⦃fun s => ⌜s = s0 ∧ 40 ≤ s0.stackSp.toNat ∧ s0.stackSp - 40 ≠ 0 ∧
+               s0.stackSp.toNat < ACC_MEM_LO.toNat ∧ s0.stackSp.toNat % 8 = 0⌝⦄ getClockSlot
     ⦃post⟨fun slotOut s => ⌜slotOut = s0.slot ∧ s.stackSp = s0.stackSp - 40 ∧
                             ∀ x, ¬ inSpan (s0.stackSp - 40) 40 x → s.mem x = s0.mem x⌝,
           fun _ _ => ⌜False⌝⟩⦄ :=
-  (triple_iff ..).mpr fun s ⟨hs, hsp, hne⟩ => by
+  (triple_iff ..).mpr fun s ⟨hs, hsp, hne, hbound, halign⟩ => by
     subst hs
-    rcases getClockSlot_succeeds s hsp hne with ⟨s', hok, hsp', hfr⟩
+    rcases getClockSlot_succeeds s hsp hne hbound halign with ⟨s', hok, hsp', hfr⟩
     rw [hok]; exact ⟨rfl, hsp', hfr⟩
 
 @[spec]
 theorem keccak256_spec (valsPtr valsLen resultPtr : UInt64) (s0 : SvmState) :
-    ⦃fun s => ⌜s = s0 ∧ resultPtr ≠ 0 ∧ (valsLen = 0 ∨ valsPtr ≠ 0) ∧
+    ⦃fun s => ⌜s = s0 ∧ resultPtr ≠ 0 ∧ (valsLen = 0 ∨ (valsPtr ≠ 0 ∧ valsPtr.toNat % 8 = 0)) ∧
                valsLen ≤ 20000 ∧ resultPtr.toNat + 32 ≤ 2 ^ 64⌝⦄
       keccak256 valsPtr valsLen resultPtr
     ⦃post⟨fun rc s => ⌜rc = 0 ∧

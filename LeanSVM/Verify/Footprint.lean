@@ -361,15 +361,13 @@ theorem sysKeccak256 (valsPtr valsLen resultPtr : UInt64)
     WritesWithin (inSpan resultPtr 32) (LeanSVM.sysKeccak256 valsPtr valsLen resultPtr) := by
   intro s rc s' hok x hx
   have hiff := (sysKeccak256_ok_iff valsPtr valsLen resultPtr rc s s').mp hok
-  split at hiff
-  · exact congrArg (fun st => st.mem x) hiff.2
-  · rw [hiff.2]
-    have hlen32 : (Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat)).length = 32 :=
-      Keccak256.hash_length _
-    have h32 : (32 : UInt64).toNat = 32 := rfl
-    unfold inSpan at hx
-    exact SvmState.writeBytes_mem_outside s resultPtr _ x
-      (by rw [hlen32]; exact h) (by rw [hlen32]; omega)
+  rw [hiff.2.2.2.2]
+  have hlen32 : (Keccak256.hash (s.readSliceVec valsPtr valsLen.toNat)).length = 32 :=
+    Keccak256.hash_length _
+  have h32 : (32 : UInt64).toNat = 32 := rfl
+  unfold inSpan at hx
+  exact SvmState.writeBytes_mem_outside s resultPtr _ x
+    (by rw [hlen32]; exact h) (by rw [hlen32]; omega)
 
 /-- Exact 32-byte write footprint for `keccak256`: never mutates any byte outside `[resultPtr, resultPtr + 32)`. -/
 theorem keccak256 (valsPtr valsLen resultPtr : UInt64)
@@ -396,16 +394,18 @@ theorem createProgramAddress (seedsPtr seedsLen programIdPtr addressPtr : UInt64
   split at hok
   · cases hok; rfl
   · split at hok
-    · cases hok; rfl
-    · dsimp only at hok
-      split at hok
-      · cases hok
-        have h32u : (32 : UInt64).toNat = 32 := rfl
-        have hout : x.toNat < addressPtr.toNat ∨ addressPtr.toNat + 32 ≤ x.toNat := by
-          unfold inSpan at hx; omega
-        exact SvmState.writeBytes_mem_outside s addressPtr _ x
-          (by rw [Sha256.hash_length]; exact hNoWrap) (by rw [Sha256.hash_length]; exact hout)
+    · cases hok
+    · split at hok
       · cases hok; rfl
+      · dsimp only at hok
+        split at hok
+        · cases hok
+          have h32u : (32 : UInt64).toNat = 32 := rfl
+          have hout : x.toNat < addressPtr.toNat ∨ addressPtr.toNat + 32 ≤ x.toNat := by
+            unfold inSpan at hx; omega
+          exact SvmState.writeBytes_mem_outside s addressPtr _ x
+            (by rw [Sha256.hash_length]; exact hNoWrap) (by rw [Sha256.hash_length]; exact hout)
+        · cases hok; rfl
 
 /-- `tryFindProgramAddress` only ever writes within `[addressPtr, addressPtr + 32) ∪ {bumpPtr}`. -/
 theorem tryFindProgramAddress (seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64)
@@ -492,10 +492,8 @@ theorem sysKeccak256_preservesMeta (valsPtr valsLen resultPtr : UInt64) :
     PreservesMeta (LeanSVM.sysKeccak256 valsPtr valsLen resultPtr) := by
   intro s rc s' hok
   have hiff := (sysKeccak256_ok_iff valsPtr valsLen resultPtr rc s s').mp hok
-  split at hiff
-  · rw [hiff.2]; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  · rw [hiff.2]
-    exact (writeBytes_meta_stackSp s resultPtr _).2
+  rw [hiff.2.2.2.2]
+  exact (writeBytes_meta_stackSp s resultPtr _).2
 
 theorem keccak256_preservesMeta (valsPtr valsLen resultPtr : UInt64) :
     PreservesMeta (LeanSVM.keccak256 valsPtr valsLen resultPtr) :=
@@ -505,10 +503,8 @@ theorem sysKeccak256_preservesStackSp (valsPtr valsLen resultPtr : UInt64) :
     PreservesStackSp (LeanSVM.sysKeccak256 valsPtr valsLen resultPtr) := by
   intro s rc s' hok
   have hiff := (sysKeccak256_ok_iff valsPtr valsLen resultPtr rc s s').mp hok
-  split at hiff
-  · rw [hiff.2]
-  · rw [hiff.2]
-    exact (writeBytes_meta_stackSp s resultPtr _).1
+  rw [hiff.2.2.2.2]
+  exact (writeBytes_meta_stackSp s resultPtr _).1
 
 theorem keccak256_preservesStackSp (valsPtr valsLen resultPtr : UInt64) :
     PreservesStackSp (LeanSVM.keccak256 valsPtr valsLen resultPtr) :=
@@ -859,13 +855,13 @@ theorem sysKeccak256_zero (valsPtr resultPtr : UInt64) :
     ReadsWithin (fun _ => False) (LeanSVM.sysKeccak256 valsPtr 0 resultPtr) := by
   intro s1 s2 hag
   unfold LeanSVM.sysKeccak256
-  cases hcond : (resultPtr == 0 || ((0 : UInt64) != 0 && valsPtr == 0) || (0 : UInt64) > 20000)
+  cases hcond : (resultPtr == 0 || ((0 : UInt64) != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+      (0 : UInt64) > 20000)
   · simp only [Bool.false_eq_true, ↓reduceIte]
     have hzero : (0 : UInt64).toNat = 0 := rfl
     simp only [hzero, SvmState.readSliceVec]
     exact ⟨trivial, hag.writeBytes resultPtr _, fun x hx => writeBytes_mem_eq_of_eq s1 s2 resultPtr x _ hx⟩
   · simp only [↓reduceIte]
-    exact ⟨trivial, hag, fun _ hx => hx⟩
 
 /-- Zero-slice `keccak256` (`valsLen = 0`) reads no memory at all. -/
 theorem keccak256_zero (valsPtr resultPtr : UInt64) :
@@ -906,12 +902,12 @@ theorem keccak256_of_readSliceVec_eq {R : UInt64 → Prop} (valsPtr valsLen resu
     | .err e1 _, .err e2 _ => e1 = e2
     | _, _ => False := by
   unfold LeanSVM.keccak256 LeanSVM.sysKeccak256
-  cases hcond : (resultPtr == 0 || (valsLen != 0 && valsPtr == 0) || valsLen > 20000)
+  cases hcond : (resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+      valsLen > 20000)
   · simp only [Bool.false_eq_true, ↓reduceIte]
     rw [hSlice]
     exact ⟨trivial, hag.writeBytes resultPtr _, fun x hx => writeBytes_mem_eq_of_eq s1 s2 resultPtr x _ hx⟩
   · simp only [↓reduceIte]
-    exact ⟨trivial, hag, fun _ hx => hx⟩
 
 /-- Single-slice (`valsLen = 1`) read-footprint non-interference for `keccak256`:
     if `s1` and `s2` agree on `R`, `R` covers the 16-byte descriptor `[valsPtr, valsPtr + 16)`

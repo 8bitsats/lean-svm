@@ -281,7 +281,9 @@ theorem do_getClockSlot_ok {slotOut : UInt64} {s s' : SvmState}
     unfold getClock sysGetClock at hclk
     have hne : (s.stackSp - 40 == 0) = false := beq_false_of_ne hSpNe
     rw [hne] at hclk; simp only [Bool.false_eq_true, ↓reduceIte] at hclk
-    cases hclk; rfl
+    split at hclk
+    · cases hclk
+    · cases hclk; rfl
   exact ⟨hSlot, hSlotPres, hSp', hFrame⟩
 
 /-- High-level `getClockSlot` peel under standard sBPF stack bounds (`40 < stackSp ≤ STACK_MEM_HI`):
