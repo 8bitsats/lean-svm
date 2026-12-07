@@ -41,8 +41,20 @@ private partial def hasBindingConstraint (fv : FVarId) (e : Expr) : Bool :=
     (containsFVar fv lhs && !containsFVar fv rhs) ||
     (containsFVar fv rhs && !containsFVar fv lhs) ||
     (containsFVar fv lhs && containsFVar fv rhs && lhs != rhs)
+  | .app (.app (.app (.app (.const ``LE.le _) _) _) lhs) rhs
+  | .app (.app (.app (.app (.const ``LT.lt _) _) _) lhs) rhs
+  | .app (.app (.app (.app (.const ``GE.ge _) _) _) lhs) rhs
+  | .app (.app (.app (.app (.const ``GT.gt _) _) _) lhs) rhs =>
+    -- Reject bare one-sided bounds like `x ≤ bound` or `bound ≤ x` where `x` is unapplied;
+    -- accept inequalities involving a non-trivial function of `x` (e.g. `0 < f x`).
+    let isBare (t : Expr) : Bool := match t with | .fvar id => id == fv | _ => false
+    (containsFVar fv lhs && !isBare lhs && !containsFVar fv rhs) ||
+    (containsFVar fv rhs && !isBare rhs && !containsFVar fv lhs) ||
+    (containsFVar fv lhs && containsFVar fv rhs && lhs != rhs)
   | .forallE _ _ body _ => hasBindingConstraint fv body
-  | .app (.const ``Exists _) (.lam _ _ body _) => hasBindingConstraint fv body
+  | .letE _ _ val body _ => hasBindingConstraint fv (body.instantiate1 val)
+  | .app (.app (.const ``Exists _) _) (.lam _ _ body _) => hasBindingConstraint fv body
+  | .mdata _ body => hasBindingConstraint fv body
   | _ =>
     -- Any non-trivial predicate application mentioning `fv` and at least one other argument
     let fn := e.getAppFn
@@ -55,6 +67,8 @@ private partial def hasBindingConstraint (fv : FVarId) (e : Expr) : Bool :=
 /-- Walk a proposition `e` under binders and collect warnings for any suspicious `Exists`. -/
 private partial def scanExpr (thmName : Name) (e : Expr) : MetaM (Array String) := do
   match e with
+  | .mdata _ body => scanExpr thmName body
+  | .letE _ _ val body _ => scanExpr thmName (body.instantiate1 val)
   | .forallE n dom body bi =>
     withLocalDecl n bi dom fun fvar =>
       scanExpr thmName (body.instantiate1 fvar)
@@ -62,7 +76,7 @@ private partial def scanExpr (thmName : Name) (e : Expr) : MetaM (Array String) 
     return (← scanExpr thmName p) ++ (← scanExpr thmName q)
   | .app (.app (.const ``Or _) p) q =>
     return (← scanExpr thmName p) ++ (← scanExpr thmName q)
-  | .app (.const ``Exists _) (.lam n dom body bi) =>
+  | .app (.app (.const ``Exists _) _) (.lam n dom body bi) =>
     withLocalDecl n bi dom fun fvar => do
       let instBody := body.instantiate1 fvar
       let fv := fvar.fvarId!
@@ -75,8 +89,8 @@ private partial def scanExpr (thmName : Name) (e : Expr) : MetaM (Array String) 
       return warns ++ sub
   | _ => return #[]
 
-/-- Audit every `thmInfo` constant whose name starts with `nsPrefix` for vacuous/unused
-    existentials AND non-standard axioms (outside `[propext, Classical.choice, Quot.sound]`).
+/-- Audit every `thmInfo` constant (public AND private) whose user name starts with `nsPrefix`
+    for vacuous/unused existentials AND non-standard axioms (outside `[propext, Classical.choice, Quot.sound]`).
     Throws an error if any violation is found. -/
 def auditNamespace (nsPrefix : String) : MetaM Unit := do
   let env ← getEnv
@@ -84,13 +98,14 @@ def auditNamespace (nsPrefix : String) : MetaM Unit := do
   let mut checked : Nat := 0
   let mut issues : Array String := #[]
   for (n, info) in env.constants.fold (init := #[]) (fun acc n info => acc.push (n, info)) do
-    if n.toString.startsWith nsPrefix then
+    let userName := (Lean.privateToUserName? n).getD n
+    if userName.toString.startsWith nsPrefix then
       if let .thmInfo val := info then
         checked := checked + 1
         let extra := (← collectAxioms n).toList.filter (!allowed.contains ·)
         if !extra.isEmpty then
           issues := issues.push s!"{n}: DISALLOWED AXIOMS {extra}"
-        let w ← scanExpr n val.type
+        let w ← scanExpr userName val.type
         issues := issues ++ w
   if !issues.isEmpty then
     throwError ("Statement hygiene / axiom audit FAILED:\n" ++ String.intercalate "\n" issues.toList)

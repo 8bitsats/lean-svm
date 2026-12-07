@@ -104,4 +104,24 @@ open Lean Elab Command in
 
 end Neg
 
+namespace NegExist
+
+private theorem priv_unused_binder : ∃ _x : Nat, True := ⟨0, trivial⟩
+private theorem priv_le_bound (b : Nat) : ∃ x : Nat, x ≤ b := ⟨0, Nat.zero_le b⟩
+theorem pub_self_eq : ∃ x : Nat, x = x := ⟨0, rfl⟩
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM do
+  let msg ←
+    try
+      LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Verify.HygieneSelfTest.NegExist."
+      throwError "Expected auditNamespace to reject unused/unconstrained existentials (pub + private)!"
+    catch e =>
+      e.toMessageData.toString
+  for expected in ["priv_unused_binder", "priv_le_bound", "pub_self_eq"] do
+    if !((msg.splitOn expected).length > 1) then
+      throwError s!"Expected auditNamespace failure message to mention `{expected}`, got:\n{msg}"
+
+end NegExist
+
 end LeanSVM.Verify.HygieneSelfTest
