@@ -11,6 +11,7 @@
 import LeanSVM.Types
 import LeanSVM.Sha256
 import LeanSVM.Keccak256
+import LeanSVM.Blake3
 import LeanSVM.Ed25519
 
 namespace LeanSVM
@@ -716,6 +717,13 @@ structure SvmState where
   /-- Optional CPI callee return-data semantics `(mem, inv) ↦ Option (programId, data)`.
       Defaults to `fun _ _ => none` (callee sets no return data; any pre-CPI return data is cleared). -/
   cpiReturnDataHandler : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8) := fun _ _ => none
+  /-- Ghost trace of committed (`rc = 0`) CPI invocations in chronological order. -/
+  cpiTrace : List CpiInvocation := []
+  /-- Pluggable `sol_secp256k1_recover` oracle `(hash32, recoveryId, sig64) ↦ Except code pubkey64`,
+      returning `64`-byte uncompressed `X || Y` on `.ok` or error code `1/2/3` (`InvalidHash`,
+      `InvalidRecoveryId`, `InvalidSignature`) leaving memory untouched. -/
+  secp256k1RecoverHandler : ByteArray → UInt64 → ByteArray → Except UInt64 ByteArray :=
+    fun _ recoveryId _ => if recoveryId > 3 then .error 2 else .error 3
 
 namespace SvmState
 
@@ -1492,6 +1500,198 @@ theorem sysKeccak256_multislice_and_distinct_same_ptr :
        (s1'.readU8 (outPtr + 31) == 0x45)
      | _, _ => false) = true := by
   exact ⟨rfl, rfl⟩
+
+/-- Compute byte-exact BLAKE3-256 over `valsLen` `(ptr, len)` slice descriptors at `valsPtr`,
+    writing all 32 digest bytes into `resultPtr`, via `sol_blake3`.
+    Aborts with `.err Err.invalidArgument s` (matching Agave `SyscallHash::<Blake3Hasher>` /
+    `translate_slice::<VmSlice<u8>>`) on null `resultPtr`, null or misaligned
+    (`valsPtr.toNat % 8 != 0`) `valsPtr` with `valsLen > 0`, or `valsLen > 20000`
+    (Agave `HASH_BYTES_MAX_SLICES`). -/
+@[noinline] def sysBlake3 (valsPtr valsLen resultPtr : UInt64) (s : SvmState) : SvmStep UInt64 :=
+  if resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) || valsLen > 20000 then
+    .err Err.invalidArgument s
+  else
+    let msg := s.readSliceVec valsPtr valsLen.toNat
+    let digest := Blake3.hash msg
+    .ok 0 (s.writeBytes resultPtr digest)
+
+/-- **THEOREM (`sysBlake3_spec` — Abort-on-Invalid-Args, Exact 32-Byte BLAKE3 Digest & Frame)**:
+    1. Invalid arguments (`resultPtr = 0`, `valsLen ≠ 0 ∧ (valsPtr = 0 ∨ valsPtr.toNat % 8 ≠ 0)`,
+       or `valsLen > 20000`) abort with `.err Err.invalidArgument s` without mutating memory.
+    2. For valid non-wrapping `resultPtr`, 8-byte aligned non-null `valsPtr` (when `valsLen ≠ 0`),
+       and `valsLen ≤ 20000`, `sysBlake3` returns `.ok 0 s'`
+       where `s'.readBytes resultPtr 32 = Blake3.hash (s.readSliceVec valsPtr valsLen.toNat)`
+       and every byte outside `[resultPtr, resultPtr + 32)` is preserved unchanged. -/
+theorem sysBlake3_spec (valsPtr valsLen resultPtr : UInt64) (s : SvmState) :
+    ((resultPtr = 0 ∨ (valsLen ≠ 0 ∧ (valsPtr = 0 ∨ valsPtr.toNat % 8 ≠ 0)) ∨ valsLen > 20000) →
+      sysBlake3 valsPtr valsLen resultPtr s = .err Err.invalidArgument s) ∧
+    (resultPtr ≠ 0 → (valsLen = 0 ∨ (valsPtr ≠ 0 ∧ valsPtr.toNat % 8 = 0)) → valsLen ≤ 20000 →
+      resultPtr.toNat + 32 ≤ 2 ^ 64 →
+      ∃ s', sysBlake3 valsPtr valsLen resultPtr s = .ok 0 s' ∧
+        s'.readBytes resultPtr 32 = Blake3.hash (s.readSliceVec valsPtr valsLen.toNat) ∧
+        ∀ x : UInt64, (x.toNat < resultPtr.toNat ∨ resultPtr.toNat + 32 ≤ x.toNat) →
+          s'.mem x = s.mem x) := by
+  constructor
+  · intro hBad
+    unfold sysBlake3
+    have hcond : (resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+        valsLen > 20000) = true := by
+      rcases hBad with rfl | ⟨hv, hp⟩ | hgt
+      · simp
+      · have h1 : (valsLen != 0) = true := bne_iff_ne.mpr hv
+        rcases hp with rfl | hmod
+        · simp [h1]
+        · simp [h1, bne_iff_ne.mpr hmod]
+      · simp [decide_eq_true hgt]
+    simp [hcond]
+  · intro hres hvp hlen hnoWrap
+    have hcond : (resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+        valsLen > 20000) = false := by
+      have h1 : (resultPtr == 0) = false := beq_false_of_ne hres
+      have h2 : (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) = false := by
+        rcases hvp with hv0 | ⟨hpn, hmod⟩
+        · subst hv0; rfl
+        · simp [beq_false_of_ne hpn, hmod]
+      have h3 : decide (valsLen > 20000) = false :=
+        decide_eq_false (UInt64.not_lt.mpr hlen)
+      simp [h1, h2, h3]
+    unfold sysBlake3
+    rw [hcond]; simp only [Bool.false_eq_true, ↓reduceIte]
+    refine ⟨_, rfl, ?_, ?_⟩
+    · have hlen32 : (Blake3.hash (s.readSliceVec valsPtr valsLen.toNat)).length = 32 :=
+        Blake3.hash_length _
+      have hnw : resultPtr.toNat + (Blake3.hash (s.readSliceVec valsPtr valsLen.toNat)).length ≤ 2 ^ 64 := by
+        rw [hlen32]; exact hnoWrap
+      have hrb := SvmState.readBytes_writeBytes_same s resultPtr
+        (Blake3.hash (s.readSliceVec valsPtr valsLen.toNat)) hnw
+      rwa [hlen32] at hrb
+    · intro x hout
+      have hlen32 : (Blake3.hash (s.readSliceVec valsPtr valsLen.toNat)).length = 32 :=
+        Blake3.hash_length _
+      exact SvmState.writeBytes_mem_outside s resultPtr _ x
+        (by rw [hlen32]; exact hnoWrap) (by rw [hlen32]; exact hout)
+
+/-- **THEOREM (`sysBlake3_multislice_and_distinct_same_ptr`)**:
+    1. Hashing multi-slice `["ab", "c"]` through `sysBlake3` produces all 32 bytes of `BLAKE3("abc")`.
+    2. Hashing two different byte payloads stored at the exact same pointer address produces
+       distinct 32-byte digests with all 32 bytes written. -/
+theorem sysBlake3_multislice_and_distinct_same_ptr :
+    let descPtr : UInt64 := 0x200000100
+    let dataA   : UInt64 := 0x200000200
+    let dataB   : UInt64 := 0x200000210
+    let outPtr  : UInt64 := 0x200000300
+    let s1 : SvmState :=
+      ((((((SvmState.empty.writeBytes dataA [0x61, 0x62]).writeBytes dataB [0x63]).writeU64
+        descPtr dataA).writeU64 (descPtr + 8) 2).writeU64 (descPtr + 16) dataB).writeU64 (descPtr + 24) 1)
+    let s2 : SvmState := s1.writeU8 dataB 0x64
+    (match sysBlake3 descPtr 2 outPtr s1 with
+     | .ok 0 s1' =>
+       s1'.readBytes outPtr 32 ==
+         [0x64, 0x37, 0xb3, 0xac, 0x38, 0x46, 0x51, 0x33,
+          0xff, 0xb6, 0x3b, 0x75, 0x27, 0x3a, 0x8d, 0xb5,
+          0x48, 0xc5, 0x58, 0x46, 0x5d, 0x79, 0xdb, 0x03,
+          0xfd, 0x35, 0x9c, 0x6c, 0xd5, 0xbd, 0x9d, 0x85]
+     | _ => false) = true ∧
+    (match sysBlake3 descPtr 2 outPtr s1, sysBlake3 descPtr 2 outPtr s2 with
+     | .ok 0 s1', .ok 0 s2' =>
+       (s1'.readBytes outPtr 32 != s2'.readBytes outPtr 32) &&
+       (s1'.readU8 (outPtr + 31) == 0x85)
+     | _, _ => false) = true := by
+  exact ⟨rfl, rfl⟩
+
+/-- Secp256k1 ECDSA public-key recovery via `sol_secp256k1_recover(hashPtr, recoveryId, sigPtr, resultPtr)`.
+    Matches Agave `SyscallSecp256k1Recover`:
+    - Aborts with `.err Err.invalidArgument s` on null `resultPtr`, `hashPtr`, or `sigPtr`.
+    - Returns `.ok 2 s` (`Secp256k1RecoverError::InvalidRecoveryId`) without mutating memory
+      when `recoveryId > 3`.
+    - Reads 32-byte `hash` and 64-byte `signature` (`r || s`), invokes `s.secp256k1RecoverHandler`:
+      - On `.ok pk` with `pk.size == 64`, writes 64-byte uncompressed `X || Y` into `resultPtr`
+        and returns `.ok 0 s'`.
+      - On `.error code` (normalized to `1 | 2 | 3`, defaulting to `3` = `InvalidSignature`),
+        returns `.ok code s` without mutating memory. -/
+@[noinline] def sysSecp256k1Recover (hashPtr recoveryId sigPtr resultPtr : UInt64)
+    (s : SvmState) : SvmStep UInt64 :=
+  if resultPtr == 0 || hashPtr == 0 || sigPtr == 0 then
+    .err Err.invalidArgument s
+  else if recoveryId > 3 then
+    .ok 2 s
+  else
+    let hashBytes := ByteArray.mk (s.readBytes hashPtr 32).toArray
+    let sigBytes  := ByteArray.mk (s.readBytes sigPtr 64).toArray
+    match s.secp256k1RecoverHandler hashBytes recoveryId sigBytes with
+    | .ok pk =>
+      if pk.size == 64 then
+        .ok 0 (s.writeBytes resultPtr pk.data.toList)
+      else
+        .ok 3 s
+    | .error code =>
+      if code == 1 || code == 2 || code == 3 then
+        .ok code s
+      else
+        .ok 3 s
+
+/-- **THEOREM (`sysSecp256k1Recover_spec` — Null Safety, RecoveryId Bound, Exact 64B Write & Frame)**:
+    1. Null `resultPtr`, `hashPtr`, or `sigPtr` aborts with `.err Err.invalidArgument s`.
+    2. With non-null pointers and `recoveryId > 3`, returns `.ok 2 s` without mutating memory.
+    3. With non-null pointers and `recoveryId ≤ 3`:
+       - If `s.secp256k1RecoverHandler hashBytes recoveryId sigBytes = .ok pk` with `pk.size = 64`
+         and `resultPtr.toNat + 64 ≤ 2 ^ 64`, returns `.ok 0 s'` where
+         `s'.readBytes resultPtr 64 = pk.data.toList` and every byte outside `[resultPtr, resultPtr + 64)`
+         is preserved unchanged.
+       - If `s.secp256k1RecoverHandler hashBytes recoveryId sigBytes = .error code`, returns
+         `.ok (if code == 1 || code == 2 || code == 3 then code else 3) s` without mutating memory. -/
+theorem sysSecp256k1Recover_spec (hashPtr recoveryId sigPtr resultPtr : UInt64) (s : SvmState) :
+    ((resultPtr = 0 ∨ hashPtr = 0 ∨ sigPtr = 0) →
+      sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr s = .err Err.invalidArgument s) ∧
+    (resultPtr ≠ 0 → hashPtr ≠ 0 → sigPtr ≠ 0 → recoveryId > 3 →
+      sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr s = .ok 2 s) ∧
+    (resultPtr ≠ 0 → hashPtr ≠ 0 → sigPtr ≠ 0 → recoveryId ≤ 3 →
+      let hashBytes := ByteArray.mk (s.readBytes hashPtr 32).toArray
+      let sigBytes  := ByteArray.mk (s.readBytes sigPtr 64).toArray
+      (∀ pk, s.secp256k1RecoverHandler hashBytes recoveryId sigBytes = .ok pk → pk.size = 64 →
+        resultPtr.toNat + 64 ≤ 2 ^ 64 →
+        ∃ s', sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr s = .ok 0 s' ∧
+          s'.readBytes resultPtr 64 = pk.data.toList ∧
+          ∀ x : UInt64, (x.toNat < resultPtr.toNat ∨ resultPtr.toNat + 64 ≤ x.toNat) →
+            s'.mem x = s.mem x) ∧
+      (∀ code, s.secp256k1RecoverHandler hashBytes recoveryId sigBytes = .error code →
+        sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr s =
+          .ok (if code == 1 || code == 2 || code == 3 then code else 3) s)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hBad
+    unfold sysSecp256k1Recover
+    rcases hBad with rfl | rfl | rfl <;> simp
+  · intro hres hh hs hgt
+    have hcond : (resultPtr == 0 || hashPtr == 0 || sigPtr == 0) = false := by
+      simp [beq_false_of_ne hres, beq_false_of_ne hh, beq_false_of_ne hs]
+    unfold sysSecp256k1Recover
+    rw [hcond]; simp [hgt]
+  · intro hres hh hs hle
+    have hcond : (resultPtr == 0 || hashPtr == 0 || sigPtr == 0) = false := by
+      simp [beq_false_of_ne hres, beq_false_of_ne hh, beq_false_of_ne hs]
+    have hnotGt : ¬ (recoveryId > 3) := UInt64.not_lt.mpr hle
+    dsimp only
+    constructor
+    · intro pk hpk hsz hnw
+      unfold sysSecp256k1Recover
+      rw [hcond]; simp only [Bool.false_eq_true, ↓reduceIte, hnotGt]
+      rw [hpk]; dsimp only
+      have hszB : (pk.size == 64) = true := beq_iff_eq.mpr hsz
+      rw [hszB]; simp only [↓reduceIte]
+      have hlen64 : pk.data.toList.length = 64 := by
+        rw [Array.length_toList]; exact hsz
+      refine ⟨_, rfl, ?_, ?_⟩
+      · have hrb := SvmState.readBytes_writeBytes_same s resultPtr pk.data.toList
+          (by rw [hlen64]; exact hnw)
+        rwa [hlen64] at hrb
+      · intro x hout
+        exact SvmState.writeBytes_mem_outside s resultPtr pk.data.toList x
+          (by rw [hlen64]; exact hnw) (by rw [hlen64]; exact hout)
+    · intro code herr
+      unfold sysSecp256k1Recover
+      rw [hcond]; simp only [Bool.false_eq_true, ↓reduceIte, hnotGt]
+      rw [herr]; dsimp only
+      split <;> rfl
 
 /-- Read the Solana Clock sysvar (40 bytes: `slot`, `epoch_start_timestamp`, `epoch`,
     `leader_schedule_epoch`, `unix_timestamp`) into `outPtr` via `sol_get_clock_sysvar`.
@@ -2369,7 +2569,8 @@ theorem sysTryFindProgramAddress_spec
               if windows.any (·.contains a) then proposedMem a else s.mem a,
             txDataAllocated := newTxAlloc,
             returnData := nextRetData,
-            returnDataProgramId := nextRetProgId }
+            returnDataProgramId := nextRetProgId,
+            cpiTrace := s.cpiTrace ++ [inv] }
 
 /-- **THEOREM (`sysInvokeSignedC_preserves_non_writable` — Universal Agave Write-Protection Frame)**:
     For ANY `s : SvmState` (quantified over ALL possible `s.cpiHandler` callees — even adversarial
@@ -2636,6 +2837,32 @@ theorem sysInvokeSignedC_returnData_from_callee
     · rcases hPol _ _ pid rdata hCall with rfl | hPid
       · exact absurd rfl hEmp
       · exact Or.inr ((hPair.2 hEmp).2.trans hPid)
+
+/-- **THEOREM (`sysInvokeSignedC_cpiTrace_spec` — Ghost CPI Trace Logging)**:
+    For ANY `s : SvmState` (quantified over ALL possible `s.cpiHandler` callees):
+    - On `rc = 0` commit, `s'.cpiTrace = s.cpiTrace ++ [inv]` where `inv` is the decoded `CpiInvocation`.
+    - On `rc ≠ 0` (null/bounds errors, failed `cpiPrivilegesValid`, nonzero `cpiHandler` return,
+      or `MAX_TX_DATA_ALLOC` overflow), `s'.cpiTrace = s.cpiTrace`. -/
+theorem sysInvokeSignedC_cpiTrace_spec
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState) (rc : UInt64)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s') :
+    let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      s.callerProgramId s.txDataAllocated
+    (rc = 0 → s'.cpiTrace = s.cpiTrace ++ [inv]) ∧
+    (rc ≠ 0 → s'.cpiTrace = s.cpiTrace) := by
+  unfold sysInvokeSignedC at hstep
+  split at hstep
+  · cases hstep; exact ⟨fun h => absurd h (by decide), fun _ => rfl⟩
+  · dsimp only at hstep
+    split at hstep
+    · cases hstep; exact ⟨fun h => absurd h (by decide), fun _ => rfl⟩
+    · split at hstep
+      · rename_i hrc
+        cases hstep
+        exact ⟨fun h0 => absurd (beq_iff_eq.mpr h0) (by simpa using hrc), fun _ => rfl⟩
+      · split at hstep
+        · cases hstep; exact ⟨fun h => absurd h (by decide), fun _ => rfl⟩
+        · cases hstep; exact ⟨fun _ => rfl, fun h => absurd rfl h⟩
 
 private def readLeU64Byte (v : UInt64) (off : UInt64) : UInt8 :=
   (v >>> (off * 8)).toUInt8
@@ -3271,6 +3498,9 @@ theorem test_sysInvokeSignedC_returnData_clearing_and_setting :
 @[inline] def memset (dst val len : UInt64) : SolanaM Unit := sysMemset dst val len
 @[inline] def sha256 (valsPtr valsLen resultPtr : UInt64) : SolanaM UInt64 := sysSha256 valsPtr valsLen resultPtr
 @[inline] def keccak256 (valsPtr valsLen resultPtr : UInt64) : SolanaM UInt64 := sysKeccak256 valsPtr valsLen resultPtr
+@[inline] def blake3 (valsPtr valsLen resultPtr : UInt64) : SolanaM UInt64 := sysBlake3 valsPtr valsLen resultPtr
+@[inline] def secp256k1Recover (hashPtr recoveryId sigPtr resultPtr : UInt64) : SolanaM UInt64 :=
+  sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr
 @[inline] def getClock (outPtr : UInt64) : SolanaM UInt64 := sysGetClock outPtr
 @[inline] def getRent (outPtr : Ptr) : SolanaM UInt64 := sysGetRent outPtr
 @[inline] def setReturnData (bytesPtr len : UInt64) : SolanaM Unit := sysSetReturnData bytesPtr len

@@ -714,4 +714,108 @@ theorem compiled_mulDiv64_roundtrip_le
     chained_mulDiv64_rounds_down a b d d b back s s' hSp hOk
   exact ⟨by rw [hEq]; exact floorMulDiv_roundtrip_le a.toNat b.toNat d.toNat hb hd, hStep, hFr, hSlot⟩
 
+/-! ### 7. Fixed-Point Saturation, Overflow Caps & Rounding-Direction Lemmas -/
+
+/-- Overflow-saturated ceiling multiply-divide `min (UInt64.size - 1) ⌈(a * b) / d⌉`. -/
+def mulDivCeilSatNat (a b d : Nat) : Nat :=
+  min (UInt64.size - 1) (ceilMulDiv a b d)
+
+theorem mulDivCeilSatNat_eq_min_mulDivCeilNat (a b d : Nat) :
+    mulDivCeilSatNat a b d = min (UInt64.size - 1) (mulDivCeilNat a b d) := by
+  unfold mulDivCeilSatNat ceilMulDiv ceilDiv mulDivCeilNat
+  cases d with
+  | zero => simp
+  | succ d' => rw [Nat.add_sub_assoc (Nat.succ_pos d')]
+
+theorem mulDivCeilSatNat_le_ceil (a b d : Nat) :
+    mulDivCeilSatNat a b d ≤ ceilMulDiv a b d :=
+  Nat.min_le_right _ _
+
+theorem mulDivCeilSatNat_le_u64Max (a b d : Nat) :
+    mulDivCeilSatNat a b d ≤ UInt64.size - 1 :=
+  Nat.min_le_left _ _
+
+/-- When `(a * b + d - 1) / d ≤ UInt64.size - 1`, `mulDivCeilSatNat` does not saturate
+    and equals `(a * b + d - 1) / d`. -/
+theorem mulDivCeilSatNat_exact_of_le {a b d : Nat}
+    (hLe : (a * b + d - 1) / d ≤ UInt64.size - 1) :
+    mulDivCeilSatNat a b d = (a * b + d - 1) / d := by
+  unfold mulDivCeilSatNat ceilMulDiv ceilDiv
+  exact Nat.min_eq_right hLe
+
+/-- If `a ≤ A`, `b ≤ B`, `0 < d`, and `A * B + (d - 1) ≤ (UInt64.size - 1) * d`,
+    then `⌈(a * b) / d⌉` cannot overflow `UInt64` and `mulDivCeilSatNat` is exact. -/
+theorem mulDivCeilSatNat_noSat_of_caps {a b A B d : Nat}
+    (ha : a ≤ A) (hb : b ≤ B) (hd : 0 < d)
+    (hCap : A * B + (d - 1) ≤ (UInt64.size - 1) * d) :
+    (a * b + d - 1) / d ≤ UInt64.size - 1 ∧
+    mulDivCeilSatNat a b d = (a * b + d - 1) / d := by
+  have hMul : a * b ≤ A * B := Nat.mul_le_mul ha hb
+  have hNum : a * b + d - 1 ≤ d * (UInt64.size - 1) := by
+    rw [Nat.mul_comm d (UInt64.size - 1)]
+    omega
+  have hLe : (a * b + d - 1) / d ≤ UInt64.size - 1 :=
+    Nat.div_le_of_le_mul hNum
+  exact ⟨hLe, mulDivCeilSatNat_exact_of_le hLe⟩
+
+/-- When `a * b ≤ (UInt64.size - 1) * d` and `0 < d`, `mulDivCeilSatNat` never saturates
+    and preserves the ceiling lower bound `a * b ≤ mulDivCeilSatNat a b d * d`. -/
+theorem mulDivCeilSatNat_mul_ge_of_le {a b d : Nat} (hd : 0 < d)
+    (hLe : a * b ≤ (UInt64.size - 1) * d) :
+    mulDivCeilSatNat a b d = (a * b + d - 1) / d ∧
+    a * b ≤ mulDivCeilSatNat a b d * d := by
+  have hU64 : 0 < UInt64.size := by decide
+  have hLt : a * b + d - 1 < UInt64.size * d := by
+    have hEq : UInt64.size * d = (UInt64.size - 1) * d + d := by
+      calc UInt64.size * d = ((UInt64.size - 1) + 1) * d := rfl
+        _ = (UInt64.size - 1) * d + d := by rw [Nat.add_mul, Nat.one_mul]
+    omega
+  have hDivLt : (a * b + d - 1) / d < UInt64.size :=
+    Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm d UInt64.size]; exact hLt)
+  have hExact := mulDivCeilSatNat_exact_of_le (Nat.le_pred_of_lt hDivLt)
+  exact ⟨hExact, by rw [hExact]; exact ceilMulDiv_mul_ge a b d hd⟩
+
+/-- Floor rounds strictly down against the exact rational product (deficit `< d`). -/
+theorem mulDiv_floor_le_exact (a b d : Nat) (hd : 0 < d) :
+    floorMulDiv a b d * d ≤ a * b ∧ a * b < (floorMulDiv a b d + 1) * d :=
+  floorMulDiv_exact_sandwich a b d hd
+
+/-- Ceil rounds strictly up against the exact rational product (excess `< d`). -/
+theorem exact_le_mulDiv_ceil (a b d : Nat) (hd : 0 < d) :
+    a * b ≤ ceilMulDiv a b d * d ∧ ceilMulDiv a b d * d < a * b + d :=
+  ceilMulDiv_exact_sandwich a b d hd
+
+/-- Ceil exceeds floor by at most 1 atom (`floor ≤ ceil ≤ floor + 1`). -/
+theorem mulDiv_ceil_sub_floor_le_one (a b d : Nat) (hd : 0 < d) :
+    floorMulDiv a b d ≤ ceilMulDiv a b d ∧ ceilMulDiv a b d ≤ floorMulDiv a b d + 1 :=
+  ceilMulDiv_sub_floorMulDiv_le_one a b d hd
+
+/-- Generic anti-dust bound for any positive basis denominator and positive fee rate:
+    `ceil(notional * feeBps / basis) ≥ 1`, round-trip fees `≥ 2`, and once `basis ≤ notional`,
+    `feeBps + spreadBps ≤ ceil(notional * feeBps / basis) + floor(notional * spreadBps / basis)`. -/
+theorem fee_plus_spread_ge_dust (notional feeBps spreadBps basis : Nat)
+    (hBasis : 0 < basis) (hNotPos : 0 < notional) (hFeePos : 0 < feeBps) :
+    let openFee := ceilMulDiv notional feeBps basis
+    let closeFee := ceilMulDiv notional feeBps basis
+    let spreadEdge := floorMulDiv notional spreadBps basis
+    1 ≤ openFee ∧
+    2 ≤ openFee + closeFee ∧
+    (basis ≤ notional → feeBps + spreadBps ≤ openFee + spreadEdge) := by
+  intro openFee closeFee spreadEdge
+  have hF1 : 1 ≤ openFee := ceilMulDiv_pos_of_pos notional feeBps basis hNotPos hFeePos hBasis
+  refine ⟨hF1, by omega, fun hNotGe => ?_⟩
+  have hFeeFloor : feeBps ≤ floorMulDiv notional feeBps basis := by
+    have hMul : feeBps * basis ≤ notional * feeBps := by
+      rw [Nat.mul_comm feeBps basis]
+      exact Nat.mul_le_mul_right feeBps hNotGe
+    exact (Nat.le_div_iff_mul_le hBasis).mpr hMul
+  have hFeeLe : feeBps ≤ openFee :=
+    Nat.le_trans hFeeFloor (floorMulDiv_le_ceilMulDiv notional feeBps basis hBasis)
+  have hSpreadLe : spreadBps ≤ spreadEdge := by
+    have hMul : spreadBps * basis ≤ notional * spreadBps := by
+      rw [Nat.mul_comm spreadBps basis]
+      exact Nat.mul_le_mul_right spreadBps hNotGe
+    exact (Nat.le_div_iff_mul_le hBasis).mpr hMul
+  omega
+
 end LeanSVM.Verify.MathSpecs

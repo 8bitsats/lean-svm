@@ -1,6 +1,7 @@
 import LeanSVM.Types
 import LeanSVM.Sha256
 import LeanSVM.Keccak256
+import LeanSVM.Blake3
 import LeanSVM.Shake256
 import LeanSVM.Falcon512
 import LeanSVM.FnDsa512

@@ -50,6 +50,9 @@ structure SvmMeta where
   txDataAllocated     : UInt64 := 0
   cpiHandler          : (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8) := defaultCpiHandler
   cpiReturnDataHandler : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8) := fun _ _ => none
+  cpiTrace            : List CpiInvocation := []
+  secp256k1RecoverHandler : ByteArray → UInt64 → ByteArray → Except UInt64 ByteArray :=
+    fun _ recoveryId _ => if recoveryId > 3 then .error 2 else .error 3
 
 def _root_.LeanSVM.SvmState.toMeta (s : SvmState) : SvmMeta where
   logs                := s.logs
@@ -66,6 +69,8 @@ def _root_.LeanSVM.SvmState.toMeta (s : SvmState) : SvmMeta where
   txDataAllocated     := s.txDataAllocated
   cpiHandler          := s.cpiHandler
   cpiReturnDataHandler := s.cpiReturnDataHandler
+  cpiTrace            := s.cpiTrace
+  secp256k1RecoverHandler := s.secp256k1RecoverHandler
 
 def _root_.LeanSVM.SvmState.ofMemMeta (mem : UInt64 → UInt8) (md : SvmMeta) : SvmState where
   mem                 := mem
@@ -83,6 +88,8 @@ def _root_.LeanSVM.SvmState.ofMemMeta (mem : UInt64 → UInt8) (md : SvmMeta) : 
   txDataAllocated     := md.txDataAllocated
   cpiHandler          := md.cpiHandler
   cpiReturnDataHandler := md.cpiReturnDataHandler
+  cpiTrace            := md.cpiTrace
+  secp256k1RecoverHandler := md.secp256k1RecoverHandler
 
 theorem _root_.LeanSVM.SvmState.ofMemMeta_toMeta (s : SvmState) :
     SvmState.ofMemMeta s.mem s.toMeta = s := by
@@ -135,6 +142,14 @@ def solanaSyscallSem : IRSyscallSem SvmMeta where
       | .err _ _  => none
     | "sol_keccak256" =>
       match sysKeccak256 args.1 args.2.1 args.2.2.1 s with
+      | .ok rc s' => some (rc, s'.mem, s'.toMeta)
+      | .err _ _  => none
+    | "sol_blake3" =>
+      match sysBlake3 args.1 args.2.1 args.2.2.1 s with
+      | .ok rc s' => some (rc, s'.mem, s'.toMeta)
+      | .err _ _  => none
+    | "sol_secp256k1_recover" =>
+      match sysSecp256k1Recover args.1 args.2.1 args.2.2.1 args.2.2.2.1 s with
       | .ok rc s' => some (rc, s'.mem, s'.toMeta)
       | .err _ _  => none
     | "sol_get_clock_sysvar" =>

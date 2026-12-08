@@ -620,6 +620,191 @@ theorem keccak256_succeeds (valsPtr valsLen resultPtr : UInt64) (s : SvmState)
   have h32 : (32 : UInt64).toNat = 32 := rfl
   omega
 
+theorem sysBlake3_ok_iff (valsPtr valsLen resultPtr rc : UInt64) (s s' : SvmState) :
+    sysBlake3 valsPtr valsLen resultPtr s = .ok rc s' ↔
+      resultPtr ≠ 0 ∧ (valsLen = 0 ∨ (valsPtr ≠ 0 ∧ valsPtr.toNat % 8 = 0)) ∧
+      valsLen ≤ 20000 ∧ rc = 0 ∧
+      s' = s.writeBytes resultPtr (Blake3.hash (s.readSliceVec valsPtr valsLen.toNat)) := by
+  unfold sysBlake3
+  split
+  · rename_i hBad
+    constructor
+    · intro h; cases h
+    · rintro ⟨hres, hvp, hlen, _, _⟩
+      have h1 : (resultPtr == 0) = false := beq_false_of_ne hres
+      have h2 : (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) = false := by
+        rcases hvp with hv0 | ⟨hpn, hmod⟩
+        · subst hv0; rfl
+        · simp [beq_false_of_ne hpn, hmod]
+      have h3 : decide (valsLen > 20000) = false :=
+        decide_eq_false (UInt64.not_lt.mpr hlen)
+      simp [h1, h2, h3] at hBad
+  · rename_i hNotBad
+    constructor
+    · intro h
+      cases h
+      have hF : (resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+          valsLen > 20000) = false := Bool.eq_false_iff.mpr hNotBad
+      simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, beq_eq_false_iff_ne,
+        bne_eq_false_iff_eq, decide_eq_false_iff_not] at hF
+      rcases hF with ⟨⟨hres, hvp⟩, hlen⟩
+      refine ⟨hres, ?_, UInt64.not_lt.mp hlen, rfl, rfl⟩
+      rcases hvp with hv0 | ⟨hpn, hmod⟩
+      · exact Or.inl hv0
+      · exact Or.inr ⟨hpn, hmod⟩
+    · rintro ⟨_, _, _, rfl, rfl⟩; rfl
+
+theorem blake3_ok_iff (valsPtr valsLen resultPtr rc : UInt64) (s s' : SvmState) :
+    blake3 valsPtr valsLen resultPtr s = .ok rc s' ↔
+      resultPtr ≠ 0 ∧ (valsLen = 0 ∨ (valsPtr ≠ 0 ∧ valsPtr.toNat % 8 = 0)) ∧
+      valsLen ≤ 20000 ∧ rc = 0 ∧
+      s' = s.writeBytes resultPtr (Blake3.hash (s.readSliceVec valsPtr valsLen.toNat)) :=
+  sysBlake3_ok_iff valsPtr valsLen resultPtr rc s s'
+
+theorem blake3_succeeds (valsPtr valsLen resultPtr : UInt64) (s : SvmState)
+    (hres : resultPtr ≠ 0) (hvp : valsLen = 0 ∨ (valsPtr ≠ 0 ∧ valsPtr.toNat % 8 = 0))
+    (hlen : valsLen ≤ 20000) (hnoWrap : resultPtr.toNat + 32 ≤ 2 ^ 64) :
+    let s' := s.writeBytes resultPtr (Blake3.hash (s.readSliceVec valsPtr valsLen.toNat))
+    blake3 valsPtr valsLen resultPtr s = .ok 0 s' ∧
+    s'.readBytes resultPtr 32 = Blake3.hash (s.readSliceVec valsPtr valsLen.toNat) ∧
+    ∀ x : UInt64, ¬ inSpan resultPtr 32 x → s'.mem x = s.mem x := by
+  rcases (sysBlake3_spec valsPtr valsLen resultPtr s).2 hres hvp hlen hnoWrap with
+    ⟨s', hok, hrb, hfr⟩
+  have hsEq : s' = s.writeBytes resultPtr (Blake3.hash (s.readSliceVec valsPtr valsLen.toNat)) :=
+    ((sysBlake3_ok_iff valsPtr valsLen resultPtr 0 s s').mp hok).2.2.2.2
+  subst hsEq
+  refine ⟨hok, hrb, fun x hx => hfr x ?_⟩
+  unfold inSpan at hx
+  have h32 : (32 : UInt64).toNat = 32 := rfl
+  omega
+
+theorem sysSecp256k1Recover_ok_iff (hashPtr recoveryId sigPtr resultPtr rc : UInt64)
+    (s s' : SvmState) :
+    sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr s = .ok rc s' ↔
+      resultPtr ≠ 0 ∧ hashPtr ≠ 0 ∧ sigPtr ≠ 0 ∧
+      ((recoveryId > 3 ∧ rc = 2 ∧ s' = s) ∨
+       (recoveryId ≤ 3 ∧
+        let hashBytes := ByteArray.mk (s.readBytes hashPtr 32).toArray
+        let sigBytes  := ByteArray.mk (s.readBytes sigPtr 64).toArray
+        match s.secp256k1RecoverHandler hashBytes recoveryId sigBytes with
+        | .ok pk =>
+          (pk.size = 64 ∧ rc = 0 ∧ s' = s.writeBytes resultPtr pk.data.toList) ∨
+          (pk.size ≠ 64 ∧ rc = 3 ∧ s' = s)
+        | .error code =>
+          rc = (if code == 1 || code == 2 || code == 3 then code else 3) ∧ s' = s)) := by
+  unfold sysSecp256k1Recover
+  by_cases hBad : (resultPtr == 0 || hashPtr == 0 || sigPtr == 0) = true
+  · simp only [hBad, ↓reduceIte]
+    simp only [Bool.or_eq_true, beq_iff_eq] at hBad
+    constructor
+    · intro h; cases h
+    · rintro ⟨hres, hh, hs, _⟩
+      rcases hBad with (rfl | rfl) | rfl <;> contradiction
+  · have hBadF : (resultPtr == 0 || hashPtr == 0 || sigPtr == 0) = false :=
+      Bool.eq_false_iff.mpr hBad
+    simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hBadF
+    rcases hBadF with ⟨⟨hres, hh⟩, hs⟩
+    have hBadBool : (resultPtr == 0 || hashPtr == 0 || sigPtr == 0) = false := by
+      simp [beq_false_of_ne hres, beq_false_of_ne hh, beq_false_of_ne hs]
+    rw [hBadBool]; simp only [Bool.false_eq_true, ↓reduceIte]
+    split
+    · rename_i hGt
+      have hNotLe : ¬ (recoveryId ≤ 3) := UInt64.not_le.mpr hGt
+      simp only [SvmStep.ok.injEq]
+      constructor
+      · rintro ⟨h1, h2⟩; exact ⟨hres, hh, hs, Or.inl ⟨hGt, h1.symm, h2.symm⟩⟩
+      · rintro ⟨_, _, _, ⟨_, rfl, rfl⟩ | ⟨hle, _⟩⟩
+        · exact ⟨rfl, rfl⟩
+        · exact absurd hle hNotLe
+    · rename_i hGt
+      have hLe : recoveryId ≤ 3 := UInt64.not_lt.mp hGt
+      cases hH : s.secp256k1RecoverHandler (ByteArray.mk (s.readBytes hashPtr 32).toArray)
+          recoveryId (ByteArray.mk (s.readBytes sigPtr 64).toArray) with
+      | ok pk =>
+        dsimp only
+        by_cases hSz : pk.size = 64
+        · have hSzT : (pk.size == 64) = true := beq_iff_eq.mpr hSz
+          simp only [hSzT, ↓reduceIte, SvmStep.ok.injEq]
+          constructor
+          · rintro ⟨h1, h2⟩
+            exact ⟨hres, hh, hs, Or.inr ⟨hLe, Or.inl ⟨hSz, h1.symm, h2.symm⟩⟩⟩
+          · rintro ⟨_, _, _, ⟨hgt, _⟩ | ⟨_, hm⟩⟩
+            · exact absurd hgt hGt
+            · rcases hm with ⟨_, rfl, rfl⟩ | ⟨hne, _⟩
+              · exact ⟨rfl, rfl⟩
+              · exact absurd hSz hne
+        · have hSzF : (pk.size == 64) = false := beq_false_of_ne hSz
+          simp only [hSzF, Bool.false_eq_true, ↓reduceIte, SvmStep.ok.injEq]
+          constructor
+          · rintro ⟨h1, h2⟩
+            exact ⟨hres, hh, hs, Or.inr ⟨hLe, Or.inr ⟨hSz, h1.symm, h2.symm⟩⟩⟩
+          · rintro ⟨_, _, _, ⟨hgt, _⟩ | ⟨_, hm⟩⟩
+            · exact absurd hgt hGt
+            · rcases hm with ⟨heq, _⟩ | ⟨_, rfl, rfl⟩
+              · exact absurd heq hSz
+              · exact ⟨rfl, rfl⟩
+      | error code =>
+        dsimp only
+        by_cases hC : (code == 1 || code == 2 || code == 3) = true
+        · simp only [hC, ↓reduceIte, SvmStep.ok.injEq]
+          constructor
+          · rintro ⟨h1, h2⟩
+            exact ⟨hres, hh, hs, Or.inr ⟨hLe, ⟨h1.symm, h2.symm⟩⟩⟩
+          · rintro ⟨_, _, _, ⟨hgt, _⟩ | ⟨_, hm⟩⟩
+            · exact absurd hgt hGt
+            · exact ⟨hm.1.symm, hm.2.symm⟩
+        · have hCF : (code == 1 || code == 2 || code == 3) = false := Bool.eq_false_iff.mpr hC
+          simp only [hCF, Bool.false_eq_true, ↓reduceIte, SvmStep.ok.injEq]
+          constructor
+          · rintro ⟨h1, h2⟩
+            exact ⟨hres, hh, hs, Or.inr ⟨hLe, ⟨h1.symm, h2.symm⟩⟩⟩
+          · rintro ⟨_, _, _, ⟨hgt, _⟩ | ⟨_, hm⟩⟩
+            · exact absurd hgt hGt
+            · exact ⟨hm.1.symm, hm.2.symm⟩
+
+theorem secp256k1Recover_ok_iff (hashPtr recoveryId sigPtr resultPtr rc : UInt64)
+    (s s' : SvmState) :
+    secp256k1Recover hashPtr recoveryId sigPtr resultPtr s = .ok rc s' ↔
+      resultPtr ≠ 0 ∧ hashPtr ≠ 0 ∧ sigPtr ≠ 0 ∧
+      ((recoveryId > 3 ∧ rc = 2 ∧ s' = s) ∨
+       (recoveryId ≤ 3 ∧
+        let hashBytes := ByteArray.mk (s.readBytes hashPtr 32).toArray
+        let sigBytes  := ByteArray.mk (s.readBytes sigPtr 64).toArray
+        match s.secp256k1RecoverHandler hashBytes recoveryId sigBytes with
+        | .ok pk =>
+          (pk.size = 64 ∧ rc = 0 ∧ s' = s.writeBytes resultPtr pk.data.toList) ∨
+          (pk.size ≠ 64 ∧ rc = 3 ∧ s' = s)
+        | .error code =>
+          rc = (if code == 1 || code == 2 || code == 3 then code else 3) ∧ s' = s)) :=
+  sysSecp256k1Recover_ok_iff hashPtr recoveryId sigPtr resultPtr rc s s'
+
+theorem secp256k1Recover_succeeds (hashPtr recoveryId sigPtr resultPtr : UInt64)
+    (s : SvmState) (pk : ByteArray)
+    (hres : resultPtr ≠ 0) (hh : hashPtr ≠ 0) (hs : sigPtr ≠ 0) (hrec : recoveryId ≤ 3)
+    (hHandler : s.secp256k1RecoverHandler
+      (ByteArray.mk (s.readBytes hashPtr 32).toArray) recoveryId
+      (ByteArray.mk (s.readBytes sigPtr 64).toArray) = .ok pk)
+    (hSz : pk.size = 64) (hnoWrap : resultPtr.toNat + 64 ≤ 2 ^ 64) :
+    let s' := s.writeBytes resultPtr pk.data.toList
+    secp256k1Recover hashPtr recoveryId sigPtr resultPtr s = .ok 0 s' ∧
+    s'.readBytes resultPtr 64 = pk.data.toList ∧
+    ∀ x : UInt64, ¬ inSpan resultPtr 64 x → s'.mem x = s.mem x := by
+  rcases (sysSecp256k1Recover_spec hashPtr recoveryId sigPtr resultPtr s).2.2 hres hh hs hrec |>.1
+      pk hHandler hSz hnoWrap with ⟨s', hok, hrb, hfr⟩
+  have hiff := (sysSecp256k1Recover_ok_iff hashPtr recoveryId sigPtr resultPtr 0 s s').mp hok
+  have hsEq : s' = s.writeBytes resultPtr pk.data.toList := by
+    rcases hiff.2.2.2 with ⟨hgt, _⟩ | ⟨_, hm⟩
+    · exact absurd hrec (UInt64.not_le.mpr hgt)
+    · dsimp only at hm; rw [hHandler] at hm
+      rcases hm with ⟨_, _, hs'⟩ | ⟨hne, _⟩
+      · exact hs'
+      · exact absurd hSz hne
+  subst hsEq
+  refine ⟨hok, hrb, fun x hx => hfr x ?_⟩
+  unfold inSpan at hx
+  have h64 : (64 : UInt64).toNat = 64 := rfl
+  omega
+
 theorem nextCursor_ok_iff (acc next : AccountView) (s s' : SvmState) :
     AccountView.nextCursor acc s = .ok next s' ↔
       s' = s ∧
@@ -1028,6 +1213,66 @@ theorem keccak256_spec (valsPtr valsLen resultPtr : UInt64) (s0 : SvmState) :
     rcases keccak256_succeeds valsPtr valsLen resultPtr s hres hvp hlen hnoWrap with
       ⟨hok, hrb, hfr⟩
     rw [hok]; exact ⟨rfl, rfl, hrb, hfr⟩
+
+@[spec]
+theorem blake3_spec (valsPtr valsLen resultPtr : UInt64) (s0 : SvmState) :
+    ⦃fun s => ⌜s = s0 ∧ resultPtr ≠ 0 ∧ (valsLen = 0 ∨ (valsPtr ≠ 0 ∧ valsPtr.toNat % 8 = 0)) ∧
+               valsLen ≤ 20000 ∧ resultPtr.toNat + 32 ≤ 2 ^ 64⌝⦄
+      blake3 valsPtr valsLen resultPtr
+    ⦃post⟨fun rc s => ⌜rc = 0 ∧
+                       s = s0.writeBytes resultPtr (Blake3.hash (s0.readSliceVec valsPtr valsLen.toNat)) ∧
+                       s.readBytes resultPtr 32 = Blake3.hash (s0.readSliceVec valsPtr valsLen.toNat) ∧
+                       ∀ x, ¬ inSpan resultPtr 32 x → s.mem x = s0.mem x⌝,
+          fun _ _ => ⌜False⌝⟩⦄ :=
+  (triple_iff ..).mpr fun s ⟨hs, hres, hvp, hlen, hnoWrap⟩ => by
+    subst hs
+    rcases blake3_succeeds valsPtr valsLen resultPtr s hres hvp hlen hnoWrap with
+      ⟨hok, hrb, hfr⟩
+    rw [hok]; exact ⟨rfl, rfl, hrb, hfr⟩
+
+@[spec]
+theorem secp256k1Recover_spec (hashPtr recoveryId sigPtr resultPtr : UInt64) (s0 : SvmState) :
+    ⦃fun s => ⌜s = s0 ∧ resultPtr ≠ 0 ∧ hashPtr ≠ 0 ∧ sigPtr ≠ 0 ∧
+               resultPtr.toNat + 64 ≤ 2 ^ 64⌝⦄
+      secp256k1Recover hashPtr recoveryId sigPtr resultPtr
+    ⦃post⟨fun rc s => ⌜(recoveryId > 3 ∧ rc = 2 ∧ s = s0) ∨
+                       (recoveryId ≤ 3 ∧
+                        let hashBytes := ByteArray.mk (s0.readBytes hashPtr 32).toArray
+                        let sigBytes  := ByteArray.mk (s0.readBytes sigPtr 64).toArray
+                        match s0.secp256k1RecoverHandler hashBytes recoveryId sigBytes with
+                        | .ok pk =>
+                          (pk.size = 64 ∧ rc = 0 ∧
+                           s = s0.writeBytes resultPtr pk.data.toList ∧
+                           s.readBytes resultPtr 64 = pk.data.toList ∧
+                           ∀ x, ¬ inSpan resultPtr 64 x → s.mem x = s0.mem x) ∨
+                          (pk.size ≠ 64 ∧ rc = 3 ∧ s = s0)
+                        | .error code =>
+                          rc = (if code == 1 || code == 2 || code == 3 then code else 3) ∧
+                          s = s0)⌝,
+          fun _ _ => ⌜False⌝⟩⦄ :=
+  (triple_iff ..).mpr fun s ⟨hs, hres, hh, hsig, hnw⟩ => by
+    subst hs
+    by_cases hgt : recoveryId > 3
+    · have hok := (sysSecp256k1Recover_spec hashPtr recoveryId sigPtr resultPtr s).2.1 hres hh hsig hgt
+      change secp256k1Recover hashPtr recoveryId sigPtr resultPtr s = .ok 2 s at hok
+      rw [hok]; exact Or.inl ⟨hgt, rfl, rfl⟩
+    · have hle : recoveryId ≤ 3 := UInt64.not_lt.mp hgt
+      cases hH : s.secp256k1RecoverHandler (ByteArray.mk (s.readBytes hashPtr 32).toArray)
+          recoveryId (ByteArray.mk (s.readBytes sigPtr 64).toArray) with
+      | ok pk =>
+        by_cases hsz : pk.size = 64
+        · rcases secp256k1Recover_succeeds hashPtr recoveryId sigPtr resultPtr s pk
+              hres hh hsig hle hH hsz hnw with ⟨hok, hrb, hfr⟩
+          rw [hok]; right; refine ⟨hle, ?_⟩; dsimp only; rw [hH]; exact Or.inl ⟨hsz, rfl, rfl, hrb, hfr⟩
+        · have hok : secp256k1Recover hashPtr recoveryId sigPtr resultPtr s = .ok 3 s :=
+            (secp256k1Recover_ok_iff hashPtr recoveryId sigPtr resultPtr 3 s s).mpr
+              ⟨hres, hh, hsig, Or.inr ⟨hle, by dsimp only; rw [hH]; exact Or.inr ⟨hsz, rfl, rfl⟩⟩⟩
+          rw [hok]; right; refine ⟨hle, ?_⟩; dsimp only; rw [hH]; exact Or.inr ⟨hsz, rfl, rfl⟩
+      | error code =>
+        have hok := (sysSecp256k1Recover_spec hashPtr recoveryId sigPtr resultPtr s).2.2
+          hres hh hsig hle |>.2 code hH
+        change secp256k1Recover hashPtr recoveryId sigPtr resultPtr s = _ at hok
+        rw [hok]; right; refine ⟨hle, ?_⟩; dsimp only; rw [hH]; exact ⟨rfl, rfl⟩
 
 @[spec]
 theorem nextCursor_spec (acc : AccountView) (s0 : SvmState) :
