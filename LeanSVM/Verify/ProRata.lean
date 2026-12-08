@@ -435,4 +435,241 @@ theorem activeLegs_winddown_bounded_termination {S : Type}
       (fun x hx hnx => hProg x hx (Nat.pos_of_ne_zero hnx)) s0 hInv0
   exact ⟨sN, hReach, hInvN, hGoal⟩
 
+/-! ### 5. Scaled Socialized-Loss / ADL Index Math -/
+
+theorem listSum_eq_sum (xs : List Nat) : listSum xs = xs.sum := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [listSum, List.sum_cons, ih]
+
+private theorem mulDivNat_exact_sandwich (a b d : Nat) (hd : 0 < d) :
+    mulDivNat a b d * d ≤ a * b ∧ a * b < (mulDivNat a b d + 1) * d := by
+  unfold mulDivNat
+  have hEq := Nat.div_add_mod (a * b) d; have hMod := Nat.mod_lt (a * b) hd
+  have hComm : (a * b) / d * d = d * ((a * b) / d) := Nat.mul_comm _ _
+  have hSucc : ((a * b) / d + 1) * d = d * ((a * b) / d) + d := by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]
+  omega
+
+private theorem mulDivCeilNat_exact_sandwich (a b d : Nat) (hd : 0 < d) :
+    a * b ≤ mulDivCeilNat a b d * d ∧ mulDivCeilNat a b d * d < a * b + d := by
+  unfold mulDivCeilNat
+  have hEq := Nat.div_add_mod (a * b + (d - 1)) d; have hMod := Nat.mod_lt (a * b + (d - 1)) hd
+  have hComm : (a * b + (d - 1)) / d * d = d * ((a * b + (d - 1)) / d) := Nat.mul_comm _ _
+  omega
+
+/-- Exact scale cancellation for `mulDivNat`: `⌊a * (b * k) / (d * k)⌋ = ⌊a * b / d⌋` (`k > 0`). -/
+theorem mulDivNat_mul_scale (a b d k : Nat) (hk : 0 < k) :
+    mulDivNat a (b * k) (d * k) = mulDivNat a b d := by
+  unfold mulDivNat; rw [← Nat.mul_assoc]; exact Nat.mul_div_mul_right (a * b) d hk
+
+/-- Exact scale cancellation for `mulDivCeilNat`: `⌈a * (b * k) / (d * k)⌉ = ⌈a * b / d⌉` (`d > 0, k > 0`). -/
+theorem mulDivCeilNat_mul_scale (a b d k : Nat) (hd : 0 < d) (hk : 0 < k) :
+    mulDivCeilNat a (b * k) (d * k) = mulDivCeilNat a b d := by
+  unfold mulDivCeilNat
+  have hab : 1 ≤ a * b + d := Nat.succ_le_of_lt (Nat.add_pos_right _ hd)
+  have hdk : 1 ≤ d * k := Nat.mul_pos hd hk
+  have hnum : a * (b * k) + (d * k - 1) = (a * b + d - 1) * k + (k - 1) := by
+    have h1 : a * (b * k) + d * k = (a * b + d) * k := by rw [← Nat.mul_assoc, Nat.add_mul]
+    have h2 : (a * b + d) * k = (a * b + d - 1) * k + k := by
+      calc (a * b + d) * k = ((a * b + d - 1) + 1) * k := by rw [Nat.sub_add_cancel hab]
+        _ = (a * b + d - 1) * k + k := by rw [Nat.add_mul, Nat.one_mul]
+    rw [← Nat.add_sub_assoc hdk, h1, h2]; omega
+  have hlt : ((a * b + d - 1) % d) * k + (k - 1) < d * k := by
+    have h2 : ((a * b + d - 1) % d + 1) * k ≤ d * k := Nat.mul_le_mul_right k (Nat.succ_le_of_lt (Nat.mod_lt _ hd))
+    rw [Nat.add_mul, Nat.one_mul] at h2; omega
+  have hq : d * ((a * b + d - 1) / d) + (a * b + d - 1) % d = a * b + d - 1 := Nat.div_add_mod _ _
+  have hnum2 : (a * b + d - 1) * k + (k - 1) =
+      d * k * ((a * b + d - 1) / d) + ((a * b + d - 1) % d * k + (k - 1)) := by
+    have h1 := congrArg (· * k) hq.symm
+    rw [Nat.add_mul, Nat.mul_assoc, Nat.mul_comm ((a * b + d - 1) / d) k, ← Nat.mul_assoc] at h1
+    rw [h1, Nat.add_assoc]
+  rw [hnum, hnum2]
+  have hlow : (a * b + d - 1) / d * (d * k) ≤
+      d * k * ((a * b + d - 1) / d) + ((a * b + d - 1) % d * k + (k - 1)) := by
+    rw [Nat.mul_comm _ (d * k)]; exact Nat.le_add_right _ _
+  have hhigh : d * k * ((a * b + d - 1) / d) + ((a * b + d - 1) % d * k + (k - 1)) <
+      ((a * b + d - 1) / d + 1) * (d * k) := by
+    rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm ((a * b + d - 1) / d) (d * k)]; exact Nat.add_lt_add_left hlt _
+  rw [show a * b + (d - 1) = a * b + d - 1 by omega]; exact Nat.div_eq_of_lt_le hlow hhigh
+
+theorem sum_mulDivNat_le (xs : List Nat) (c d : Nat) :
+    (xs.map (fun b => mulDivNat b c d)).sum * d ≤ xs.sum * c := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih => simp only [List.map_cons, List.sum_cons, Nat.add_mul]; exact Nat.add_le_add (mulDivNat_mul_le x c d) ih
+
+theorem sum_le_mulDivCeilNat (xs : List Nat) (c d : Nat) (hd : 0 < d) :
+    xs.sum * c ≤ (xs.map (fun b => mulDivCeilNat b c d)).sum * d := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih => simp only [List.map_cons, List.sum_cons, Nat.add_mul]; exact Nat.add_le_add (mulDivCeilNat_mul_ge x c d hd) ih
+
+/-- Scaled winner-side index delta: `⌊⌊oi * adlOne / rawB⌋ * (delta * scale) / adlOne⌋`. -/
+def payStepWinDelta (scale adlOne oi rawB delta : Nat) : Nat :=
+  mulDivNat (mulDivNat oi adlOne rawB) (delta * scale) adlOne
+
+/-- Scaled loser-side index delta: `⌈oi * (delta * scale) / rawB⌉`. -/
+def payStepLoseDelta (scale oi rawB delta : Nat) : Nat :=
+  mulDivCeilNat oi (delta * scale) rawB
+
+/-- Scaled winner-side index update `k + payStepWinDelta scale adlOne oi rawB delta`. -/
+def payStepWin (scale adlOne oi rawB delta k : Nat) : Nat :=
+  k + payStepWinDelta scale adlOne oi rawB delta
+
+/-- Scaled loser-side index update `k - payStepLoseDelta scale oi rawB delta`. -/
+def payStepLose (scale adlOne oi rawB delta k : Nat) : Nat :=
+  let _ := adlOne; k - payStepLoseDelta scale oi rawB delta
+
+theorem payStepWinDelta_unreduced (scale adlOne rawB delta : Nat) (hAdl : 0 < adlOne) (hRaw : 0 < rawB) :
+    payStepWinDelta scale adlOne rawB rawB delta = delta * scale := by
+  unfold payStepWinDelta mulDivNat; rw [Nat.mul_div_cancel_left adlOne hRaw, Nat.mul_div_cancel_left (delta * scale) hAdl]
+
+theorem payStepLoseDelta_unreduced (scale rawB delta : Nat) (hRaw : 0 < rawB) :
+    payStepLoseDelta scale rawB rawB delta = delta * scale := by
+  unfold payStepLoseDelta mulDivCeilNat
+  have h1 : (delta * scale) * rawB ≤ rawB * (delta * scale) + (rawB - 1) := by rw [Nat.mul_comm]; omega
+  have h2 : rawB * (delta * scale) + (rawB - 1) < (delta * scale + 1) * rawB := by
+    rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm (delta * scale) rawB]; omega
+  exact Nat.div_eq_of_lt_le h1 h2
+
+/-- **Unreduced-Side Exact Round-Trip & Payout Invariance (`payStep_unreduced_exact`)**:
+    When `oi = rawB > 0`, win/lose index deltas both equal `delta * scale`, the round-trip
+    returns `k0` identically, and scaled floor/ceil payouts cancel `scale`. -/
+theorem payStep_unreduced_exact (scale adlOne posScale rawB delta k0 : Nat)
+    (hScale : 0 < scale) (hAdl : 0 < adlOne) (hPos : 0 < posScale) (hRaw : 0 < rawB) :
+    let dkW := payStepWinDelta scale adlOne rawB rawB delta
+    let dkL := payStepLoseDelta scale rawB rawB delta
+    dkW = delta * scale ∧ dkL = delta * scale ∧
+    payStepLose scale adlOne rawB rawB delta (payStepWin scale adlOne rawB rawB delta k0) = k0 ∧
+    (dkL ≤ k0 → payStepWin scale adlOne rawB rawB delta (payStepLose scale adlOne rawB rawB delta k0) = k0) ∧
+    mulDivNat rawB (delta * scale) (posScale * scale) = mulDivNat rawB delta posScale ∧
+    mulDivCeilNat rawB (delta * scale) (posScale * scale) = mulDivCeilNat rawB delta posScale := by
+  have hW := payStepWinDelta_unreduced scale adlOne rawB delta hAdl hRaw
+  have hL := payStepLoseDelta_unreduced scale rawB delta hRaw
+  refine ⟨hW, hL, ?_, ?_, mulDivNat_mul_scale rawB delta posScale scale hScale,
+    mulDivCeilNat_mul_scale rawB delta posScale scale hPos hScale⟩
+  · unfold payStepLose payStepWin; rw [hW, hL, Nat.add_sub_cancel]
+  · intro hLe; rw [hL] at hLe; unfold payStepWin payStepLose; dsimp only; rw [hW, hL, Nat.sub_add_cancel hLe]
+
+/-- **Asymmetric Zero-Sum Solvency (`scaled_asymmetric_zero_sum`)**:
+    Across arbitrary winner/loser sides with `adlW * rawW ≤ adlOne * oiW`, `oiW ≤ oiL`, and
+    `0 < rawL`, aggregate winner credits never exceed loser debits in raw or scaled units. -/
+theorem scaled_asymmetric_zero_sum
+    (scale adlOne posScale oiW oiL rawW rawL adlW delta : Nat)
+    (hScale : 0 < scale) (hAdl : 0 < adlOne) (hPos : 0 < posScale)
+    (hAdlW : adlW * rawW ≤ adlOne * oiW) (hOiLe : oiW ≤ oiL) (hRawL : 0 < rawL) :
+    let deltaK := delta * scale; let dkW := mulDivNat adlW deltaK adlOne; let dkL := mulDivCeilNat oiL deltaK rawL
+    rawW * dkW ≤ oiW * deltaK ∧ oiL * deltaK ≤ rawL * dkL ∧ rawW * dkW ≤ rawL * dkL ∧
+    mulDivNat rawW dkW (posScale * scale) ≤ mulDivCeilNat rawL dkL (posScale * scale) ∧
+    ∀ (winLegs loseLegs : List Nat), winLegs.sum ≤ rawW → rawL ≤ loseLegs.sum →
+      (winLegs.map (fun b => mulDivNat b dkW (posScale * scale))).sum ≤
+      (loseLegs.map (fun b => mulDivCeilNat b dkL (posScale * scale))).sum := by
+  intro deltaK dkW dkL; have hDenPos : 0 < posScale * scale := Nat.mul_pos hPos hScale
+  have hWin : rawW * dkW ≤ oiW * deltaK := by
+    apply Nat.le_of_mul_le_mul_right _ hAdl
+    calc rawW * dkW * adlOne = rawW * (dkW * adlOne) := Nat.mul_assoc _ _ _
+      _ ≤ rawW * (adlW * deltaK) := Nat.mul_le_mul_left rawW (mulDivNat_mul_le adlW deltaK adlOne)
+      _ = (adlW * rawW) * deltaK := by rw [← Nat.mul_assoc, Nat.mul_comm rawW adlW]
+      _ ≤ (adlOne * oiW) * deltaK := Nat.mul_le_mul_right deltaK hAdlW
+      _ = oiW * deltaK * adlOne := by rw [Nat.mul_assoc, Nat.mul_comm adlOne (oiW * deltaK)]
+  have hLose : oiL * deltaK ≤ rawL * dkL := by rw [Nat.mul_comm rawL dkL]; exact mulDivCeilNat_mul_ge oiL deltaK rawL hRawL
+  have hZeroSum : rawW * dkW ≤ rawL * dkL := Nat.le_trans hWin (Nat.le_trans (Nat.mul_le_mul_right deltaK hOiLe) hLose)
+  have hList : ∀ (winLegs loseLegs : List Nat), winLegs.sum ≤ rawW → rawL ≤ loseLegs.sum →
+      (winLegs.map (fun b => mulDivNat b dkW (posScale * scale))).sum ≤
+      (loseLegs.map (fun b => mulDivCeilNat b dkL (posScale * scale))).sum := fun winLegs loseLegs hWS hLS => by
+    apply Nat.le_of_mul_le_mul_right _ hDenPos
+    calc (winLegs.map (fun b => mulDivNat b dkW (posScale * scale))).sum * (posScale * scale)
+        ≤ winLegs.sum * dkW := sum_mulDivNat_le winLegs dkW (posScale * scale)
+      _ ≤ rawW * dkW := Nat.mul_le_mul_right dkW hWS
+      _ ≤ rawL * dkL := hZeroSum
+      _ ≤ loseLegs.sum * dkL := Nat.mul_le_mul_right dkL hLS
+      _ ≤ (loseLegs.map (fun b => mulDivCeilNat b dkL (posScale * scale))).sum * (posScale * scale) :=
+          sum_le_mulDivCeilNat loseLegs dkL (posScale * scale) hDenPos
+  exact ⟨hWin, hLose, hZeroSum, by simpa using hList [rawW] [rawL] (by simp) (by simp), hList⟩
+
+/-- **Asymmetric Zero-Sum Solvency for `payStepWinDelta` / `payStepLoseDelta`**. -/
+theorem payStep_asymmetric_zero_sum
+    (scale adlOne posScale oiW oiL rawW rawL delta : Nat)
+    (hScale : 0 < scale) (hAdl : 0 < adlOne) (hPos : 0 < posScale)
+    (hOiLe : oiW ≤ oiL) (hRawL : 0 < rawL) :
+    let dkW := payStepWinDelta scale adlOne oiW rawW delta
+    let dkL := payStepLoseDelta scale oiL rawL delta
+    rawW * dkW ≤ rawL * dkL ∧
+    mulDivNat rawW dkW (posScale * scale) ≤ mulDivCeilNat rawL dkL (posScale * scale) ∧
+    ∀ (winLegs loseLegs : List Nat), winLegs.sum ≤ rawW → rawL ≤ loseLegs.sum →
+      (winLegs.map (fun b => mulDivNat b dkW (posScale * scale))).sum ≤
+      (loseLegs.map (fun b => mulDivCeilNat b dkL (posScale * scale))).sum := by
+  have hAdlW : mulDivNat oiW adlOne rawW * rawW ≤ adlOne * oiW := by rw [Nat.mul_comm adlOne oiW]; exact mulDivNat_mul_le oiW adlOne rawW
+  have h := scaled_asymmetric_zero_sum scale adlOne posScale oiW oiL rawW rawL (mulDivNat oiW adlOne rawW) delta hScale hAdl hPos hAdlW hOiLe hRawL
+  exact ⟨h.2.2.1, h.2.2.2.1, h.2.2.2.2⟩
+
+/-- **Reduced-Side Round-Trip Drift Bound (`payStep_reduced_roundtrip_drift_bound`)**:
+    For any `0 < rawB` and `0 < adlOne` (including `oi < rawB`), a round-trip satisfies
+    `dkW ≤ dkL`, `dkL - dkW ≤ (delta * scale) / adlOne + 2`, and `k0 - k2 ≤ (delta * scale) / adlOne + 2`
+    in both orders, with exact `k2 = k0` whenever `oi = rawB`. -/
+theorem payStep_reduced_roundtrip_drift_bound
+    (scale adlOne oi rawB delta k0 : Nat) (hRaw : 0 < rawB) (hAdl : 0 < adlOne) :
+    let deltaK := delta * scale; let dkW := payStepWinDelta scale adlOne oi rawB delta
+    let dkL := payStepLoseDelta scale oi rawB delta
+    let k2 := payStepLose scale adlOne oi rawB delta (payStepWin scale adlOne oi rawB delta k0)
+    dkW ≤ dkL ∧ (dkL - dkW) * adlOne < deltaK + 2 * adlOne ∧ dkL - dkW ≤ deltaK / adlOne + 2 ∧
+    k2 ≤ k0 ∧ (k0 - k2) * adlOne < deltaK + 2 * adlOne ∧ k0 - k2 ≤ deltaK / adlOne + 2 ∧
+    (dkL ≤ k0 → let k2' := payStepWin scale adlOne oi rawB delta (payStepLose scale adlOne oi rawB delta k0)
+      k2' ≤ k0 ∧ (k0 - k2') * adlOne < deltaK + 2 * adlOne ∧ k0 - k2' ≤ deltaK / adlOne + 2) ∧
+    (oi = rawB → k2 = k0) := by
+  intro deltaK dkW dkL k2; let adl := mulDivNat oi adlOne rawB
+  have hAdlLe : adl * rawB ≤ oi * adlOne := mulDivNat_mul_le oi adlOne rawB
+  have hAdlLt : oi * adlOne < (adl + 1) * rawB := (mulDivNat_exact_sandwich oi adlOne rawB hRaw).2
+  have hDkWSand := mulDivNat_exact_sandwich adl deltaK adlOne hAdl
+  have hDkLSand := mulDivCeilNat_exact_sandwich oi deltaK rawB hRaw
+  have hLe : dkW ≤ dkL := by
+    apply Nat.le_of_mul_le_mul_right _ (Nat.mul_pos hRaw hAdl)
+    calc dkW * (rawB * adlOne) = (dkW * adlOne) * rawB := by rw [Nat.mul_comm rawB adlOne, Nat.mul_assoc]
+      _ ≤ (adl * deltaK) * rawB := Nat.mul_le_mul_right rawB hDkWSand.1
+      _ = (adl * rawB) * deltaK := by rw [Nat.mul_assoc, Nat.mul_comm deltaK rawB, ← Nat.mul_assoc]
+      _ ≤ (oi * adlOne) * deltaK := Nat.mul_le_mul_right deltaK hAdlLe
+      _ = (oi * deltaK) * adlOne := by rw [Nat.mul_assoc, Nat.mul_comm adlOne deltaK, ← Nat.mul_assoc]
+      _ ≤ (dkL * rawB) * adlOne := Nat.mul_le_mul_right adlOne hDkLSand.1
+      _ = dkL * (rawB * adlOne) := Nat.mul_assoc _ _ _
+  have hStrict : (dkL - dkW) * adlOne < deltaK + 2 * adlOne := by
+    have h1 : dkL * rawB * adlOne < (oi * deltaK + rawB) * adlOne := Nat.mul_lt_mul_of_pos_right hDkLSand.2 hAdl
+    have h2 : (oi * deltaK) * adlOne = (oi * adlOne) * deltaK := by rw [Nat.mul_assoc, Nat.mul_comm deltaK adlOne, ← Nat.mul_assoc]
+    have h3 : (oi * adlOne) * deltaK ≤ ((adl + 1) * rawB) * deltaK := Nat.mul_le_mul_right deltaK (Nat.le_of_lt hAdlLt)
+    have h4 : ((adl + 1) * rawB) * deltaK = (adl * deltaK) * rawB + deltaK * rawB := by
+      rw [Nat.add_mul, Nat.one_mul, Nat.add_mul, Nat.mul_assoc adl rawB deltaK, Nat.mul_comm rawB deltaK, ← Nat.mul_assoc]
+    have h5 : (adl * deltaK) * rawB ≤ ((dkW + 1) * adlOne) * rawB := Nat.mul_le_mul_right rawB (Nat.le_of_lt hDkWSand.2)
+    have hBig : dkL * rawB * adlOne < (dkW * adlOne + deltaK + 2 * adlOne) * rawB := by
+      have hLHS : (oi * deltaK + rawB) * adlOne = (oi * deltaK) * adlOne + rawB * adlOne := Nat.add_mul _ _ _
+      have hRHS : (dkW * adlOne + deltaK + 2 * adlOne) * rawB = ((dkW + 1) * adlOne) * rawB + deltaK * rawB + rawB * adlOne := by
+        have h1a : (dkW + 1) * adlOne = dkW * adlOne + adlOne := by rw [Nat.add_mul, Nat.one_mul]
+        have h2a : (dkW * adlOne + deltaK + 2 * adlOne) * rawB = (dkW * adlOne + deltaK) * rawB + (2 * adlOne) * rawB := Nat.add_mul _ _ _
+        have h2b : (dkW * adlOne + deltaK) * rawB = (dkW * adlOne) * rawB + deltaK * rawB := Nat.add_mul _ _ _
+        have h2c : (2 * adlOne) * rawB = adlOne * rawB + adlOne * rawB := by rw [show 2 * adlOne = adlOne + adlOne by omega, Nat.add_mul]
+        have h2d : (dkW * adlOne + adlOne) * rawB = (dkW * adlOne) * rawB + adlOne * rawB := Nat.add_mul _ _ _
+        have h2e : adlOne * rawB = rawB * adlOne := Nat.mul_comm adlOne rawB
+        rw [h1a, h2a, h2b, h2c, h2d, h2e]; omega
+      omega
+    have hMul : (dkL - dkW) * adlOne * rawB < (deltaK + 2 * adlOne) * rawB := by
+      have hSub : (dkL - dkW) * adlOne * rawB + dkW * adlOne * rawB = dkL * rawB * adlOne := by
+        rw [← Nat.add_mul, ← Nat.add_mul, Nat.sub_add_cancel hLe, Nat.mul_assoc dkL adlOne rawB, Nat.mul_comm adlOne rawB, ← Nat.mul_assoc]
+      have hR : (deltaK + 2 * adlOne) * rawB + dkW * adlOne * rawB = (dkW * adlOne + deltaK + 2 * adlOne) * rawB := by
+        rw [← Nat.add_mul, show deltaK + 2 * adlOne + dkW * adlOne = dkW * adlOne + deltaK + 2 * adlOne by omega]
+      omega
+    exact Nat.lt_of_mul_lt_mul_right hMul
+  have hBound : dkL - dkW ≤ deltaK / adlOne + 2 := by
+    have hDivMod := Nat.div_add_mod deltaK adlOne; have hModLt := Nat.mod_lt deltaK hAdl
+    have hLtMul : (dkL - dkW) * adlOne < (deltaK / adlOne + 3) * adlOne := by
+      have : (deltaK / adlOne + 3) * adlOne = adlOne * (deltaK / adlOne) + 3 * adlOne := by rw [Nat.add_mul, Nat.mul_comm _ adlOne]
+      omega
+    have := Nat.lt_of_mul_lt_mul_right hLtMul; omega
+  have hk2Le : k2 ≤ k0 := by dsimp only [k2, payStepLose, payStepWin]; omega
+  have hDiffLe : k0 - k2 ≤ dkL - dkW := by dsimp only [k2, payStepLose, payStepWin]; omega
+  refine ⟨hLe, hStrict, hBound, hk2Le, Nat.lt_of_le_of_lt (Nat.mul_le_mul_right adlOne hDiffLe) hStrict, Nat.le_trans hDiffLe hBound, ?_, ?_⟩
+  · intro hDkLe; dsimp only [payStepWin, payStepLose]
+    have h1 : k0 - dkL + dkW ≤ k0 := by omega
+    have h2 : k0 - (k0 - dkL + dkW) = dkL - dkW := by omega
+    exact ⟨h1, by rw [h2]; exact hStrict, by rw [h2]; exact hBound⟩
+  · intro hEq; subst hEq; dsimp only [k2, payStepLose, payStepWin]
+    rw [payStepWinDelta_unreduced scale adlOne oi delta hAdl hRaw, payStepLoseDelta_unreduced scale oi delta hRaw, Nat.add_sub_cancel]
+
 end LeanSVM.Verify
