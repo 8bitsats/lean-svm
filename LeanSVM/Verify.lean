@@ -20,6 +20,7 @@ import LeanSVM.Verify.SplTokenSpecs
 import LeanSVM.Verify.ChainLiveness
 import LeanSVM.Verify.HandlerFootprint
 import LeanSVM.Verify.ProgramTrace
+import LeanSVM.Verify.CalleeLinkResolve
 import LeanSVM.Verify.CalleeLink
 import LeanSVM.Verify.ChainLegSum
 import LeanSVM.Verify.WaterfallAlgebra
