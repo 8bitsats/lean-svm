@@ -172,7 +172,7 @@ A zero-heap, on-chain verifier for **Falcon-512** (NIST round-3 format, the same
 
 | Piece | What it is |
 |---|---|
-| `LeanSVM/Shake256.lean` | FIPS 202 SHAKE256 on `Keccak256.permute` (domain `0x1F`, multi-block squeeze), with kernel-checked FIPS 202 vectors. |
+| `LeanSVM/Shake256.lean` | lean-svm's FIPS 202 SHAKE-256 (domain `0x1F`, multi-block squeeze, kernel-checked NIST vectors). `HashToPoint` reads it block by block: `Shake256.absorb`, then `Shake256.rateBytes` with `Keccak256.permute` between blocks. |
 | `LeanSVM/Falcon512.lean` | Pure verifier: public-key decoding, compressed and padded `s₂` decoding (rejects `-0`, \|s₂ᵢ\| > 2047, nonzero padding and trailing bytes), `HashToPoint`, and the norm bound `‖s₁‖² + ‖s₂‖² ≤ 34034726`. `verifySpec` uses the schoolbook negacyclic product (the definition *is* the spec); `verify` uses an NTT with `ψ = 10302`. |
 | `Examples/Falcon512Verify.lean` | On-chain program. Account 0 holds the 897-byte public key; account 1 is a program-owned scratch account (27,904 bytes); instruction data is `sigLen:u16 ‖ sig ‖ msg`. It succeeds iff the signature verifies, and otherwise fails with custom errors 1–7. Twiddle tables are computed in-program, so no table is trusted. Builds with `--certify` (lowering, optimisation and refinement all CERTIFIED, 0 unverified peephole rewrites). |
 | `tests/falcon512/` | 50 vectors: the **12 official round-3 reference KATs** (Falcon-512, padded and compressed), 13 tampered variants, and 13 synthetic multi-block and exact-norm-bound vectors. `falcon-vectors` checks `verify = verifySpec = expected`, NTT against schoolbook, and SHAKE256 and `HashToPoint` against `hashlib`. |
