@@ -101,7 +101,7 @@ def initState : State :=
     a03 := 0, a13 := 0, a23 := 0, a33 := 0, a43 := 0,
     a04 := 0, a14 := 0, a24 := 0, a34 := 0, a44 := 0 }
 
-private def forceNat {α : Type} (x : Nat) (k : Nat → α) : α :=
+def forceNat {α : Type} (x : Nat) (k : Nat → α) : α :=
   match x with
   | 0 => k 0
   | n + 1 => k (n + 1)
@@ -115,7 +115,7 @@ private def forceNat5 {α : Type} (x0 x1 x2 x3 x4 : Nat)
   forceNat x4 fun v4 =>
     k v0 v1 v2 v3 v4
 
-private def forceState {α : Type} (st : State) (k : State → α) : α :=
+def forceState {α : Type} (st : State) (k : State → α) : α :=
   match st with
   | ⟨a00, a10, a20, a30, a40,
      a01, a11, a21, a31, a41,
@@ -288,7 +288,7 @@ theorem hash_length (msg : List UInt8) : (hash msg).length = 32 := by
   rfl
 
 /-- Tail-recursive helper to construct `List.replicate n b` in minimal kernel recursion depth. -/
-private def repeatByte (n : Nat) (b : UInt8) : List UInt8 :=
+def repeatByte (n : Nat) (b : UInt8) : List UInt8 :=
   go n []
 where
   go : Nat → List UInt8 → List UInt8
@@ -302,13 +302,13 @@ private theorem repeatByte_go_eq (b : UInt8) :
     simp only [repeatByte.go, repeatByte_go_eq b k (b :: acc), List.replicate_succ']
     simp [List.append_assoc]
 
-private theorem repeatByte_eq_replicate (n : Nat) (b : UInt8) :
+theorem repeatByte_eq_replicate (n : Nat) (b : UInt8) :
     repeatByte n b = List.replicate n b := by
   unfold repeatByte
   rw [repeatByte_go_eq, List.append_nil]
 
 /-- Tail-recursive helper to construct `(List.range n).map UInt8.ofNat` in minimal kernel depth. -/
-private def seqBytes (n : Nat) : List UInt8 :=
+def seqBytes (n : Nat) : List UInt8 :=
   go n []
 where
   go : Nat → List UInt8 → List UInt8
@@ -323,7 +323,7 @@ private theorem seqBytes_go_eq :
       List.map_append, List.map_cons, List.map_nil, List.append_assoc, List.cons_append,
       List.nil_append]
 
-private theorem seqBytes_eq_range (n : Nat) :
+theorem seqBytes_eq_range (n : Nat) :
     seqBytes n = (List.range n).map UInt8.ofNat := by
   unfold seqBytes
   rw [seqBytes_go_eq, List.append_nil]
