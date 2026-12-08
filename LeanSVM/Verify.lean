@@ -23,3 +23,4 @@ import LeanSVM.Verify.ProgramTrace
 import LeanSVM.Verify.CalleeLink
 import LeanSVM.Verify.ChainLegSum
 import LeanSVM.Verify.WaterfallAlgebra
+import LeanSVM.Verify.Harness
