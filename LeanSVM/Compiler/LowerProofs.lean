@@ -1084,6 +1084,215 @@ theorem lowerBinScalar_lean_widths_exact :
       (evalBinOp .mul64 a.toUInt64 b.toUInt64 &&& 0xFF) = (a * b).toUInt64) :=
   ⟨evalBinOp_u64_exact, evalBinOp_u32_exact, masked_u16_ops_exact, masked_u8_ops_exact⟩
 
+private theorem masked_u16_shifts_exact (a b : UInt16) :
+    (evalBinOp .lsh64 a.toUInt64 (evalBinOp .and64 b.toUInt64 15) &&& 0xFFFF) = (a <<< b).toUInt64 ∧
+    evalBinOp .rsh64 (evalBinOp .and64 a.toUInt64 0xFFFF) (evalBinOp .and64 b.toUInt64 15) = (a >>> b).toUInt64 := by
+  have ha := a.toNat_lt; have hb := b.toNat_lt
+  have hAnd15 : (b.toUInt64 &&& 15).toNat = b.toNat % 16 := by
+    rw [UInt64.toNat_and, UInt16.toNat_toUInt64]
+    exact Nat.and_two_pow_sub_one_eq_mod b.toNat 4
+  have hAnd15_lt : (b.toUInt64 &&& 15).toNat < 64 := by rw [hAnd15]; omega
+  have hMask16 : ∀ x : UInt64, (x &&& 0xFFFF).toNat = x.toNat % 65536 := fun x => by
+    rw [UInt64.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod x.toNat 16
+  have hAnd63 : ((b.toUInt64 &&& 15) &&& 63) = (b.toUInt64 &&& 15) := by
+    apply UInt64.toNat_inj.mp
+    rw [u64_and63_eq_mod64_lp, UInt64.toNat_mod, show (64 : UInt64).toNat = 64 from rfl,
+        Nat.mod_eq_of_lt hAnd15_lt]
+  refine ⟨?_, ?_⟩
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte, hAnd63]
+    apply UInt64.toNat_inj.mp
+    rw [hMask16, UInt64.toNat_shiftLeft, UInt16.toNat_toUInt64, hAnd15,
+        Nat.mod_eq_of_lt (show b.toNat % 16 < 64 by omega),
+        UInt16.toNat_toUInt64, UInt16.toNat_shiftLeft]
+    change (a.toNat <<< (b.toNat % 16)) % 2 ^ 64 % 65536 = (a.toNat <<< (b.toNat % 16)) % 65536
+    exact Nat.mod_mod_of_dvd _ (by decide)
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte, hAnd63]
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_shiftRight, hMask16, UInt16.toNat_toUInt64, hAnd15,
+        Nat.mod_eq_of_lt (show b.toNat % 16 < 64 by omega),
+        UInt16.toNat_toUInt64, UInt16.toNat_shiftRight, Nat.mod_eq_of_lt ha]
+
+private theorem masked_u8_shifts_exact (a b : UInt8) :
+    (evalBinOp .lsh64 a.toUInt64 (evalBinOp .and64 b.toUInt64 7) &&& 0xFF) = (a <<< b).toUInt64 ∧
+    evalBinOp .rsh64 (evalBinOp .and64 a.toUInt64 0xFF) (evalBinOp .and64 b.toUInt64 7) = (a >>> b).toUInt64 := by
+  have ha := a.toNat_lt; have hb := b.toNat_lt
+  have hAnd7 : (b.toUInt64 &&& 7).toNat = b.toNat % 8 := by
+    rw [UInt64.toNat_and, UInt8.toNat_toUInt64]
+    exact Nat.and_two_pow_sub_one_eq_mod b.toNat 3
+  have hAnd7_lt : (b.toUInt64 &&& 7).toNat < 64 := by rw [hAnd7]; omega
+  have hMask8 : ∀ x : UInt64, (x &&& 0xFF).toNat = x.toNat % 256 := fun x => by
+    rw [UInt64.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod x.toNat 8
+  have hAnd63 : ((b.toUInt64 &&& 7) &&& 63) = (b.toUInt64 &&& 7) := by
+    apply UInt64.toNat_inj.mp
+    rw [u64_and63_eq_mod64_lp, UInt64.toNat_mod, show (64 : UInt64).toNat = 64 from rfl,
+        Nat.mod_eq_of_lt hAnd7_lt]
+  refine ⟨?_, ?_⟩
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte, hAnd63]
+    apply UInt64.toNat_inj.mp
+    rw [hMask8, UInt64.toNat_shiftLeft, UInt8.toNat_toUInt64, hAnd7,
+        Nat.mod_eq_of_lt (show b.toNat % 8 < 64 by omega),
+        UInt8.toNat_toUInt64, UInt8.toNat_shiftLeft]
+    change (a.toNat <<< (b.toNat % 8)) % 2 ^ 64 % 256 = (a.toNat <<< (b.toNat % 8)) % 256
+    exact Nat.mod_mod_of_dvd _ (by decide)
+  · simp only [evalBinOp, BinOp.is32, BinOp.toAluOp, evalAlu64, Bool.false_eq_true, ↓reduceIte, hAnd63]
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_shiftRight, hMask8, UInt8.toNat_toUInt64, hAnd7,
+        Nat.mod_eq_of_lt (show b.toNat % 8 < 64 by omega),
+        UInt8.toNat_toUInt64, UInt8.toNat_shiftRight, Nat.mod_eq_of_lt ha]
+
+/-- **THEOREM (`lowerMaskedShift_sound`)**:
+    Directly on production `Lower.lowerMaskedShift`:
+    Emits a 5-statement `SbfIR` sequence computing the exact masked shift
+    `(a <<< (b &&& shiftMask)) &&& valMask` (left) or `(a &&& valMask) >>> (b &&& shiftMask)` (right),
+    preserving every prior `v < lst.nextVReg` and ALL memory! -/
+theorem lowerMaskedShift_sound (isLeft : Bool) (shiftMask valMask : UInt64) (ra rb : VReg)
+    (lst : LowerState) (hWF : LowerStateWF lst) (st : IRState)
+    (hra : ra < lst.nextVReg) (hrb : rb < lst.nextVReg) :
+    ∃ (resReg : VReg) (lst' : LowerState) (emitted : List Stmt) (st' : IRState),
+      lowerMaskedShift isLeft shiftMask valMask (.reg ra) (.reg rb) lst = .ok (.reg resReg, lst') ∧
+      lst'.blocks[lst.curBlock]!.stmts.toList = lst.blocks[lst.curBlock]!.stmts.toList ++ emitted ∧
+      evalIRStmts emitted st = some st' ∧
+      st'.vregs resReg =
+        (if isLeft then
+          evalBinOp .lsh64 (st.vregs ra) (evalBinOp .and64 (st.vregs rb) shiftMask) &&& valMask
+         else
+          evalBinOp .rsh64 (evalBinOp .and64 (st.vregs ra) valMask) (evalBinOp .and64 (st.vregs rb) shiftMask)) ∧
+      (∀ v, v < lst.nextVReg → st'.vregs v = st.vregs v) ∧
+      st'.mem = st.mem := by
+  have hCurLt : lst.curBlock < lst.blocks.size := hWF.cur_lt
+  let sm := lst.nextVReg
+  let bMasked := lst.nextVReg + 1
+  let r2 := lst.nextVReg + 2
+  let r3 := lst.nextVReg + 3
+  let dst := lst.nextVReg + 4
+  have hRbSm : rb ≠ sm := Nat.ne_of_lt hrb
+  have hRaSm : ra ≠ sm := Nat.ne_of_lt hra
+  have hRaBm : ra ≠ bMasked := Nat.ne_of_lt (Nat.lt_trans hra (Nat.lt_succ_self _))
+  have hRaR2 : ra ≠ r2 := Nat.ne_of_lt (Nat.lt_trans hra (by change lst.nextVReg < lst.nextVReg + 2; omega))
+  have hBmR2 : bMasked ≠ r2 := by change lst.nextVReg + 1 ≠ lst.nextVReg + 2; omega
+  have hBmR3 : bMasked ≠ r3 := by change lst.nextVReg + 1 ≠ lst.nextVReg + 3; omega
+  have hR2R3 : r2 ≠ r3 := by change lst.nextVReg + 2 ≠ lst.nextVReg + 3; omega
+  let b0 := lst.blocks[lst.curBlock]!
+  let blks1 := lst.blocks.set! lst.curBlock { b0 with stmts := b0.stmts.push (.constImm sm shiftMask) }
+  let blks2 := blks1.set! lst.curBlock { blks1[lst.curBlock]! with stmts := blks1[lst.curBlock]!.stmts.push (.binOp .and64 bMasked rb sm) }
+  have hGet1 : blks1[lst.curBlock]! = { b0 with stmts := b0.stmts.push (.constImm sm shiftMask) } := by
+    simp [blks1, hCurLt]
+  have hSz1 : lst.curBlock < blks1.size := by simp [blks1, hCurLt]
+  have hGet2 : blks2[lst.curBlock]! =
+      { b0 with stmts := (b0.stmts.push (.constImm sm shiftMask)).push (.binOp .and64 bMasked rb sm) } := by
+    have hSet2 : (blks1.set! lst.curBlock { blks1[lst.curBlock]! with stmts := blks1[lst.curBlock]!.stmts.push (.binOp .and64 bMasked rb sm) })[lst.curBlock]! =
+        { blks1[lst.curBlock]! with stmts := blks1[lst.curBlock]!.stmts.push (.binOp .and64 bMasked rb sm) } := by
+      simp [hSz1]
+    change (blks1.set! lst.curBlock _)[lst.curBlock]! = _
+    rw [hSet2, hGet1]
+  have hSz2 : lst.curBlock < blks2.size := by simp [blks2, hSz1]
+  cases isLeft with
+  | true =>
+    let blks3 := blks2.set! lst.curBlock { blks2[lst.curBlock]! with stmts := blks2[lst.curBlock]!.stmts.push (.binOp .lsh64 r2 ra bMasked) }
+    let blks4 := blks3.set! lst.curBlock { blks3[lst.curBlock]! with stmts := blks3[lst.curBlock]!.stmts.push (.constImm r3 valMask) }
+    let blks5 := blks4.set! lst.curBlock { blks4[lst.curBlock]! with stmts := blks4[lst.curBlock]!.stmts.push (.binOp .and64 dst r2 r3) }
+    let lst' : LowerState := { lst with nextVReg := lst.nextVReg + 5, blocks := blks5 }
+    let st1 := st.setVReg sm shiftMask
+    let st2 := st1.setVReg bMasked (evalBinOp .and64 (st1.vregs rb) (st1.vregs sm))
+    let st3 := st2.setVReg r2 (evalBinOp .lsh64 (st2.vregs ra) (st2.vregs bMasked))
+    let st4 := st3.setVReg r3 valMask
+    let st5 := st4.setVReg dst (evalBinOp .and64 (st4.vregs r2) (st4.vregs r3))
+    refine ⟨dst, lst',
+      [.constImm sm shiftMask, .binOp .and64 bMasked rb sm,
+       .binOp .lsh64 r2 ra bMasked, .constImm r3 valMask, .binOp .and64 dst r2 r3],
+      st5, ?_, ?_, ?_, ?_, ?_, rfl⟩
+    · rfl
+    · have hGet3 : blks3[lst.curBlock]! = { b0 with stmts := ((b0.stmts.push (.constImm sm shiftMask)).push (.binOp .and64 bMasked rb sm)).push (.binOp .lsh64 r2 ra bMasked) } := by
+        have hS : (blks2.set! lst.curBlock { blks2[lst.curBlock]! with stmts := blks2[lst.curBlock]!.stmts.push (.binOp .lsh64 r2 ra bMasked) })[lst.curBlock]! =
+            { blks2[lst.curBlock]! with stmts := blks2[lst.curBlock]!.stmts.push (.binOp .lsh64 r2 ra bMasked) } := by simp [hSz2]
+        change (blks2.set! lst.curBlock _)[lst.curBlock]! = _; rw [hS, hGet2]
+      have hSz3 : lst.curBlock < blks3.size := by simp [blks3, hSz2]
+      have hGet4 : blks4[lst.curBlock]! = { b0 with stmts := (((b0.stmts.push (.constImm sm shiftMask)).push (.binOp .and64 bMasked rb sm)).push (.binOp .lsh64 r2 ra bMasked)).push (.constImm r3 valMask) } := by
+        have hS : (blks3.set! lst.curBlock { blks3[lst.curBlock]! with stmts := blks3[lst.curBlock]!.stmts.push (.constImm r3 valMask) })[lst.curBlock]! =
+            { blks3[lst.curBlock]! with stmts := blks3[lst.curBlock]!.stmts.push (.constImm r3 valMask) } := by simp [hSz3]
+        change (blks3.set! lst.curBlock _)[lst.curBlock]! = _; rw [hS, hGet3]
+      have hSz4 : lst.curBlock < blks4.size := by simp [blks4, hSz3]
+      have hGet5 : blks5[lst.curBlock]! = { b0 with stmts := ((((b0.stmts.push (.constImm sm shiftMask)).push (.binOp .and64 bMasked rb sm)).push (.binOp .lsh64 r2 ra bMasked)).push (.constImm r3 valMask)).push (.binOp .and64 dst r2 r3) } := by
+        have hS : (blks4.set! lst.curBlock { blks4[lst.curBlock]! with stmts := blks4[lst.curBlock]!.stmts.push (.binOp .and64 dst r2 r3) })[lst.curBlock]! =
+            { blks4[lst.curBlock]! with stmts := blks4[lst.curBlock]!.stmts.push (.binOp .and64 dst r2 r3) } := by simp [hSz4]
+        change (blks4.set! lst.curBlock _)[lst.curBlock]! = _; rw [hS, hGet4]
+      simp [lst', hGet5, b0, Array.toList_push, List.append_assoc]
+    · simp only [evalIRStmts_cons, evalIRStmts_nil, evalIRStmt]
+      rfl
+    · simp only [↓reduceIte]
+      simp only [st5, st4, st3, st2, st1, IRState.setVReg_same,
+        IRState.setVReg_ne _ r3 r2 _ hR2R3,
+        IRState.setVReg_ne _ bMasked ra _ hRaBm,
+        IRState.setVReg_ne _ sm ra _ hRaSm,
+        IRState.setVReg_ne _ sm rb _ hRbSm]
+      rfl
+    · intro v hv
+      have hv1 : v ≠ dst := by dsimp [dst]; omega
+      have hv2 : v ≠ r3 := by dsimp [r3]; omega
+      have hv3 : v ≠ r2 := by dsimp [r2]; omega
+      have hv4 : v ≠ bMasked := by dsimp [bMasked]; omega
+      have hv5 : v ≠ sm := Nat.ne_of_lt hv
+      simp [st5, st4, st3, st2, st1, hv1, hv2, hv3, hv4, hv5]
+  | false =>
+    let blks3 := blks2.set! lst.curBlock { blks2[lst.curBlock]! with stmts := blks2[lst.curBlock]!.stmts.push (.constImm r2 valMask) }
+    let blks4 := blks3.set! lst.curBlock { blks3[lst.curBlock]! with stmts := blks3[lst.curBlock]!.stmts.push (.binOp .and64 r3 ra r2) }
+    let blks5 := blks4.set! lst.curBlock { blks4[lst.curBlock]! with stmts := blks4[lst.curBlock]!.stmts.push (.binOp .rsh64 dst r3 bMasked) }
+    let lst' : LowerState := { lst with nextVReg := lst.nextVReg + 5, blocks := blks5 }
+    let st1 := st.setVReg sm shiftMask
+    let st2 := st1.setVReg bMasked (evalBinOp .and64 (st1.vregs rb) (st1.vregs sm))
+    let st3 := st2.setVReg r2 valMask
+    let st4 := st3.setVReg r3 (evalBinOp .and64 (st3.vregs ra) (st3.vregs r2))
+    let st5 := st4.setVReg dst (evalBinOp .rsh64 (st4.vregs r3) (st4.vregs bMasked))
+    refine ⟨dst, lst',
+      [.constImm sm shiftMask, .binOp .and64 bMasked rb sm,
+       .constImm r2 valMask, .binOp .and64 r3 ra r2, .binOp .rsh64 dst r3 bMasked],
+      st5, ?_, ?_, ?_, ?_, ?_, rfl⟩
+    · rfl
+    · have hGet3 : blks3[lst.curBlock]! = { b0 with stmts := ((b0.stmts.push (.constImm sm shiftMask)).push (.binOp .and64 bMasked rb sm)).push (.constImm r2 valMask) } := by
+        have hS : (blks2.set! lst.curBlock { blks2[lst.curBlock]! with stmts := blks2[lst.curBlock]!.stmts.push (.constImm r2 valMask) })[lst.curBlock]! =
+            { blks2[lst.curBlock]! with stmts := blks2[lst.curBlock]!.stmts.push (.constImm r2 valMask) } := by simp [hSz2]
+        change (blks2.set! lst.curBlock _)[lst.curBlock]! = _; rw [hS, hGet2]
+      have hSz3 : lst.curBlock < blks3.size := by simp [blks3, hSz2]
+      have hGet4 : blks4[lst.curBlock]! = { b0 with stmts := (((b0.stmts.push (.constImm sm shiftMask)).push (.binOp .and64 bMasked rb sm)).push (.constImm r2 valMask)).push (.binOp .and64 r3 ra r2) } := by
+        have hS : (blks3.set! lst.curBlock { blks3[lst.curBlock]! with stmts := blks3[lst.curBlock]!.stmts.push (.binOp .and64 r3 ra r2) })[lst.curBlock]! =
+            { blks3[lst.curBlock]! with stmts := blks3[lst.curBlock]!.stmts.push (.binOp .and64 r3 ra r2) } := by simp [hSz3]
+        change (blks3.set! lst.curBlock _)[lst.curBlock]! = _; rw [hS, hGet3]
+      have hSz4 : lst.curBlock < blks4.size := by simp [blks4, hSz3]
+      have hGet5 : blks5[lst.curBlock]! = { b0 with stmts := ((((b0.stmts.push (.constImm sm shiftMask)).push (.binOp .and64 bMasked rb sm)).push (.constImm r2 valMask)).push (.binOp .and64 r3 ra r2)).push (.binOp .rsh64 dst r3 bMasked) } := by
+        have hS : (blks4.set! lst.curBlock { blks4[lst.curBlock]! with stmts := blks4[lst.curBlock]!.stmts.push (.binOp .rsh64 dst r3 bMasked) })[lst.curBlock]! =
+            { blks4[lst.curBlock]! with stmts := blks4[lst.curBlock]!.stmts.push (.binOp .rsh64 dst r3 bMasked) } := by simp [hSz4]
+        change (blks4.set! lst.curBlock _)[lst.curBlock]! = _; rw [hS, hGet4]
+      simp [lst', hGet5, b0, Array.toList_push, List.append_assoc]
+    · simp only [evalIRStmts_cons, evalIRStmts_nil, evalIRStmt]
+      rfl
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      simp only [st5, st4, st3, st2, st1, IRState.setVReg_same,
+        IRState.setVReg_ne _ r3 bMasked _ hBmR3,
+        IRState.setVReg_ne _ r2 bMasked _ hBmR2,
+        IRState.setVReg_ne _ r2 ra _ hRaR2,
+        IRState.setVReg_ne _ bMasked ra _ hRaBm,
+        IRState.setVReg_ne _ sm ra _ hRaSm,
+        IRState.setVReg_ne _ sm rb _ hRbSm]
+    · intro v hv
+      have hv1 : v ≠ dst := by dsimp [dst]; omega
+      have hv2 : v ≠ r3 := by dsimp [r3]; omega
+      have hv3 : v ≠ r2 := by dsimp [r2]; omega
+      have hv4 : v ≠ bMasked := by dsimp [bMasked]; omega
+      have hv5 : v ≠ sm := Nat.ne_of_lt hv
+      simp [st5, st4, st3, st2, st1, hv1, hv2, hv3, hv4, hv5]
+
+/-- **COROLLARY (`lowerMaskedShift_lean_widths_exact`)**:
+    Covers exact Lean 4 semantics for `UInt16.shiftLeft`/`UInt16.shiftRight` and
+    `UInt8.shiftLeft`/`UInt8.shiftRight`! -/
+theorem lowerMaskedShift_lean_widths_exact :
+    (∀ a b : UInt16,
+      (evalBinOp .lsh64 a.toUInt64 (evalBinOp .and64 b.toUInt64 15) &&& 0xFFFF) = (a <<< b).toUInt64 ∧
+      evalBinOp .rsh64 (evalBinOp .and64 a.toUInt64 0xFFFF) (evalBinOp .and64 b.toUInt64 15) = (a >>> b).toUInt64) ∧
+    (∀ a b : UInt8,
+      (evalBinOp .lsh64 a.toUInt64 (evalBinOp .and64 b.toUInt64 7) &&& 0xFF) = (a <<< b).toUInt64 ∧
+      evalBinOp .rsh64 (evalBinOp .and64 a.toUInt64 0xFF) (evalBinOp .and64 b.toUInt64 7) = (a >>> b).toUInt64) :=
+  ⟨masked_u16_shifts_exact, masked_u8_shifts_exact⟩
+
 /-- **THEOREM (`lowerCmpScalar_sound`)**:
     Directly on production `Lower.lowerCmpScalar`:
     Across ALL 10 comparison operators (`eq`, `ne`, `ult`, `ule`, `ugt`, `uge`, `slt`, `sle`,

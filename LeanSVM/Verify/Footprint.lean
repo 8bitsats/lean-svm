@@ -510,6 +510,17 @@ theorem keccak256_preservesStackSp (valsPtr valsLen resultPtr : UInt64) :
     PreservesStackSp (LeanSVM.keccak256 valsPtr valsLen resultPtr) :=
   sysKeccak256_preservesStackSp valsPtr valsLen resultPtr
 
+theorem sysInvokeSignedC_preservesMeta (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) :
+    PreservesMeta (LeanSVM.sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen) := by
+  intro s rc s' hok
+  have h := sysInvokeSignedC_preserves_caller_meta ixPtr infosPtr infosLen seedsPtr seedsLen s s' rc hok
+  exact h.2
+
+theorem sysInvokeSignedC_preservesStackSp (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) :
+    PreservesStackSp (LeanSVM.sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen) := by
+  intro s rc s' hok
+  exact (sysInvokeSignedC_preserves_caller_meta ixPtr infosPtr infosLen seedsPtr seedsLen s s' rc hok).1
+
 /-! ### 2. Read-Footprint & Non-Interference (`ReadsWithin`, C2) -/
 
 /-- Two `SvmState`s agree on all memory addresses satisfying `R` and on all runtime metadata. -/

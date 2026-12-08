@@ -713,6 +713,9 @@ structure SvmState where
   /-- Pluggable CPI callee semantics `(mem, inv) ↦ (rc, proposedMem)` constrained by
       Agave's writable-account writeback boundary in `sysInvokeSignedC`. -/
   cpiHandler : (UInt64 → UInt8) → CpiInvocation → UInt64 × (UInt64 → UInt8) := defaultCpiHandler
+  /-- Optional CPI callee return-data semantics `(mem, inv) ↦ Option (programId, data)`.
+      Defaults to `fun _ _ => none` (callee sets no return data; any pre-CPI return data is cleared). -/
+  cpiReturnDataHandler : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8) := fun _ _ => none
 
 namespace SvmState
 
@@ -2356,10 +2359,17 @@ theorem sysTryFindProgramAddress_spec
           .ok 1 s
         else
           let windows := inv.infos.filterMap (cpiWriteWindowOf s.mem proposedMem inv)
+          let (nextRetData, nextRetProgId) :=
+            match s.cpiReturnDataHandler s.mem inv with
+            | none => ([], [])
+            | some (pid, rdata) =>
+              if rdata.isEmpty then ([], []) else (rdata, pid)
           .ok 0 { s with
             mem := fun a =>
               if windows.any (·.contains a) then proposedMem a else s.mem a,
-            txDataAllocated := newTxAlloc }
+            txDataAllocated := newTxAlloc,
+            returnData := nextRetData,
+            returnDataProgramId := nextRetProgId }
 
 /-- **THEOREM (`sysInvokeSignedC_preserves_non_writable` — Universal Agave Write-Protection Frame)**:
     For ANY `s : SvmState` (quantified over ALL possible `s.cpiHandler` callees — even adversarial
@@ -2539,6 +2549,93 @@ theorem sysInvokeSignedC_preserves_foreign_account_data
               decide_eq_false hDataF]
       · have hOwnF := Bool.eq_false_iff.mpr hOwn
         simp [hOwnF]
+
+/-- Policy predicate on `SvmState.cpiReturnDataHandler`: whenever a CPI callee sets non-empty
+    return data, its `returnDataProgramId` equals the invoked callee program ID
+    `memReadBytes mem inv.progKeyPtr 32` (direct callee `sol_set_return_data` semantics). -/
+def CpiReturnDataFromCallee
+    (hRet : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8)) : Prop :=
+  ∀ mem inv pid rdata, hRet mem inv = some (pid, rdata) →
+    rdata = [] ∨ pid = memReadBytes mem inv.progKeyPtr 32
+
+/-- **THEOREM (`sysInvokeSignedC_returnData_spec` — Agave CPI Return-Data Clearing & Attribution)**:
+    When `sysInvokeSignedC` succeeds with `rc = 0`, `s'.cpiReturnDataHandler = s.cpiReturnDataHandler`,
+    pre-CPI `s.returnData` / `s.returnDataProgramId` are cleared, and `s'.returnData` /
+    `s'.returnDataProgramId` come strictly from `s.cpiReturnDataHandler s.mem inv`:
+    - `none` (or empty payload `[]`) yields `s'.returnData = [] ∧ s'.returnDataProgramId = []`;
+    - `some (pid, rdata)` with `rdata ≠ []` yields `s'.returnData = rdata ∧ s'.returnDataProgramId = pid`. -/
+theorem sysInvokeSignedC_returnData_spec
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s') :
+    let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      s.callerProgramId s.txDataAllocated
+    s'.cpiReturnDataHandler = s.cpiReturnDataHandler ∧
+    (s.cpiReturnDataHandler s.mem inv = none →
+      s'.returnData = [] ∧ s'.returnDataProgramId = []) ∧
+    (∀ pid rdata, s.cpiReturnDataHandler s.mem inv = some (pid, rdata) →
+      (rdata = [] → s'.returnData = [] ∧ s'.returnDataProgramId = []) ∧
+      (rdata ≠ [] → s'.returnData = rdata ∧ s'.returnDataProgramId = pid)) := by
+  unfold sysInvokeSignedC at hstep
+  split at hstep
+  · cases hstep
+  · dsimp only at hstep
+    split at hstep
+    · cases hstep
+    · split at hstep
+      · rename_i hrc
+        injection hstep with hrc0 _
+        simp [hrc0] at hrc
+      · split at hstep
+        · cases hstep
+        · cases hstep
+          refine ⟨rfl, ?_, ?_⟩
+          · intro hNone
+            simp [hNone]
+          · intro pid rdata hSome
+            simp only [hSome, List.isEmpty_iff]
+            by_cases hEmp : rdata = []
+            · simp [hEmp]
+            · simp [hEmp]
+
+/-- **THEOREM (`sysInvokeSignedC_clears_stale_returnData`)**:
+    If `s.cpiReturnDataHandler s.mem inv = none` (in particular under the default
+    `fun _ _ => none`), any pre-CPI return data in `s` is cleared on CPI commit:
+    `s'.returnData = [] ∧ s'.returnDataProgramId = []`. -/
+theorem sysInvokeSignedC_clears_stale_returnData
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s')
+    (hNone : s.cpiReturnDataHandler s.mem
+      (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        s.callerProgramId s.txDataAllocated) = none) :
+    s'.returnData = [] ∧ s'.returnDataProgramId = [] :=
+  (sysInvokeSignedC_returnData_spec ixPtr infosPtr infosLen seedsPtr seedsLen s s' hstep).2.1 hNone
+
+/-- **THEOREM (`sysInvokeSignedC_returnData_from_callee`)**:
+    Under `CpiReturnDataFromCallee s.cpiReturnDataHandler`, after `sysInvokeSignedC ... s = .ok 0 s'`,
+    either the return data is empty (`s'.returnData = []`) OR `s'.returnDataProgramId` is
+    the exact 32-byte callee program ID at `inv.progKeyPtr`! -/
+theorem sysInvokeSignedC_returnData_from_callee
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState)
+    (hPol : CpiReturnDataFromCallee s.cpiReturnDataHandler)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s') :
+    let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      s.callerProgramId s.txDataAllocated
+    s'.returnData = [] ∨ s'.returnDataProgramId = memReadBytes s.mem inv.progKeyPtr 32 := by
+  have hSpec := sysInvokeSignedC_returnData_spec ixPtr infosPtr infosLen seedsPtr seedsLen s s' hstep
+  dsimp only
+  cases hCall : s.cpiReturnDataHandler s.mem
+      (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+        s.callerProgramId s.txDataAllocated) with
+  | none =>
+    exact Or.inl (hSpec.2.1 hCall).1
+  | some p =>
+    rcases p with ⟨pid, rdata⟩
+    have hPair := hSpec.2.2 pid rdata hCall
+    by_cases hEmp : rdata = []
+    · exact Or.inl (hPair.1 hEmp).1
+    · rcases hPol _ _ pid rdata hCall with rfl | hPid
+      · exact absurd rfl hEmp
+      · exact Or.inr ((hPair.2 hEmp).2.trans hPid)
 
 private def readLeU64Byte (v : UInt64) (off : UInt64) : UInt8 :=
   (v >>> (off * 8)).toUInt8
@@ -3129,6 +3226,30 @@ theorem sysInvokeSignedC_pda_seeds_and_privilege_escalation :
       | .ok 0 s' => s'.readU64 (infosPtr + 16) == 8 && s'.readU64 (pdaAcc + 80) == 8 && s'.txDataAllocated == 8
       | _ => false) = true := by
   exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Unit check: `sysInvokeSignedC` clears pre-existing return data when `cpiReturnDataHandler`
+    returns `none` (default), and sets `(returnData, returnDataProgramId)` when provided. -/
+theorem test_sysInvokeSignedC_returnData_clearing_and_setting :
+    let ixPtr : UInt64 := 0x200000040
+    let progPtr : UInt64 := 0x200000000
+    let calleeId : List UInt8 := List.replicate 32 0x77
+    let staleId : List UInt8 := List.replicate 32 0x11
+    let sMem := (SvmState.empty.writeBytes progPtr calleeId).writeU64 ixPtr progPtr
+    let sWithStale : SvmState :=
+      { sMem with
+        returnData := [9, 8, 7],
+        returnDataProgramId := staleId,
+        cpiHandler := fun mem _ => (0, mem) }
+    let sWithCalleeRet : SvmState :=
+      { sWithStale with
+        cpiReturnDataHandler := fun mem inv => some (memReadBytes mem inv.progKeyPtr 32, [1, 2, 3]) }
+    (match sysInvokeSignedC ixPtr 0 0 0 0 sWithStale with
+      | .ok 0 s' => s'.returnData == [] && s'.returnDataProgramId == []
+      | _ => false) = true ∧
+    (match sysInvokeSignedC ixPtr 0 0 0 0 sWithCalleeRet with
+      | .ok 0 s' => s'.returnData == [1, 2, 3] && s'.returnDataProgramId == calleeId
+      | _ => false) = true := by
+  exact ⟨rfl, rfl⟩
 
 /-! ### Ergonomic `SolanaM` Wrappers -/
 

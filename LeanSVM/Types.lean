@@ -34,8 +34,23 @@ namespace Err
   abbrev invalidRealloc           : UInt64 := 0x0000001400000000
   abbrev arithmeticOverflow       : UInt64 := 0x0000001800000000
 
-  /-- Custom program error code `c` (non-zero `UInt32`, encoded in lower 32 bits of `r0`). -/
-  @[inline] def custom (code : UInt32) : UInt64 := code.toUInt64
+  /-- Custom program error code `c` (encoded in lower 32 bits of `r0` for `c ≠ 0`,
+      falling back to `Err.customBase` when `c == 0` so `Err.custom 0` can never encode
+      Solana success `0`). -/
+  @[inline] def custom (code : UInt32) : UInt64 :=
+    if code == 0 then customBase else code.toUInt64
+
+  theorem custom_ne_zero (code : UInt32) : custom code ≠ 0 := by
+    unfold custom
+    by_cases h : code = 0
+    · simp [h, customBase]
+    · simp only [beq_iff_eq, h, ↓reduceIte]
+      intro h0
+      apply h
+      apply UInt32.toNat_inj.mp
+      have := congrArg UInt64.toNat h0
+      rw [UInt32.toNat_toUInt64] at this
+      exact this
 end Err
 
 /- Exact Solana SVM ABI v1 serialized input buffer layout offsets. -/

@@ -207,9 +207,35 @@ namespace LeanSVM.CPI
   let rc ← sysInvokeSignedC buf infos 2 0 0
   SolanaM.require (rc == 0) rc
 
+/-- Shared helper: write a 1-seed PDA `SolSignerSeedsC` (`[seed(seedPtr, seedLen)]`)
+    into a 32-byte buffer `sbuf` (`seedsArr:16 + signersArr:16`) and return `signersArr`. -/
+@[inline] def writePdaSigner1 (sbuf : Ptr) (seedPtr seedLen : UInt64) : SolanaM Ptr := do
+  let seedsArr   := sbuf
+  let signersArr := sbuf + 16
+  storeU64 seedsArr 0  seedPtr
+  storeU64 seedsArr 8  seedLen
+  storeU64 signersArr 0 seedsArr
+  storeU64 signersArr 8 1
+  return signersArr
+
+/-- Shared helper: write a 2-seed PDA `SolSignerSeedsC` (`[tag(4B), bump(1B)]`)
+    into a 56-byte buffer `sbuf` (`seedBuf:8 + seedsArr:32 + signersArr:16`) and return `signersArr`. -/
+@[inline] def writePdaSigner2 (sbuf : Ptr) (tagU32 : UInt32) (bump : UInt8) : SolanaM Ptr := do
+  let seedsArr   := sbuf + 8
+  let signersArr := sbuf + 40
+  storeU32 sbuf 0 tagU32
+  storeU8  sbuf 4 bump
+  storeU64 seedsArr 0  sbuf
+  storeU64 seedsArr 8  4
+  storeU64 seedsArr 16 (sbuf + 4)
+  storeU64 seedsArr 24 1
+  storeU64 signersArr 0 seedsArr
+  storeU64 signersArr 8 2
+  return signersArr
+
 /-- Shared helper: write a 3-seed PDA `SolSignerSeedsC` (`[tag(4B), keySeed(32B), bump(1B)]`)
     into a 72-byte buffer `sbuf` (`seedBuf:8 + seedsArr:48 + signersArr:16`) and return `signersArr`. -/
-@[inline] private def writePdaSigner3 (sbuf : Ptr) (tagU32 : UInt32) (keySeedPtr : Ptr) (bump : UInt8) :
+@[inline] def writePdaSigner3 (sbuf : Ptr) (tagU32 : UInt32) (keySeedPtr : Ptr) (bump : UInt8) :
     SolanaM Ptr := do
   let seedsArr   := sbuf + 8
   let signersArr := sbuf + 56
@@ -223,6 +249,71 @@ namespace LeanSVM.CPI
   storeU64 seedsArr 40 1
   storeU64 signersArr 0 seedsArr
   storeU64 signersArr 8 3
+  return signersArr
+
+/-- Shared helper: write a 4-seed PDA `SolSignerSeedsC` (`[tag(4B), keySeed1(32B), keySeed2(32B), bump(1B)]`)
+    into an 88-byte buffer `sbuf` (`seedBuf:8 + seedsArr:64 + signersArr:16`) and return `signersArr`. -/
+@[inline] def writePdaSigner4 (sbuf : Ptr) (tagU32 : UInt32) (keySeed1Ptr keySeed2Ptr : Ptr)
+    (bump : UInt8) : SolanaM Ptr := do
+  let seedsArr   := sbuf + 8
+  let signersArr := sbuf + 72
+  storeU32 sbuf 0 tagU32
+  storeU8  sbuf 4 bump
+  storeU64 seedsArr 0  sbuf
+  storeU64 seedsArr 8  4
+  storeU64 seedsArr 16 keySeed1Ptr
+  storeU64 seedsArr 24 32
+  storeU64 seedsArr 32 keySeed2Ptr
+  storeU64 seedsArr 40 32
+  storeU64 seedsArr 48 (sbuf + 4)
+  storeU64 seedsArr 56 1
+  storeU64 signersArr 0 seedsArr
+  storeU64 signersArr 8 4
+  return signersArr
+
+/-- General 2-seed PDA `SolSignerSeedsC` helper from arbitrary `(ptr, len)` slices
+    into a 48-byte buffer `sbuf` (`seedsArr:32 + signersArr:16`) and return `signersArr`. -/
+@[inline] def writePdaSignerSeeds2 (sbuf : Ptr) (p0 l0 p1 l1 : UInt64) : SolanaM Ptr := do
+  let seedsArr   := sbuf
+  let signersArr := sbuf + 32
+  storeU64 seedsArr 0  p0
+  storeU64 seedsArr 8  l0
+  storeU64 seedsArr 16 p1
+  storeU64 seedsArr 24 l1
+  storeU64 signersArr 0 seedsArr
+  storeU64 signersArr 8 2
+  return signersArr
+
+/-- General 3-seed PDA `SolSignerSeedsC` helper from arbitrary `(ptr, len)` slices
+    into a 64-byte buffer `sbuf` (`seedsArr:48 + signersArr:16`) and return `signersArr`. -/
+@[inline] def writePdaSignerSeeds3 (sbuf : Ptr) (p0 l0 p1 l1 p2 l2 : UInt64) : SolanaM Ptr := do
+  let seedsArr   := sbuf
+  let signersArr := sbuf + 48
+  storeU64 seedsArr 0  p0
+  storeU64 seedsArr 8  l0
+  storeU64 seedsArr 16 p1
+  storeU64 seedsArr 24 l1
+  storeU64 seedsArr 32 p2
+  storeU64 seedsArr 40 l2
+  storeU64 signersArr 0 seedsArr
+  storeU64 signersArr 8 3
+  return signersArr
+
+/-- General 4-seed PDA `SolSignerSeedsC` helper from arbitrary `(ptr, len)` slices
+    into an 80-byte buffer `sbuf` (`seedsArr:64 + signersArr:16`) and return `signersArr`. -/
+@[inline] def writePdaSignerSeeds4 (sbuf : Ptr) (p0 l0 p1 l1 p2 l2 p3 l3 : UInt64) : SolanaM Ptr := do
+  let seedsArr   := sbuf
+  let signersArr := sbuf + 64
+  storeU64 seedsArr 0  p0
+  storeU64 seedsArr 8  l0
+  storeU64 seedsArr 16 p1
+  storeU64 seedsArr 24 l1
+  storeU64 seedsArr 32 p2
+  storeU64 seedsArr 40 l2
+  storeU64 seedsArr 48 p3
+  storeU64 seedsArr 56 l3
+  storeU64 signersArr 0 seedsArr
+  storeU64 signersArr 8 4
   return signersArr
 
 /-- Invoke Solana `SystemProgram::Allocate` (opcode 8u32) with a 3-seed PDA signer

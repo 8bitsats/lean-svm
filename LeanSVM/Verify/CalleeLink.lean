@@ -1306,6 +1306,30 @@ def calleeLinkedProgramCpiHandler (calleeProgId : Pubkey) (calleeProg : SvmProgr
     (fallback : VerifyCpiHandler) : VerifyCpiHandler :=
   calleeLinkedCpiHandler calleeProgId (calleeEntryOfProgram calleeProg) fallback
 
+/-- Concrete callee-linked return-data handler matching `calleeLinkedCpiHandler`:
+    when a CPI invokes `calleeProgId` and `calleeEntry` succeeds with `.ok 0 cs'`, returns
+    `some (cs'.returnDataProgramId, cs'.returnData)` (if non-empty) or `none` (if empty);
+    otherwise delegates to `fallbackRet mem inv`. -/
+def calleeLinkedCpiReturnDataHandler (calleeProgId : Pubkey) (calleeEntry : SolanaM UInt64)
+    (fallbackRet : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8)) :
+    (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8) :=
+  fun mem inv =>
+    if isProgInvBool calleeProgId mem inv then
+      if !cpiMetasMatchInfos mem inv then none
+      else
+        match marshalCpiCalleeState calleeProgId mem inv with
+        | none => none
+        | some cs =>
+          match calleeEntry cs with
+          | .ok rc cs' =>
+            if rc == 0 then
+              if cs'.returnData.isEmpty then none
+              else some (cs'.returnDataProgramId, cs'.returnData)
+            else none
+          | .err _ _ => none
+    else
+      fallbackRet mem inv
+
 /-- **THEOREM 1 (`calleeLinkedCpiHandler_fallback`)**:
     When `inv` does NOT target `calleeProgId`, `calleeLinkedCpiHandler` delegates identically to `fallback`. -/
 theorem calleeLinkedCpiHandler_fallback

@@ -635,6 +635,85 @@ theorem nextCursor_ok_iff (acc next : AccountView) (s s' : SvmState) :
   · simp only [SolanaM.bind, SolanaM.pure, rawLoadU64, SvmStep.ok.injEq, ↓reduceIte]
     exact ⟨fun ⟨h1, h2⟩ => ⟨h2.symm, h1.symm⟩, fun ⟨h1, h2⟩ => ⟨h2.symm, h1.symm⟩⟩
 
+theorem setReturnData_ok_iff (bytesPtr len : UInt64) (u : Unit) (s s' : SvmState) :
+    setReturnData bytesPtr len s = .ok u s' ↔
+      len ≤ MAX_RETURN_DATA ∧ (len = 0 ∨ bytesPtr ≠ 0) ∧
+      s' = { s with
+        returnData := s.readBytes bytesPtr len.toNat,
+        returnDataProgramId := s.callerProgramId } := by
+  unfold setReturnData sysSetReturnData
+  by_cases hBad : (len > MAX_RETURN_DATA || (len != 0 && bytesPtr == 0)) = true
+  · simp only [hBad, ↓reduceIte]
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq] at hBad
+    constructor
+    · intro h; cases h
+    · rintro ⟨hLe, hPtr, _⟩
+      rcases hBad with hGt | ⟨hNe, hZ⟩
+      · exact absurd hLe (UInt64.not_le.mpr hGt)
+      · rcases hPtr with rfl | hNz
+        · exact absurd rfl hNe
+        · exact absurd hZ hNz
+  · cases u
+    simp only [hBad, Bool.false_eq_true, ↓reduceIte, SvmStep.ok.injEq, true_and]
+    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq,
+      not_or, not_and] at hBad
+    have hLe : len ≤ MAX_RETURN_DATA := UInt64.not_lt.mp hBad.1
+    have hPtr : len = 0 ∨ bytesPtr ≠ 0 := by
+      by_cases hz : len = 0
+      · exact Or.inl hz
+      · exact Or.inr (hBad.2 hz)
+    exact ⟨fun h => ⟨hLe, hPtr, h.symm⟩, fun ⟨_, _, h⟩ => h.symm⟩
+
+theorem getReturnData_ok_iff (dataOutPtr len programIdOutPtr rc : UInt64) (s s' : SvmState) :
+    getReturnData dataOutPtr len programIdOutPtr s = .ok rc s' ↔
+      let retLen := s.returnData.length
+      let copyLen := min len.toNat retLen
+      rc = UInt64.ofNat retLen ∧
+      ((copyLen = 0 ∧ s' = s) ∨
+       (0 < copyLen ∧ dataOutPtr ≠ 0 ∧ programIdOutPtr ≠ 0 ∧
+        (dataOutPtr.toNat + copyLen ≤ programIdOutPtr.toNat ∨
+         programIdOutPtr.toNat + 32 ≤ dataOutPtr.toNat) ∧
+        s' = (s.writeBytes dataOutPtr (s.returnData.take copyLen)).writeBytes
+               programIdOutPtr (pad32 s.returnDataProgramId))) := by
+  unfold getReturnData sysGetReturnData
+  dsimp only
+  by_cases hZ : min len.toNat s.returnData.length = 0
+  · simp only [hZ, beq_self_eq_true, ↓reduceIte, SvmStep.ok.injEq, true_and,
+      Nat.lt_irrefl, false_and, or_false]
+    exact ⟨fun ⟨hrc, hs'⟩ => ⟨hrc.symm, hs'.symm⟩, fun ⟨hrc, hs'⟩ => ⟨hrc.symm, hs'.symm⟩⟩
+  · have hBeqF : (min len.toNat s.returnData.length == 0) = false := beq_false_of_ne hZ
+    have hPos : 0 < min len.toNat s.returnData.length := Nat.pos_of_ne_zero hZ
+    simp only [hBeqF, Bool.false_eq_true, ↓reduceIte]
+    by_cases hBad : (dataOutPtr == 0 || programIdOutPtr == 0 ||
+        !(dataOutPtr.toNat + min len.toNat s.returnData.length ≤ programIdOutPtr.toNat ||
+          programIdOutPtr.toNat + 32 ≤ dataOutPtr.toNat)) = true
+    · simp only [hBad, ↓reduceIte]
+      simp only [Bool.or_eq_true, Bool.not_eq_true', Bool.or_eq_false_iff, beq_iff_eq,
+        decide_eq_false_iff_not, Nat.not_le] at hBad
+      constructor
+      · intro h; cases h
+      · rintro ⟨_, ⟨hZ', _⟩ | ⟨_, hD, hP, hOv, _⟩⟩
+        · exact absurd hZ' hZ
+        · rcases hBad with (rfl | rfl) | ⟨h1, h2⟩
+          · exact absurd rfl hD
+          · exact absurd rfl hP
+          · rcases hOv with hOv1 | hOv2 <;> omega
+    · simp only [hBad, Bool.false_eq_true, ↓reduceIte, SvmStep.ok.injEq]
+      simp only [Bool.or_eq_true, Bool.not_eq_true', Bool.or_eq_false_iff, beq_iff_eq,
+        decide_eq_false_iff_not, Nat.not_le, not_or, not_and] at hBad
+      have hD : dataOutPtr ≠ 0 := hBad.1.1
+      have hP : programIdOutPtr ≠ 0 := hBad.1.2
+      have hOv : dataOutPtr.toNat + min len.toNat s.returnData.length ≤ programIdOutPtr.toNat ∨
+          programIdOutPtr.toNat + 32 ≤ dataOutPtr.toNat := by
+        by_cases h1 : dataOutPtr.toNat + min len.toNat s.returnData.length ≤ programIdOutPtr.toNat
+        · exact Or.inl h1
+        · exact Or.inr (Nat.le_of_not_lt (fun hlt => hBad.2 (Nat.lt_of_not_le h1) hlt))
+      constructor
+      · rintro ⟨hrc, hs'⟩; exact ⟨hrc.symm, Or.inr ⟨hPos, hD, hP, hOv, hs'.symm⟩⟩
+      · rintro ⟨hrc, ⟨hZ', _⟩ | ⟨_, _, _, _, hs'⟩⟩
+        · exact absurd hZ' hZ
+        · exact ⟨hrc.symm, hs'.symm⟩
+
 /-! ### 3. `@[spec]` Hoare Triples for `Std.Do` / `mvcgen` (C4 / B1) -/
 
 @[spec]
@@ -974,6 +1053,68 @@ theorem writeDataU64_spec (acc : AccountView) (off v : UInt64) (s0 : SvmState) :
     ⦃fun s => ⌜s = s0⌝⦄ AccountView.writeDataU64 acc off v
     ⦃post⟨fun _ s => ⌜s = s0.writeU64 (acc + (ABI.accDataOffset + off)) v⌝, fun _ _ => ⌜False⌝⟩⦄ :=
   (triple_iff ..).mpr fun s hs => by subst hs; rfl
+
+@[spec]
+theorem setReturnData_spec (bytesPtr len : UInt64) (s0 : SvmState) :
+    ⦃fun s => ⌜s = s0⌝⦄ setReturnData bytesPtr len
+    ⦃post⟨fun _ s => ⌜len ≤ MAX_RETURN_DATA ∧ (len = 0 ∨ bytesPtr ≠ 0) ∧
+                      s = { s0 with
+                        returnData := s0.readBytes bytesPtr len.toNat,
+                        returnDataProgramId := s0.callerProgramId }⌝,
+          fun e s => ⌜(MAX_RETURN_DATA < len ∨ (len ≠ 0 ∧ bytesPtr = 0)) ∧
+                      e = Err.invalidInstructionData ∧ s = s0⌝⟩⦄ :=
+  (triple_iff ..).mpr fun s hs => by
+    subst hs
+    cases hm : setReturnData bytesPtr len s with
+    | ok u s' => exact (setReturnData_ok_iff bytesPtr len u s s').mp hm
+    | err e s' =>
+      unfold setReturnData sysSetReturnData at hm
+      by_cases hBad : (len > MAX_RETURN_DATA || (len != 0 && bytesPtr == 0)) = true
+      · simp only [hBad, ↓reduceIte] at hm; cases hm
+        simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, beq_iff_eq] at hBad
+        exact ⟨hBad, rfl, rfl⟩
+      · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at hm; cases hm
+
+@[spec]
+theorem getReturnData_spec (dataOutPtr len programIdOutPtr : UInt64) (s0 : SvmState) :
+    ⦃fun s => ⌜s = s0⌝⦄ getReturnData dataOutPtr len programIdOutPtr
+    ⦃post⟨fun rc s => ⌜let retLen := s0.returnData.length
+                       let copyLen := min len.toNat retLen
+                       rc = UInt64.ofNat retLen ∧
+                       ((copyLen = 0 ∧ s = s0) ∨
+                        (0 < copyLen ∧ dataOutPtr ≠ 0 ∧ programIdOutPtr ≠ 0 ∧
+                         (dataOutPtr.toNat + copyLen ≤ programIdOutPtr.toNat ∨
+                          programIdOutPtr.toNat + 32 ≤ dataOutPtr.toNat) ∧
+                         s = (s0.writeBytes dataOutPtr (s0.returnData.take copyLen)).writeBytes
+                                programIdOutPtr (pad32 s0.returnDataProgramId)))⌝,
+          fun e s => ⌜0 < min len.toNat s0.returnData.length ∧
+                      (dataOutPtr = 0 ∨ programIdOutPtr = 0 ∨
+                       (programIdOutPtr.toNat < dataOutPtr.toNat + min len.toNat s0.returnData.length ∧
+                        dataOutPtr.toNat < programIdOutPtr.toNat + 32)) ∧
+                      e = Err.invalidInstructionData ∧ s = s0⌝⟩⦄ :=
+  (triple_iff ..).mpr fun s hs => by
+    subst hs
+    cases hm : getReturnData dataOutPtr len programIdOutPtr s with
+    | ok rc s' => exact (getReturnData_ok_iff dataOutPtr len programIdOutPtr rc s s').mp hm
+    | err e s' =>
+      unfold getReturnData sysGetReturnData at hm; dsimp only at hm
+      split at hm
+      · cases hm
+      · rename_i hNz
+        have hPos : 0 < min len.toNat s.returnData.length :=
+          Nat.pos_of_ne_zero (fun hz => by simp [hz] at hNz)
+        by_cases hBad : (dataOutPtr == 0 || programIdOutPtr == 0 ||
+            !(dataOutPtr.toNat + min len.toNat s.returnData.length ≤ programIdOutPtr.toNat ||
+              programIdOutPtr.toNat + 32 ≤ dataOutPtr.toNat)) = true
+        · simp only [hBad, ↓reduceIte] at hm; cases hm
+          simp only [Bool.or_eq_true, Bool.not_eq_true', Bool.or_eq_false_iff, beq_iff_eq,
+            decide_eq_false_iff_not, Nat.not_le] at hBad
+          refine ⟨hPos, ?_, rfl, rfl⟩
+          rcases hBad with (h0 | h0) | ⟨h1, h2⟩
+          · exact Or.inl h0
+          · exact Or.inr (Or.inl h0)
+          · exact Or.inr (Or.inr ⟨h1, h2⟩)
+        · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at hm; cases hm
 
 /-! ### 4. Concrete Non-Vacuous `mvcgen` End-to-End Verification Tests -/
 

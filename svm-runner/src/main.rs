@@ -1336,6 +1336,43 @@ fn test_compiler_optimizations() {
         assert_eq!(got, i, "counting-loop slot {i} must equal {i}");
     }
 
+    // 18. `UInt8.shiftLeft`/`UInt8.shiftRight` and `UInt16.shiftLeft`/`UInt16.shiftRight` (`tag = 13`):
+    //     verifies shift-amount masking mod 8 / mod 16 and 8-bit / 16-bit truncation!
+    for (x, y) in [(1u64, 8u64), (0x80, 7), (0x80, 1), (0x80, 8), (0xAB, 3), (0x1234, 19)] {
+        send_ix(&mut svm, &payer, &[], mk_nat_ix(13, x, y))
+            .expect("UInt8/UInt16 shift regression (tag = 13) must succeed");
+        let sd = svm.get_account(&out_addr).unwrap().data;
+        let a8 = x as u8;
+        let b8 = (y as u8) & 7;
+        let a16 = x as u16;
+        let b16 = (y as u16) & 15;
+        assert_eq!(u64::from_le_bytes(sd[0..8].try_into().unwrap()), (a8.wrapping_shl(b8 as u32)) as u64, "UInt8.shiftLeft({x}, {y}) mismatch");
+        assert_eq!(u64::from_le_bytes(sd[8..16].try_into().unwrap()), (a8.wrapping_shr(b8 as u32)) as u64, "UInt8.shiftRight({x}, {y}) mismatch");
+        assert_eq!(u64::from_le_bytes(sd[16..24].try_into().unwrap()), (a16.wrapping_shl(b16 as u32)) as u64, "UInt16.shiftLeft({x}, {y}) mismatch");
+        assert_eq!(u64::from_le_bytes(sd[24..32].try_into().unwrap()), (a16.wrapping_shr(b16 as u32)) as u64, "UInt16.shiftRight({x}, {y}) mismatch");
+        assert_eq!(u64::from_le_bytes(sd[32..40].try_into().unwrap()), 1, "(1 : UInt8) <<< 8 must equal 1");
+        assert_eq!(u64::from_le_bytes(sd[40..48].try_into().unwrap()), 1, "(0x80 : UInt8) >>> 7 must equal 1");
+        assert_eq!(u64::from_le_bytes(sd[48..56].try_into().unwrap()), 0, "(0x80 : UInt8) <<< 1 must equal 0");
+        assert_eq!(u64::from_le_bytes(sd[56..64].try_into().unwrap()), 0x80, "(0x80 : UInt8) >>> 8 must equal 0x80");
+    }
+
+    // 19. `Err.custom 0` (`tag = 14`): MUST fail (never silent success `0`!) and `Err.custom 42` -> Custom(42)
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(14, 0, 0))
+        .expect_err("Err.custom 0 must NEVER exit 0 (silent success)!");
+    let err_custom_42 = send_ix(&mut svm, &payer, &[], mk_nat_ix(14, 42, 0))
+        .expect_err("Err.custom 42 must fail with Custom(42)");
+    assert!(
+        format!("{:?}", err_custom_42.err).contains("Custom(42)"),
+        "expected Custom(42), got {:?}", err_custom_42.err
+    );
+
+    // 20. Public `CPI.writePdaSigner3` + `CPI.writePdaSigner4` (`tag = 15`):
+    send_ix(&mut svm, &payer, &[], mk_nat_ix(15, 0, 0))
+        .expect("CPI.writePdaSigner3/4 smoke check (tag = 15) must succeed");
+    let pda_sd = svm.get_account(&out_addr).unwrap().data;
+    assert_eq!(u64::from_le_bytes(pda_sd[0..8].try_into().unwrap()), 3);
+    assert_eq!(u64::from_le_bytes(pda_sd[8..16].try_into().unwrap()), 4);
+
     println!(
         "[PASS] CompilerOpt  | .so = {:>6} B | CUs = {:>5} (ALU32 bit-31 + VRange + 3x memset + checked Nat + ofNatTruncate clamp + custom BEq bne + CPI meta guards + validator!)",
         so.len(), meta.compute_units_consumed

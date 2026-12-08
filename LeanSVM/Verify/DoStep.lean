@@ -264,6 +264,47 @@ theorem do_writeDataU64_ok {acc : AccountView} {off v : UInt64} {u : Unit} {s s'
     s'.readU64 (acc + (ABI.accDataOffset + off)) = v ∧
     memEqOutside s'.mem s.mem (inSpan (acc + (ABI.accDataOffset + off)) 8) := do_rawWriteU64_ok hNW h
 
+theorem do_setReturnData_ok {bytesPtr len : UInt64} {u : Unit} {s s' : SvmState}
+    (h : setReturnData bytesPtr len s = .ok u s') :
+    len ≤ MAX_RETURN_DATA ∧ (len = 0 ∨ bytesPtr ≠ 0) ∧
+    s' = { s with
+      returnData := s.readBytes bytesPtr len.toNat,
+      returnDataProgramId := s.callerProgramId } :=
+  (setReturnData_ok_iff bytesPtr len u s s').mp h
+
+theorem do_getReturnData_ok {dataOutPtr len programIdOutPtr rc : UInt64} {s s' : SvmState}
+    (h : getReturnData dataOutPtr len programIdOutPtr s = .ok rc s') :
+    let retLen := s.returnData.length
+    let copyLen := min len.toNat retLen
+    rc = UInt64.ofNat retLen ∧
+    ((copyLen = 0 ∧ s' = s) ∨
+     (0 < copyLen ∧ dataOutPtr ≠ 0 ∧ programIdOutPtr ≠ 0 ∧
+      (dataOutPtr.toNat + copyLen ≤ programIdOutPtr.toNat ∨
+       programIdOutPtr.toNat + 32 ≤ dataOutPtr.toNat) ∧
+      s' = (s.writeBytes dataOutPtr (s.returnData.take copyLen)).writeBytes
+             programIdOutPtr (pad32 s.returnDataProgramId))) :=
+  (getReturnData_ok_iff dataOutPtr len programIdOutPtr rc s s').mp h
+
+theorem do_sysInvokeSignedC_returnData_ok
+    {ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64} {s s' : SvmState}
+    (hPol : CpiReturnDataFromCallee s.cpiReturnDataHandler)
+    (h : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s') :
+    let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      s.callerProgramId s.txDataAllocated
+    s'.returnData = [] ∨
+      (s'.returnDataProgramId = pubkeyToBytes (readPubkey s inv.progKeyPtr) ∧
+       pad32 s'.returnDataProgramId = pubkeyToBytes (readPubkey s inv.progKeyPtr)) := by
+  rcases sysInvokeSignedC_returnData_from_callee ixPtr infosPtr infosLen seedsPtr seedsLen s s' hPol h with
+    hEmpty | hPid
+  · exact Or.inl hEmpty
+  · right
+    have hBytes : s'.returnDataProgramId =
+        pubkeyToBytes (readPubkey s
+          (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+            s.callerProgramId s.txDataAllocated).progKeyPtr) := by
+      simpa [memReadBytes_32_eq_pubkeyToBytes] using hPid
+    exact ⟨hBytes, by rw [hBytes]; exact pad32_eq_self rfl⟩
+
 /-- Peel `getClockSlot` with exact slot value, preserved `s'.slot = s.slot`, stack pointer
     update, and exact 40-byte stack scratch frame `memEqOutside s'.mem s.mem (inSpan (s.stackSp - 40) 40)`. -/
 theorem do_getClockSlot_ok {slotOut : UInt64} {s s' : SvmState}

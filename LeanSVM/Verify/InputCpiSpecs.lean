@@ -787,6 +787,66 @@ theorem sysInvokeSignedC_swap_handler
           · simp only [inv, hOv, ↓reduceIte] at h ⊢; cases h; rfl
           · simp only [inv, hOv, Bool.false_eq_true, ↓reduceIte] at h ⊢; cases h; rfl
 
+/-- Return-data-handler-swap lemma for `sysInvokeSignedC`. -/
+theorem sysInvokeSignedC_swap_returnDataHandler
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState) (rc : UInt64)
+    (hRet2 : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8))
+    (hAgree : s.cpiReturnDataHandler s.mem
+        (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+          s.callerProgramId s.txDataAllocated) =
+      hRet2 s.mem
+        (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+          s.callerProgramId s.txDataAllocated))
+    (h : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s') :
+    sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen { s with cpiReturnDataHandler := hRet2 } =
+      .ok rc { s' with cpiReturnDataHandler := hRet2 } := by
+  unfold sysInvokeSignedC at h ⊢
+  by_cases hBad : (ixPtr == 0 || (infosLen != 0 && infosPtr == 0) || infosLen > 255) = true
+  · simp only [hBad, ↓reduceIte] at h ⊢; cases h; rfl
+  · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at h ⊢
+    let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      s.callerProgramId s.txDataAllocated
+    by_cases hPriv : (!cpiPrivilegesValid s.mem inv) = true
+    · simp only [inv, hPriv, ↓reduceIte] at h ⊢; cases h; rfl
+    · simp only [inv, hPriv, Bool.false_eq_true, ↓reduceIte] at h ⊢
+      cases hCall : s.cpiHandler s.mem inv with
+      | mk rc0 proposedMem =>
+        simp only [inv, hCall] at h ⊢
+        by_cases hRcNe : (rc0 != 0) = true
+        · simp only [hRcNe, ↓reduceIte] at h ⊢; cases h; rfl
+        · simp only [hRcNe, Bool.false_eq_true, ↓reduceIte] at h ⊢
+          by_cases hOv : (s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos < s.txDataAllocated ||
+              s.txDataAllocated + cpiTotalDataIncrease s.mem proposedMem inv inv.infos > MAX_TX_DATA_ALLOC) = true
+          · simp only [inv, hOv, ↓reduceIte] at h ⊢; cases h; rfl
+          · simp only [inv, hOv, Bool.false_eq_true, ↓reduceIte, hAgree] at h ⊢; cases h; rfl
+
+/-- `Pubkey`-level return-data attribution & stale-clearing theorem for `sysInvokeSignedC`:
+    under `CpiReturnDataFromCallee s.cpiReturnDataHandler`, after `sysInvokeSignedC ... s = .ok 0 s'`,
+    either `s'.returnData = []` OR `s'.returnDataProgramId = pubkeyToBytes (readPubkey s inv.progKeyPtr)`
+    (so `pad32 s'.returnDataProgramId = pubkeyToBytes (readPubkey s inv.progKeyPtr)`). -/
+theorem sysInvokeSignedC_ok0_returnData_from_callee
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState)
+    (hPol : CpiReturnDataFromCallee s.cpiReturnDataHandler)
+    (h : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok 0 s') :
+    let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      s.callerProgramId s.txDataAllocated
+    s'.cpiReturnDataHandler = s.cpiReturnDataHandler ∧
+    (s'.returnData = [] ∨
+      (s'.returnDataProgramId = pubkeyToBytes (readPubkey s inv.progKeyPtr) ∧
+       pad32 s'.returnDataProgramId = pubkeyToBytes (readPubkey s inv.progKeyPtr))) := by
+  have hSpec := sysInvokeSignedC_returnData_spec ixPtr infosPtr infosLen seedsPtr seedsLen s s' h
+  have hFrom := sysInvokeSignedC_returnData_from_callee ixPtr infosPtr infosLen seedsPtr seedsLen s s' hPol h
+  refine ⟨hSpec.1, ?_⟩
+  rcases hFrom with hEmpty | hPid
+  · exact Or.inl hEmpty
+  · right
+    have hBytes : s'.returnDataProgramId =
+        pubkeyToBytes (readPubkey s
+          (decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+            s.callerProgramId s.txDataAllocated).progKeyPtr) := by
+      simpa [memReadBytes_32_eq_pubkeyToBytes] using hPid
+    exact ⟨hBytes, by rw [hBytes]; exact pad32_eq_self rfl⟩
+
 theorem cpiMetaAllowsWrite_of_calleeWritable (mem : UInt64 → UInt8) (inv : CpiInvocation)
     (idx : Nat) (info : CpiAccountInfo)
     (h : cpiCalleeIsWritable mem inv idx info = true) :

@@ -213,6 +213,34 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
       -- Ascending counting-loop regression (`i := 0; while i < 8: writeSlotZero(base, i); i += 1`):
       -- exercises `computeForwardFactCert` Phase 2 `VRange` widening under `lean-svm build --certify`!
       fillCountingLoop (AccountView.dataPtr outAcc) 0
+    else if tag == 13 then
+      -- Sub-word shift regression (`UInt8.shiftLeft`/`shiftRight` and `UInt16.shiftLeft`/`shiftRight`),
+      -- including shifts >= 8 / >= 16 (must mask shift amount mod 8 / mod 16 and mask result to 8 / 16 bits!).
+      let a8  := x.toUInt8
+      let b8  := y.toUInt8
+      let a16 := x.toUInt16
+      let b16 := y.toUInt16
+      AccountView.writeDataU64 outAcc 0  (a8 <<< b8).toUInt64
+      AccountView.writeDataU64 outAcc 8  (a8 >>> b8).toUInt64
+      AccountView.writeDataU64 outAcc 16 (a16 <<< b16).toUInt64
+      AccountView.writeDataU64 outAcc 24 (a16 >>> b16).toUInt64
+      AccountView.writeDataU64 outAcc 32 ((1 : UInt8) <<< (8 : UInt8)).toUInt64
+      AccountView.writeDataU64 outAcc 40 ((0x80 : UInt8) >>> (7 : UInt8)).toUInt64
+      AccountView.writeDataU64 outAcc 48 ((0x80 : UInt8) <<< (1 : UInt8)).toUInt64
+      AccountView.writeDataU64 outAcc 56 ((0x80 : UInt8) >>> (8 : UInt8)).toUInt64
+    else if tag == 14 then
+      -- `Err.custom 0` regression: `Err.custom 0` must NEVER exit `0` (silent success);
+      -- maps to `Err.customBase = 0x100000000` while `n > 0` maps to `n`.
+      SolanaM.fail (Err.custom x.toUInt32)
+    else if tag == 15 then
+      -- Public `CPI.writePdaSigner1..4` smoke check: construct 3-seed and 4-seed `SolSignerSeedsC`
+      -- on stack and record their seed counts in `outAcc[0..16]`.
+      let sb3 ← stackAlloc 72
+      let s3 ← LeanSVM.CPI.writePdaSigner3 sb3 0x74616733 (AccountView.keyPtr outAcc) 254
+      let sb4 ← stackAlloc 88
+      let s4 ← LeanSVM.CPI.writePdaSigner4 sb4 0x74616734 (AccountView.keyPtr outAcc) progId 253
+      AccountView.writeDataU64 outAcc 0 (← loadU64 s3 8)
+      AccountView.writeDataU64 outAcc 8 (← loadU64 s4 8)
     else
       SolanaM.fail Err.invalidInstructionData
   else
