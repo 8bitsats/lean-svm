@@ -518,6 +518,22 @@ theorem readPubkey_writePubkey_disjoint (s : SvmState) (a b : UInt64) (k : Pubke
 @[simp] theorem writePubkey_cpiHandler (s : SvmState) (a : UInt64) (k : Pubkey) :
     (writePubkey s a k).cpiHandler = s.cpiHandler := rfl
 
+@[simp] theorem writeU8_cpiTrace (s : SvmState) (a : UInt64) (v : UInt8) :
+    (s.writeU8 a v).cpiTrace = s.cpiTrace := rfl
+@[simp] theorem writeU16_cpiTrace (s : SvmState) (a : UInt64) (v : UInt16) :
+    (s.writeU16 a v).cpiTrace = s.cpiTrace := rfl
+@[simp] theorem writeU32_cpiTrace (s : SvmState) (a : UInt64) (v : UInt32) :
+    (s.writeU32 a v).cpiTrace = s.cpiTrace := rfl
+@[simp] theorem writeU64_cpiTrace (s : SvmState) (a v : UInt64) :
+    (s.writeU64 a v).cpiTrace = s.cpiTrace := rfl
+@[simp] theorem writePubkey_cpiTrace (s : SvmState) (a : UInt64) (k : Pubkey) :
+    (writePubkey s a k).cpiTrace = s.cpiTrace := rfl
+@[simp] theorem writeBytes_cpiTrace (s : SvmState) (a : UInt64) (bs : List UInt8) :
+    (s.writeBytes a bs).cpiTrace = s.cpiTrace := by
+  induction bs generalizing s a with
+  | nil => rfl
+  | cons b rest ih => exact (ih (s.writeU8 a b) (a + 1)).trans (writeU8_cpiTrace s a b)
+
 /-- Any write span below `STACK_MEM_HI` (`0x300000000`) is disjoint from every account address
     `accAddr ≥ ACC_MEM_LO` (`0x400000000`). -/
 theorem stack_span_disjoint_account {addr len x : UInt64}

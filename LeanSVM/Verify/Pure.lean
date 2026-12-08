@@ -27,6 +27,10 @@ theorem eq_state {α : Type} {m : SolanaM α} (hp : PureM m) {s s' : SvmState} {
     (h : m s = .ok a s') : s' = s :=
   hp s a s' h
 
+theorem cpiTrace_eq {α : Type} {m : SolanaM α} (hp : PureM m) {s s' : SvmState} {a : α}
+    (h : m s = .ok a s') : s'.cpiTrace = s.cpiTrace :=
+  congrArg SvmState.cpiTrace (hp s a s' h)
+
 theorem pure {α : Type} (a : α) : PureM (Pure.pure a : SolanaM α) := by
   intro s b s' h; cases h; rfl
 

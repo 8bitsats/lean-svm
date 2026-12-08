@@ -36,6 +36,10 @@ def PreservesMeta {α : Type} (m : SolanaM α) : Prop :=
 def PreservesStackSp {α : Type} (m : SolanaM α) : Prop :=
   ∀ s a s', m s = .ok a s' → s'.stackSp = s.stackSp
 
+/-- `PreservesCpiTrace m` asserts that `m` leaves `cpiTrace` unchanged on success (all non-CPI operations). -/
+def PreservesCpiTrace {α : Type} (m : SolanaM α) : Prop :=
+  ∀ s a s', m s = .ok a s' → s'.cpiTrace = s.cpiTrace
+
 namespace WritesWithin
 
 theorem weaken {α : Type} {R1 R2 : UInt64 → Prop} {m : SolanaM α}
@@ -520,6 +524,128 @@ theorem sysInvokeSignedC_preservesStackSp (ixPtr infosPtr infosLen seedsPtr seed
     PreservesStackSp (LeanSVM.sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen) := by
   intro s rc s' hok
   exact (sysInvokeSignedC_preserves_caller_meta ixPtr infosPtr infosLen seedsPtr seedsLen s s' rc hok).1
+
+namespace PreservesCpiTrace
+
+theorem of_pureM {α : Type} {m : SolanaM α} (hp : PureM m) : PreservesCpiTrace m :=
+  fun _ _ _ h => hp.cpiTrace_eq h
+
+theorem pure {α : Type} (a : α) : PreservesCpiTrace (Pure.pure a : SolanaM α) :=
+  of_pureM (PureM.pure a)
+
+theorem fail {α : Type} (code : UInt64) : PreservesCpiTrace (SolanaM.fail code : SolanaM α) :=
+  of_pureM (PureM.fail code)
+
+theorem require (cond : Bool) (code : UInt64) : PreservesCpiTrace (SolanaM.require cond code) :=
+  of_pureM (PureM.require cond code)
+
+theorem bind {α β : Type} {m : SolanaM α} {f : α → SolanaM β}
+    (hm : PreservesCpiTrace m) (hf : ∀ a, PreservesCpiTrace (f a)) :
+    PreservesCpiTrace (m >>= f) := by
+  intro s b s' hok
+  rcases (bind_ok_iff m f b s s').mp hok with ⟨a, s1, h1, h2⟩
+  exact (hf a s1 b s' h2).trans (hm s a s1 h1)
+
+theorem ite {α : Type} (c : Prop) [Decidable c] {t e : SolanaM α}
+    (ht : c → PreservesCpiTrace t) (he : ¬ c → PreservesCpiTrace e) :
+    PreservesCpiTrace (if c then t else e) := by
+  intro s a s' hok
+  by_cases hc : c
+  · simp only [hc, ↓reduceIte] at hok; exact ht hc s a s' hok
+  · simp only [hc, ↓reduceIte] at hok; exact he hc s a s' hok
+
+theorem rawStoreU8 (p : Ptr) (v : UInt8) : PreservesCpiTrace (rawStoreU8 p v) :=
+  fun s u s' h => by cases h; rfl
+theorem rawStoreU16 (p : Ptr) (v : UInt16) : PreservesCpiTrace (rawStoreU16 p v) :=
+  fun s u s' h => by cases h; rfl
+theorem rawStoreU32 (p : Ptr) (v : UInt32) : PreservesCpiTrace (rawStoreU32 p v) :=
+  fun s u s' h => by cases h; rfl
+theorem rawStoreU64 (p v : UInt64) : PreservesCpiTrace (rawStoreU64 p v) :=
+  fun s u s' h => by cases h; rfl
+theorem storeU8 (p off : UInt64) (v : UInt8) : PreservesCpiTrace (LeanSVM.storeU8 p off v) :=
+  rawStoreU8 (p + off) v
+theorem storeU16 (p off : UInt64) (v : UInt16) : PreservesCpiTrace (LeanSVM.storeU16 p off v) :=
+  rawStoreU16 (p + off) v
+theorem storeU32 (p off : UInt64) (v : UInt32) : PreservesCpiTrace (LeanSVM.storeU32 p off v) :=
+  rawStoreU32 (p + off) v
+theorem storeU64 (p off v : UInt64) : PreservesCpiTrace (LeanSVM.storeU64 p off v) :=
+  rawStoreU64 (p + off) v
+theorem stackAlloc (sz : UInt64) : PreservesCpiTrace (LeanSVM.stackAlloc sz) :=
+  fun s _ s' h => by cases h; rfl
+theorem setReturnData (bytesPtr len : UInt64) : PreservesCpiTrace (LeanSVM.setReturnData bytesPtr len) := by
+  intro s _ s' h; unfold LeanSVM.setReturnData sysSetReturnData at h
+  split at h <;> cases h <;> rfl
+theorem getReturnData (dataOutPtr len programIdOutPtr : UInt64) :
+    PreservesCpiTrace (LeanSVM.getReturnData dataOutPtr len programIdOutPtr) := by
+  intro s _ s' h; unfold LeanSVM.getReturnData sysGetReturnData at h; dsimp only at h
+  split at h
+  · cases h; rfl
+  · split at h
+    · cases h
+    · cases h; simp [writeBytes_cpiTrace]
+
+theorem seqRight {α β : Type} {m : SolanaM α} {n : SolanaM β}
+    (hm : PreservesCpiTrace m) (hn : PreservesCpiTrace n) :
+    PreservesCpiTrace (m >>= fun _ => n) :=
+  bind hm (fun _ => hn)
+
+theorem cond {α : Type} (b : Bool) {t e : SolanaM α}
+    (ht : b = true → PreservesCpiTrace t) (he : b = false → PreservesCpiTrace e) :
+    PreservesCpiTrace (if b then t else e) :=
+  ite (b = true) ht (fun h => he (Bool.eq_false_iff.mpr h))
+
+theorem addU64At (ptr off delta : UInt64) : PreservesCpiTrace (LeanSVM.addU64At ptr off delta) :=
+  bind (of_pureM (PureM.loadU64 ptr off)) fun _ =>
+  bind (of_pureM (PureM.checkedAdd64 _ _)) fun _ =>
+  bind (storeU64 ptr off _) fun _ => pure _
+
+theorem subU64At (ptr off delta err : UInt64) : PreservesCpiTrace (LeanSVM.subU64At ptr off delta err) :=
+  bind (of_pureM (PureM.loadU64 ptr off)) fun _ =>
+  bind (of_pureM (PureM.checkedSub64 _ _ _)) fun _ =>
+  bind (storeU64 ptr off _) fun _ => pure _
+
+theorem pubkeyCopy (dst src : Ptr) : PreservesCpiTrace (LeanSVM.pubkeyCopy dst src) := by
+  unfold LeanSVM.pubkeyCopy
+  refine bind (of_pureM (PureM.rawLoadU64 _)) fun _ => bind (rawStoreU64 _ _) fun _ =>
+    bind (of_pureM (PureM.rawLoadU64 _)) fun _ => bind (rawStoreU64 _ _) fun _ =>
+    bind (of_pureM (PureM.rawLoadU64 _)) fun _ => bind (rawStoreU64 _ _) fun _ =>
+    bind (of_pureM (PureM.rawLoadU64 _)) fun _ => rawStoreU64 _ _
+
+theorem sysSha256 (valsPtr valsLen resultPtr : UInt64) :
+    PreservesCpiTrace (LeanSVM.sysSha256 valsPtr valsLen resultPtr) := by
+  intro s _ s' h; unfold LeanSVM.sysSha256 at h
+  split at h <;> cases h <;> simp [writeBytes_cpiTrace]
+
+theorem sysKeccak256 (valsPtr valsLen resultPtr : UInt64) :
+    PreservesCpiTrace (LeanSVM.sysKeccak256 valsPtr valsLen resultPtr) := by
+  intro s _ s' h; unfold LeanSVM.sysKeccak256 at h
+  split at h <;> cases h <;> simp [writeBytes_cpiTrace]
+
+theorem createProgramAddress (seedsPtr seedsLen programIdPtr addressPtr : UInt64) :
+    PreservesCpiTrace (LeanSVM.createProgramAddress seedsPtr seedsLen programIdPtr addressPtr) := by
+  intro s _ s' h; unfold LeanSVM.createProgramAddress sysCreateProgramAddress at h
+  split at h
+  · cases h; rfl
+  · split at h
+    · cases h
+    · split at h
+      · cases h; rfl
+      · dsimp only at h; split at h <;> cases h <;> simp [writeBytes_cpiTrace]
+
+theorem tryFindProgramAddress (seedsPtr seedsLen programIdPtr addressPtr bumpPtr : UInt64) :
+    PreservesCpiTrace (LeanSVM.tryFindProgramAddress seedsPtr seedsLen programIdPtr addressPtr bumpPtr) := by
+  intro s _ s' h; unfold LeanSVM.tryFindProgramAddress sysTryFindProgramAddress at h
+  split at h
+  · cases h; rfl
+  · cases hDec : decodeSignerSeedGroup s.mem seedsPtr seedsLen.toNat with
+    | none => rw [hDec] at h; unfold tryFindPdaDecoded at h; cases h; rfl
+    | some sb =>
+      rw [hDec] at h; unfold tryFindPdaDecoded at h; dsimp only at h
+      cases hFind : tryFindPda sb (s.readBytes programIdPtr 32) with
+      | none => rw [hFind] at h; unfold applyPdaResult at h; cases h; rfl
+      | some p => rw [hFind] at h; unfold applyPdaResult at h; cases h; simp [writeBytes_cpiTrace]
+
+end PreservesCpiTrace
 
 /-! ### 2. Read-Footprint & Non-Interference (`ReadsWithin`, C2) -/
 
@@ -1087,6 +1213,23 @@ theorem forRange_readsWithin {α : Type} {R : UInt64 → Prop} {n : Nat}
     {body : Nat → α → SolanaM α} {init : α}
     (hb : ∀ i a, ReadsWithin R (body i a)) : ReadsWithin R (forRange n body init) :=
   forRangeAux_readsWithin hb 0 n init
+
+theorem forRangeAux_preservesCpiTrace {α : Type} {body : Nat → α → SolanaM α}
+    (hb : ∀ i a, PreservesCpiTrace (body i a)) (idx rem : Nat) (init : α) :
+    PreservesCpiTrace (forRangeAux body idx rem init) := by
+  induction rem generalizing idx init with
+  | zero => exact PreservesCpiTrace.pure init
+  | succ k ih => exact PreservesCpiTrace.bind (hb idx init) (fun a' => ih (idx + 1) a')
+
+theorem forRange_preservesCpiTrace {α : Type} {n : Nat} {body : Nat → α → SolanaM α} {init : α}
+    (hb : ∀ i a, PreservesCpiTrace (body i a)) : PreservesCpiTrace (forRange n body init) :=
+  forRangeAux_preservesCpiTrace hb 0 n init
+
+theorem forU64_preservesCpiTrace {α : Type}
+    {start count : UInt64} {body : UInt64 → α → SolanaM α} {init : α}
+    (hb : ∀ i a, PreservesCpiTrace (body i a)) :
+    PreservesCpiTrace (forU64 start count body init) :=
+  forRange_preservesCpiTrace (fun i a => hb (start + UInt64.ofNat i) a)
 
 theorem forU64_invariant {α : Type}
     (start count : UInt64) (body : UInt64 → α → SolanaM α) (init : α)

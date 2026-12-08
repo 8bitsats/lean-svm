@@ -309,7 +309,8 @@ def serializeTx (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey)
     rent                := c.rent
     callerProgramId     := pubkeyToBytes progId
     txDataAllocated     := 0
-    cpiHandler          := defaultCpiHandler }
+    cpiHandler          := defaultCpiHandler
+    cpiTrace            := [] }
 
 /-! #### Soundness Theorems for `serializeTx`: `ValidSerializedInput` & Signer Unforgeability -/
 
@@ -742,6 +743,12 @@ theorem serializeTx_resets_runtime (c : Chain) (metas : List TxAccMeta) (signers
     s.cpiHandler = defaultCpiHandler ∧ s.slot = c.slot ∧
     s.callerProgramId = pubkeyToBytes progId :=
   ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+/-- **THEOREM (`serializeTx_cpiTrace_empty`)**:
+    Every transaction begins with an empty ghost CPI trace (`cpiTrace = []`). -/
+theorem serializeTx_cpiTrace_empty (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey)
+    (ix : ByteArray) (progId : Pubkey) :
+    (serializeTx c metas signers ix progId).cpiTrace = [] := rfl
 
 /-- **THEOREM (`serializeTx_data_byte`)**:
     Every byte `i < a.data.size` of a non-duplicate account `k` is copied verbatim from `c`

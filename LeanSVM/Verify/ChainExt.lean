@@ -832,6 +832,12 @@ theorem serializeTxWithCpi_default (c : Chain) (metas : List TxAccMeta) (signers
   cases hs : serializeTx c metas signers ix progId
   rw [hs] at h; dsimp only at h; subst h; rfl
 
+/-- **THEOREM (`serializeTxWithCpi_cpiTrace_empty`)**:
+    Every `serializeTxWithCpi` transaction begins with an empty ghost CPI trace (`cpiTrace = []`). -/
+theorem serializeTxWithCpi_cpiTrace_empty (c : Chain) (metas : List TxAccMeta) (signers : List Pubkey)
+    (ix : ByteArray) (progId : Pubkey) (hCpi : VerifyCpiHandler) :
+    (serializeTxWithCpi c metas signers ix progId hCpi).cpiTrace = [] := rfl
+
 /-- Execute one transaction against `entrypoint` with CPI handler `hCpi`, committing writable
     accounts on `.ok () sPost` and reverting atomically on `.err`. -/
 def executeChainTxnWithCpi (c : Chain) (progId : Pubkey) (entrypoint : Ptr → SolanaM Unit)

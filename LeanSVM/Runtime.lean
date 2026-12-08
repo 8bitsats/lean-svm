@@ -716,6 +716,8 @@ structure SvmState where
   /-- Optional CPI callee return-data semantics `(mem, inv) ↦ Option (programId, data)`.
       Defaults to `fun _ _ => none` (callee sets no return data; any pre-CPI return data is cleared). -/
   cpiReturnDataHandler : (UInt64 → UInt8) → CpiInvocation → Option (List UInt8 × List UInt8) := fun _ _ => none
+  /-- Ghost trace of committed (`rc = 0`) CPI invocations in chronological order. -/
+  cpiTrace : List CpiInvocation := []
 
 namespace SvmState
 
@@ -2369,7 +2371,8 @@ theorem sysTryFindProgramAddress_spec
               if windows.any (·.contains a) then proposedMem a else s.mem a,
             txDataAllocated := newTxAlloc,
             returnData := nextRetData,
-            returnDataProgramId := nextRetProgId }
+            returnDataProgramId := nextRetProgId,
+            cpiTrace := s.cpiTrace ++ [inv] }
 
 /-- **THEOREM (`sysInvokeSignedC_preserves_non_writable` — Universal Agave Write-Protection Frame)**:
     For ANY `s : SvmState` (quantified over ALL possible `s.cpiHandler` callees — even adversarial
@@ -2636,6 +2639,32 @@ theorem sysInvokeSignedC_returnData_from_callee
     · rcases hPol _ _ pid rdata hCall with rfl | hPid
       · exact absurd rfl hEmp
       · exact Or.inr ((hPair.2 hEmp).2.trans hPid)
+
+/-- **THEOREM (`sysInvokeSignedC_cpiTrace_spec` — Ghost CPI Trace Logging)**:
+    For ANY `s : SvmState` (quantified over ALL possible `s.cpiHandler` callees):
+    - On `rc = 0` commit, `s'.cpiTrace = s.cpiTrace ++ [inv]` where `inv` is the decoded `CpiInvocation`.
+    - On `rc ≠ 0` (null/bounds errors, failed `cpiPrivilegesValid`, nonzero `cpiHandler` return,
+      or `MAX_TX_DATA_ALLOC` overflow), `s'.cpiTrace = s.cpiTrace`. -/
+theorem sysInvokeSignedC_cpiTrace_spec
+    (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (s s' : SvmState) (rc : UInt64)
+    (hstep : sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen s = .ok rc s') :
+    let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+      s.callerProgramId s.txDataAllocated
+    (rc = 0 → s'.cpiTrace = s.cpiTrace ++ [inv]) ∧
+    (rc ≠ 0 → s'.cpiTrace = s.cpiTrace) := by
+  unfold sysInvokeSignedC at hstep
+  split at hstep
+  · cases hstep; exact ⟨fun h => absurd h (by decide), fun _ => rfl⟩
+  · dsimp only at hstep
+    split at hstep
+    · cases hstep; exact ⟨fun h => absurd h (by decide), fun _ => rfl⟩
+    · split at hstep
+      · rename_i hrc
+        cases hstep
+        exact ⟨fun h0 => absurd (beq_iff_eq.mpr h0) (by simpa using hrc), fun _ => rfl⟩
+      · split at hstep
+        · cases hstep; exact ⟨fun h => absurd h (by decide), fun _ => rfl⟩
+        · cases hstep; exact ⟨fun _ => rfl, fun h => absurd rfl h⟩
 
 private def readLeU64Byte (v : UInt64) (off : UInt64) : UInt8 :=
   (v >>> (off * 8)).toUInt8
