@@ -25,4 +25,5 @@ import LeanSVM.Verify.CalleeLink
 import LeanSVM.Verify.CpiLoopSpecs
 import LeanSVM.Verify.ChainLegSum
 import LeanSVM.Verify.WaterfallAlgebra
+import LeanSVM.Verify.HandlerScaffolding
 import LeanSVM.Verify.Harness
