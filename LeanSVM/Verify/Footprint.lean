@@ -379,6 +379,57 @@ theorem keccak256 (valsPtr valsLen resultPtr : UInt64)
     WritesWithin (inSpan resultPtr 32) (LeanSVM.keccak256 valsPtr valsLen resultPtr) :=
   sysKeccak256 valsPtr valsLen resultPtr h
 
+/-- Exact 32-byte write footprint for `sysBlake3`: never mutates any byte outside `[resultPtr, resultPtr + 32)`. -/
+theorem sysBlake3 (valsPtr valsLen resultPtr : UInt64)
+    (h : resultPtr.toNat + 32 ≤ 2 ^ 64) :
+    WritesWithin (inSpan resultPtr 32) (LeanSVM.sysBlake3 valsPtr valsLen resultPtr) := by
+  intro s rc s' hok x hx
+  have hiff := (sysBlake3_ok_iff valsPtr valsLen resultPtr rc s s').mp hok
+  rw [hiff.2.2.2.2]
+  have hlen32 : (Blake3.hash (s.readSliceVec valsPtr valsLen.toNat)).length = 32 :=
+    Blake3.hash_length _
+  have h32 : (32 : UInt64).toNat = 32 := rfl
+  unfold inSpan at hx
+  exact SvmState.writeBytes_mem_outside s resultPtr _ x
+    (by rw [hlen32]; exact h) (by rw [hlen32]; omega)
+
+/-- Exact 32-byte write footprint for `blake3`: never mutates any byte outside `[resultPtr, resultPtr + 32)`. -/
+theorem blake3 (valsPtr valsLen resultPtr : UInt64)
+    (h : resultPtr.toNat + 32 ≤ 2 ^ 64) :
+    WritesWithin (inSpan resultPtr 32) (LeanSVM.blake3 valsPtr valsLen resultPtr) :=
+  sysBlake3 valsPtr valsLen resultPtr h
+
+/-- Exact 64-byte write footprint for `sysSecp256k1Recover`: never mutates any byte outside `[resultPtr, resultPtr + 64)`. -/
+theorem sysSecp256k1Recover (hashPtr recoveryId sigPtr resultPtr : UInt64)
+    (h : resultPtr.toNat + 64 ≤ 2 ^ 64) :
+    WritesWithin (inSpan resultPtr 64)
+      (LeanSVM.sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr) := by
+  intro s rc s' hok x hx
+  have hiff := (sysSecp256k1Recover_ok_iff hashPtr recoveryId sigPtr resultPtr rc s s').mp hok
+  rcases hiff.2.2.2 with ⟨_, _, rfl⟩ | ⟨_, hm⟩
+  · rfl
+  · cases hH : s.secp256k1RecoverHandler (ByteArray.mk (s.readBytes hashPtr 32).toArray)
+        recoveryId (ByteArray.mk (s.readBytes sigPtr 64).toArray) with
+    | error code =>
+      dsimp only at hm; rw [hH] at hm; rw [hm.2]
+    | ok pk =>
+      dsimp only at hm; rw [hH] at hm
+      rcases hm with ⟨hsz, _, rfl⟩ | ⟨_, _, rfl⟩
+      · have hlen64 : pk.data.toList.length = 64 := by
+          rw [Array.length_toList]; exact hsz
+        have h64 : (64 : UInt64).toNat = 64 := rfl
+        unfold inSpan at hx
+        exact SvmState.writeBytes_mem_outside s resultPtr pk.data.toList x
+          (by rw [hlen64]; exact h) (by rw [hlen64]; omega)
+      · rfl
+
+/-- Exact 64-byte write footprint for `secp256k1Recover`: never mutates any byte outside `[resultPtr, resultPtr + 64)`. -/
+theorem secp256k1Recover (hashPtr recoveryId sigPtr resultPtr : UInt64)
+    (h : resultPtr.toNat + 64 ≤ 2 ^ 64) :
+    WritesWithin (inSpan resultPtr 64)
+      (LeanSVM.secp256k1Recover hashPtr recoveryId sigPtr resultPtr) :=
+  sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr h
+
 /-- `setReturnData` never modifies virtual memory (`s'.mem = s.mem`). -/
 theorem setReturnData (bytesPtr len : UInt64) :
     WritesWithin (fun _ => False) (LeanSVM.setReturnData bytesPtr len) := by
@@ -513,6 +564,67 @@ theorem sysKeccak256_preservesStackSp (valsPtr valsLen resultPtr : UInt64) :
 theorem keccak256_preservesStackSp (valsPtr valsLen resultPtr : UInt64) :
     PreservesStackSp (LeanSVM.keccak256 valsPtr valsLen resultPtr) :=
   sysKeccak256_preservesStackSp valsPtr valsLen resultPtr
+
+theorem sysBlake3_preservesMeta (valsPtr valsLen resultPtr : UInt64) :
+    PreservesMeta (LeanSVM.sysBlake3 valsPtr valsLen resultPtr) := by
+  intro s rc s' hok
+  have hiff := (sysBlake3_ok_iff valsPtr valsLen resultPtr rc s s').mp hok
+  rw [hiff.2.2.2.2]
+  exact (writeBytes_meta_stackSp s resultPtr _).2
+
+theorem blake3_preservesMeta (valsPtr valsLen resultPtr : UInt64) :
+    PreservesMeta (LeanSVM.blake3 valsPtr valsLen resultPtr) :=
+  sysBlake3_preservesMeta valsPtr valsLen resultPtr
+
+theorem sysBlake3_preservesStackSp (valsPtr valsLen resultPtr : UInt64) :
+    PreservesStackSp (LeanSVM.sysBlake3 valsPtr valsLen resultPtr) := by
+  intro s rc s' hok
+  have hiff := (sysBlake3_ok_iff valsPtr valsLen resultPtr rc s s').mp hok
+  rw [hiff.2.2.2.2]
+  exact (writeBytes_meta_stackSp s resultPtr _).1
+
+theorem blake3_preservesStackSp (valsPtr valsLen resultPtr : UInt64) :
+    PreservesStackSp (LeanSVM.blake3 valsPtr valsLen resultPtr) :=
+  sysBlake3_preservesStackSp valsPtr valsLen resultPtr
+
+theorem sysSecp256k1Recover_preservesMeta (hashPtr recoveryId sigPtr resultPtr : UInt64) :
+    PreservesMeta (LeanSVM.sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr) := by
+  intro s rc s' hok
+  have hiff := (sysSecp256k1Recover_ok_iff hashPtr recoveryId sigPtr resultPtr rc s s').mp hok
+  rcases hiff.2.2.2 with ⟨_, _, rfl⟩ | ⟨_, hm⟩
+  · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · cases hH : s.secp256k1RecoverHandler (ByteArray.mk (s.readBytes hashPtr 32).toArray)
+        recoveryId (ByteArray.mk (s.readBytes sigPtr 64).toArray) with
+    | error code =>
+      dsimp only at hm; rw [hH] at hm; rw [hm.2]; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    | ok pk =>
+      dsimp only at hm; rw [hH] at hm
+      rcases hm with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩
+      · exact (writeBytes_meta_stackSp s resultPtr _).2
+      · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem secp256k1Recover_preservesMeta (hashPtr recoveryId sigPtr resultPtr : UInt64) :
+    PreservesMeta (LeanSVM.secp256k1Recover hashPtr recoveryId sigPtr resultPtr) :=
+  sysSecp256k1Recover_preservesMeta hashPtr recoveryId sigPtr resultPtr
+
+theorem sysSecp256k1Recover_preservesStackSp (hashPtr recoveryId sigPtr resultPtr : UInt64) :
+    PreservesStackSp (LeanSVM.sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr) := by
+  intro s rc s' hok
+  have hiff := (sysSecp256k1Recover_ok_iff hashPtr recoveryId sigPtr resultPtr rc s s').mp hok
+  rcases hiff.2.2.2 with ⟨_, _, rfl⟩ | ⟨_, hm⟩
+  · rfl
+  · cases hH : s.secp256k1RecoverHandler (ByteArray.mk (s.readBytes hashPtr 32).toArray)
+        recoveryId (ByteArray.mk (s.readBytes sigPtr 64).toArray) with
+    | error code => dsimp only at hm; rw [hH] at hm; rw [hm.2]
+    | ok pk =>
+      dsimp only at hm; rw [hH] at hm
+      rcases hm with ⟨_, _, rfl⟩ | ⟨_, _, rfl⟩
+      · exact (writeBytes_meta_stackSp s resultPtr _).1
+      · rfl
+
+theorem secp256k1Recover_preservesStackSp (hashPtr recoveryId sigPtr resultPtr : UInt64) :
+    PreservesStackSp (LeanSVM.secp256k1Recover hashPtr recoveryId sigPtr resultPtr) :=
+  sysSecp256k1Recover_preservesStackSp hashPtr recoveryId sigPtr resultPtr
 
 theorem sysInvokeSignedC_preservesMeta (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) :
     PreservesMeta (LeanSVM.sysInvokeSignedC ixPtr infosPtr infosLen seedsPtr seedsLen) := by
@@ -662,20 +774,22 @@ structure StateAgreeOn (R : UInt64 → Prop) (s1 s2 : SvmState) : Prop where
   caller_eq     : s1.callerProgramId = s2.callerProgramId
   txAlloc_eq    : s1.txDataAllocated = s2.txDataAllocated
   cpi_eq        : s1.cpiHandler = s2.cpiHandler
+  secp256k1_eq  : s1.secp256k1RecoverHandler = s2.secp256k1RecoverHandler
 
 theorem StateAgreeOn.refl (R : UInt64 → Prop) (s : SvmState) : StateAgreeOn R s s :=
-  ⟨fun _ _ => rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  ⟨fun _ _ => rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem StateAgreeOn.symm {R : UInt64 → Prop} {s1 s2 : SvmState}
     (h : StateAgreeOn R s1 s2) : StateAgreeOn R s2 s1 :=
   ⟨fun x hx => (h.mem_eq x hx).symm, h.stackSp_eq.symm, h.slot_eq.symm, h.epochStart_eq.symm,
    h.epoch_eq.symm, h.leaderEp_eq.symm, h.unixTs_eq.symm, h.rent_eq.symm, h.caller_eq.symm,
-   h.txAlloc_eq.symm, h.cpi_eq.symm⟩
+   h.txAlloc_eq.symm, h.cpi_eq.symm, h.secp256k1_eq.symm⟩
 
 theorem StateAgreeOn.mono {R1 R2 : UInt64 → Prop} {s1 s2 : SvmState}
     (hSub : ∀ x, R1 x → R2 x) (h : StateAgreeOn R2 s1 s2) : StateAgreeOn R1 s1 s2 :=
   ⟨fun x hx => h.mem_eq x (hSub x hx), h.stackSp_eq, h.slot_eq, h.epochStart_eq,
-   h.epoch_eq, h.leaderEp_eq, h.unixTs_eq, h.rent_eq, h.caller_eq, h.txAlloc_eq, h.cpi_eq⟩
+   h.epoch_eq, h.leaderEp_eq, h.unixTs_eq, h.rent_eq, h.caller_eq, h.txAlloc_eq, h.cpi_eq,
+   h.secp256k1_eq⟩
 
 theorem StateAgreeOn.writeU8 {R : UInt64 → Prop} {s1 s2 : SvmState}
     (h : StateAgreeOn R s1 s2) (p : UInt64) (v : UInt8) :
@@ -686,7 +800,7 @@ theorem StateAgreeOn.writeU8 {R : UInt64 → Prop} {s1 s2 : SvmState}
       · simp [hxp]
       · simp [hxp, h.mem_eq x hx],
    h.stackSp_eq, h.slot_eq, h.epochStart_eq, h.epoch_eq, h.leaderEp_eq,
-   h.unixTs_eq, h.rent_eq, h.caller_eq, h.txAlloc_eq, h.cpi_eq⟩
+   h.unixTs_eq, h.rent_eq, h.caller_eq, h.txAlloc_eq, h.cpi_eq, h.secp256k1_eq⟩
 
 theorem StateAgreeOn.writeU16 {R : UInt64 → Prop} {s1 s2 : SvmState}
     (h : StateAgreeOn R s1 s2) (p : UInt64) (v : UInt16) :
@@ -757,7 +871,7 @@ theorem weaken {α : Type} {R1 R2 : UInt64 → Prop} {m : SolanaM α}
   · rcases h1 with ⟨ha, hag', hpt⟩
     refine ⟨ha, ⟨fun x hx2 => hpt x (hag.mem_eq x hx2), hag'.stackSp_eq, hag'.slot_eq,
       hag'.epochStart_eq, hag'.epoch_eq, hag'.leaderEp_eq, hag'.unixTs_eq, hag'.rent_eq,
-      hag'.caller_eq, hag'.txAlloc_eq, hag'.cpi_eq⟩, hpt⟩
+      hag'.caller_eq, hag'.txAlloc_eq, hag'.cpi_eq, hag'.secp256k1_eq⟩, hpt⟩
   · exact h1
 
 theorem pure {α : Type} (R : UInt64 → Prop) (a : α) :
@@ -954,7 +1068,7 @@ theorem stackAlloc (size : UInt64) : ReadsWithin (fun _ => False) (LeanSVM.stack
   refine ⟨congrArg (· - ((size + 7) &&& 0xFFFFFFFFFFFFFFF8)) hag.stackSp_eq,
     ⟨hag.mem_eq, congrArg (· - ((size + 7) &&& 0xFFFFFFFFFFFFFFF8)) hag.stackSp_eq,
      hag.slot_eq, hag.epochStart_eq, hag.epoch_eq, hag.leaderEp_eq,
-     hag.unixTs_eq, hag.rent_eq, hag.caller_eq, hag.txAlloc_eq, hag.cpi_eq⟩,
+     hag.unixTs_eq, hag.rent_eq, hag.caller_eq, hag.txAlloc_eq, hag.cpi_eq, hag.secp256k1_eq⟩,
     fun _ hx => hx⟩
 
 theorem pubkeyEq (p1 p2 : Ptr) (h1 : p1.toNat + 32 ≤ 2 ^ 64) (h2 : p2.toNat + 32 ≤ 2 ^ 64) :
@@ -1078,6 +1192,119 @@ theorem keccak256_single_slice_noninterference {R : UInt64 → Prop} (valsPtr re
   simp only [hOne, SvmState.readSliceVec, List.append_nil, ← hPtrEq, ← hLenEq]
   exact readBytes_eq_of_mem_agree s1 s2 (s1.readU64 valsPtr) (s1.readU64 (valsPtr + 8)).toNat
     hDataNW (fun x hx => hag.mem_eq x (hDataIn x hx))
+
+/-- Zero-slice `sysBlake3` (`valsLen = 0`) reads no memory at all. -/
+theorem sysBlake3_zero (valsPtr resultPtr : UInt64) :
+    ReadsWithin (fun _ => False) (LeanSVM.sysBlake3 valsPtr 0 resultPtr) := by
+  intro s1 s2 hag
+  unfold LeanSVM.sysBlake3
+  cases hcond : (resultPtr == 0 || ((0 : UInt64) != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+      (0 : UInt64) > 20000)
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    have hzero : (0 : UInt64).toNat = 0 := rfl
+    simp only [hzero, SvmState.readSliceVec]
+    exact ⟨trivial, hag.writeBytes resultPtr _, fun x hx => writeBytes_mem_eq_of_eq s1 s2 resultPtr x _ hx⟩
+  · simp only [↓reduceIte]
+
+/-- Zero-slice `blake3` (`valsLen = 0`) reads no memory at all. -/
+theorem blake3_zero (valsPtr resultPtr : UInt64) :
+    ReadsWithin (fun _ => False) (LeanSVM.blake3 valsPtr 0 resultPtr) :=
+  sysBlake3_zero valsPtr resultPtr
+
+/-- General read-footprint non-interference for `sysBlake3` / `blake3`. -/
+theorem blake3_of_readSliceVec_eq {R : UInt64 → Prop} (valsPtr valsLen resultPtr : UInt64)
+    {s1 s2 : SvmState} (hag : StateAgreeOn R s1 s2)
+    (hSlice : s1.readSliceVec valsPtr valsLen.toNat = s2.readSliceVec valsPtr valsLen.toNat) :
+    match LeanSVM.blake3 valsPtr valsLen resultPtr s1,
+          LeanSVM.blake3 valsPtr valsLen resultPtr s2 with
+    | .ok a1 s1', .ok a2 s2' =>
+        a1 = a2 ∧ StateAgreeOn R s1' s2' ∧
+        ∀ x, s1.mem x = s2.mem x → s1'.mem x = s2'.mem x
+    | .err e1 _, .err e2 _ => e1 = e2
+    | _, _ => False := by
+  unfold LeanSVM.blake3 LeanSVM.sysBlake3
+  cases hcond : (resultPtr == 0 || (valsLen != 0 && (valsPtr == 0 || valsPtr.toNat % 8 != 0)) ||
+      valsLen > 20000)
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hSlice]
+    exact ⟨trivial, hag.writeBytes resultPtr _, fun x hx => writeBytes_mem_eq_of_eq s1 s2 resultPtr x _ hx⟩
+  · simp only [↓reduceIte]
+
+/-- Single-slice (`valsLen = 1`) read-footprint non-interference for `blake3`. -/
+theorem blake3_single_slice_noninterference {R : UInt64 → Prop} (valsPtr resultPtr : UInt64)
+    {s1 s2 : SvmState} (hag : StateAgreeOn R s1 s2)
+    (hDescNW : valsPtr.toNat + 16 ≤ 2 ^ 64)
+    (hDescIn : ∀ x, inSpan valsPtr 16 x → R x)
+    (hDataNW : (s1.readU64 valsPtr).toNat + (s1.readU64 (valsPtr + 8)).toNat ≤ 2 ^ 64)
+    (hDataIn : ∀ x, inSpanNat (s1.readU64 valsPtr) (s1.readU64 (valsPtr + 8)).toNat x → R x) :
+    match LeanSVM.blake3 valsPtr 1 resultPtr s1,
+          LeanSVM.blake3 valsPtr 1 resultPtr s2 with
+    | .ok a1 s1', .ok a2 s2' =>
+        a1 = a2 ∧ StateAgreeOn R s1' s2' ∧
+        ∀ x, s1.mem x = s2.mem x → s1'.mem x = s2'.mem x
+    | .err e1 _, .err e2 _ => e1 = e2
+    | _, _ => False := by
+  have h16 : (16 : UInt64).toNat = 16 := rfl
+  have h8 : (8 : UInt64).toNat = 8 := rfl
+  have hPtrEq : s1.readU64 valsPtr = s2.readU64 valsPtr :=
+    readU64_eq_of_memEqRange (by omega) fun x hx =>
+      hag.mem_eq x (hDescIn x (by unfold inSpan at hx ⊢; omega))
+  have hVP8 : (valsPtr + 8).toNat = valsPtr.toNat + 8 := by
+    rw [u64_add_toNat_noWrap (by omega), h8]
+  have hLenEq : s1.readU64 (valsPtr + 8) = s2.readU64 (valsPtr + 8) :=
+    readU64_eq_of_memEqRange (by omega) fun x hx =>
+      hag.mem_eq x (hDescIn x (by unfold inSpan at hx ⊢; omega))
+  have hOne : (1 : UInt64).toNat = 1 := rfl
+  apply blake3_of_readSliceVec_eq valsPtr 1 resultPtr hag
+  simp only [hOne, SvmState.readSliceVec, List.append_nil, ← hPtrEq, ← hLenEq]
+  exact readBytes_eq_of_mem_agree s1 s2 (s1.readU64 valsPtr) (s1.readU64 (valsPtr + 8)).toNat
+    hDataNW (fun x hx => hag.mem_eq x (hDataIn x hx))
+
+/-- Read-footprint non-interference for `sysSecp256k1Recover`: only reads `[hashPtr, hashPtr + 32)`
+    and `[sigPtr, sigPtr + 64)`. -/
+theorem sysSecp256k1Recover (hashPtr recoveryId sigPtr resultPtr : UInt64)
+    (hHashNW : hashPtr.toNat + 32 ≤ 2 ^ 64) (hSigNW : sigPtr.toNat + 64 ≤ 2 ^ 64) :
+    ReadsWithin (fun x => inSpan hashPtr 32 x ∨ inSpan sigPtr 64 x)
+      (LeanSVM.sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr) := by
+  intro s1 s2 hag
+  unfold LeanSVM.sysSecp256k1Recover
+  cases hcond : (resultPtr == 0 || hashPtr == 0 || sigPtr == 0)
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    by_cases hgt : recoveryId > 3
+    · simp only [hgt, ↓reduceIte]; exact ⟨trivial, hag, fun _ hx => hx⟩
+    · simp only [hgt, ↓reduceIte]
+      have h32 : (32 : UInt64).toNat = 32 := rfl
+      have h64 : (64 : UInt64).toNat = 64 := rfl
+      have hHashEq : s1.readBytes hashPtr 32 = s2.readBytes hashPtr 32 :=
+        readBytes_eq_of_mem_agree s1 s2 hashPtr 32 hHashNW fun x hx =>
+          hag.mem_eq x (Or.inl (by unfold inSpan; unfold inSpanNat at hx; omega))
+      have hSigEq : s1.readBytes sigPtr 64 = s2.readBytes sigPtr 64 :=
+        readBytes_eq_of_mem_agree s1 s2 sigPtr 64 hSigNW fun x hx =>
+          hag.mem_eq x (Or.inr (by unfold inSpan; unfold inSpanNat at hx; omega))
+      rw [hHashEq, hSigEq, hag.secp256k1_eq]
+      cases s2.secp256k1RecoverHandler (ByteArray.mk (s2.readBytes hashPtr 32).toArray)
+          recoveryId (ByteArray.mk (s2.readBytes sigPtr 64).toArray) with
+      | ok pk =>
+        dsimp only
+        by_cases hsz : pk.size == 64
+        · simp only [hsz, ↓reduceIte]
+          exact ⟨trivial, hag.writeBytes resultPtr _, fun x hx => writeBytes_mem_eq_of_eq s1 s2 resultPtr x _ hx⟩
+        · simp only [hsz, Bool.false_eq_true, ↓reduceIte]
+          exact ⟨trivial, hag, fun _ hx => hx⟩
+      | error code =>
+        dsimp only
+        by_cases hc : code == 1 || code == 2 || code == 3
+        · simp only [hc, ↓reduceIte]; exact ⟨trivial, hag, fun _ hx => hx⟩
+        · simp only [hc, Bool.false_eq_true, ↓reduceIte]; exact ⟨trivial, hag, fun _ hx => hx⟩
+  · simp only [↓reduceIte]
+
+/-- Read-footprint non-interference for `secp256k1Recover`: only reads `[hashPtr, hashPtr + 32)`
+    and `[sigPtr, sigPtr + 64)`. -/
+theorem secp256k1Recover (hashPtr recoveryId sigPtr resultPtr : UInt64)
+    (hHashNW : hashPtr.toNat + 32 ≤ 2 ^ 64) (hSigNW : sigPtr.toNat + 64 ≤ 2 ^ 64) :
+    ReadsWithin (fun x => inSpan hashPtr 32 x ∨ inSpan sigPtr 64 x)
+      (LeanSVM.secp256k1Recover hashPtr recoveryId sigPtr resultPtr) :=
+  sysSecp256k1Recover hashPtr recoveryId sigPtr resultPtr hHashNW hSigNW
 
 end ReadsWithin
 

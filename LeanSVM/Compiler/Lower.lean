@@ -869,8 +869,8 @@ def hardwareIntrinsicRuntimeArity? : Name → Option Nat
   | ``LeanSVM.sysSetReturnData => some 2
   | ``LeanSVM.sysLogComputeUnits => some 0
   | ``LeanSVM.sysMemcpy | ``LeanSVM.sysMemset | ``LeanSVM.sysSha256 | ``LeanSVM.sysKeccak256
-  | ``LeanSVM.sysGetReturnData => some 3
-  | ``LeanSVM.sysMemcmp | ``LeanSVM.sysCreateProgramAddress => some 4
+  | ``LeanSVM.sysBlake3 | ``LeanSVM.sysGetReturnData => some 3
+  | ``LeanSVM.sysMemcmp | ``LeanSVM.sysCreateProgramAddress | ``LeanSVM.sysSecp256k1Recover => some 4
   | ``LeanSVM.sysLog64 | ``LeanSVM.sysInvokeSignedC
   | ``LeanSVM.sysTryFindProgramAddress => some 5
   | _ => none
@@ -1076,6 +1076,21 @@ private def tryLowerPrimitiveBody (baseName : Name) (isRedArg : Bool) (vals nonE
     let r2 ← valToReg (vals.getD 2 .erased)
     let res ← freshVReg
     emit (.syscall (some res) "sol_keccak256" #[r0, r1, r2])
+    return some (.ctorVal 0 #[.reg res, .erased])
+  | ``LeanSVM.sysBlake3 =>
+    let r0 ← valToReg (vals.getD 0 .erased)
+    let r1 ← valToReg (vals.getD 1 .erased)
+    let r2 ← valToReg (vals.getD 2 .erased)
+    let res ← freshVReg
+    emit (.syscall (some res) "sol_blake3" #[r0, r1, r2])
+    return some (.ctorVal 0 #[.reg res, .erased])
+  | ``LeanSVM.sysSecp256k1Recover =>
+    let r0 ← valToReg (vals.getD 0 .erased)
+    let r1 ← valToReg (vals.getD 1 .erased)
+    let r2 ← valToReg (vals.getD 2 .erased)
+    let r3 ← valToReg (vals.getD 3 .erased)
+    let res ← freshVReg
+    emit (.syscall (some res) "sol_secp256k1_recover" #[r0, r1, r2, r3])
     return some (.ctorVal 0 #[.reg res, .erased])
   | ``LeanSVM.sysGetClock =>
     let r0 ← valToReg (vals.getD 0 .erased)
@@ -1460,7 +1475,8 @@ private partial def containsSyscall (c : Code .pure) : Bool :=
       | .const n _ _ _ =>
         let (baseName, _) := stripRedArg n
         baseName == ``LeanSVM.sysGetClock || baseName == ``LeanSVM.sysSha256 ||
-        baseName == ``LeanSVM.sysKeccak256 || baseName == ``LeanSVM.sysInvokeSignedC ||
+        baseName == ``LeanSVM.sysKeccak256 || baseName == ``LeanSVM.sysBlake3 ||
+        baseName == ``LeanSVM.sysSecp256k1Recover || baseName == ``LeanSVM.sysInvokeSignedC ||
         baseName == ``LeanSVM.sysCreateProgramAddress || baseName == ``LeanSVM.sysTryFindProgramAddress ||
         baseName == ``LeanSVM.sysGetReturnData
       | _ => false
@@ -1483,6 +1499,7 @@ private def isNonPointerPropagatingPrim (baseName : Name) : Bool :=
   baseName == ``LeanSVM.sysLogComputeUnits || baseName == ``LeanSVM.sysMemcpy ||
   baseName == ``LeanSVM.sysMemset || baseName == ``LeanSVM.sysMemcmp ||
   baseName == ``LeanSVM.sysSha256 || baseName == ``LeanSVM.sysKeccak256 ||
+  baseName == ``LeanSVM.sysBlake3 || baseName == ``LeanSVM.sysSecp256k1Recover ||
   baseName == ``LeanSVM.sysGetClock ||
   baseName == ``LeanSVM.sysGetRent || baseName == ``LeanSVM.sysSetReturnData ||
   baseName == ``LeanSVM.sysGetReturnData || baseName == ``LeanSVM.sysCreateProgramAddress ||

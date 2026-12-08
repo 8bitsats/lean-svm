@@ -257,6 +257,16 @@ theorem hashSyscallName_sol_keccak256 :
     hashSyscallName "sol_keccak256" = 0xd7793abb := by
   decide +kernel
 
+/-- Kernel-checked Murmur3-32 sBPF static syscall hash for `"sol_blake3"`. -/
+theorem hashSyscallName_sol_blake3 :
+    hashSyscallName "sol_blake3" = 0x174c5122 := by
+  decide +kernel
+
+/-- Kernel-checked Murmur3-32 sBPF static syscall hash for `"sol_secp256k1_recover"`. -/
+theorem hashSyscallName_sol_secp256k1_recover :
+    hashSyscallName "sol_secp256k1_recover" = 0x17e40350 := by
+  decide +kernel
+
 /-! ### Assembler (2-pass label resolution -> raw sBPF v3 `.text`, zero relocations) -/
 
 /-- Result of assembling a symbolic sBPF v3 instruction list. -/

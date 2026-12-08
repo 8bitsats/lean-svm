@@ -9,3 +9,4 @@ import Examples.BondingCurve
 import Examples.CompilerRegression
 import Examples.CertifiedCounter
 import Examples.PdaReturnData
+import Examples.Blake3Secp256k1

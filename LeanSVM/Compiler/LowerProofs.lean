@@ -778,6 +778,8 @@ theorem hardwareIntrinsicRuntimeArity_complete :
     hardwareIntrinsicRuntimeArity? ``LeanSVM.sysMemcmp = some 4 ∧
     hardwareIntrinsicRuntimeArity? ``LeanSVM.sysSha256 = some 3 ∧
     hardwareIntrinsicRuntimeArity? ``LeanSVM.sysKeccak256 = some 3 ∧
+    hardwareIntrinsicRuntimeArity? ``LeanSVM.sysBlake3 = some 3 ∧
+    hardwareIntrinsicRuntimeArity? ``LeanSVM.sysSecp256k1Recover = some 4 ∧
     hardwareIntrinsicRuntimeArity? ``LeanSVM.sysGetClock = some 1 ∧
     hardwareIntrinsicRuntimeArity? ``LeanSVM.sysGetRent = some 1 ∧
     hardwareIntrinsicRuntimeArity? ``LeanSVM.sysSetReturnData = some 2 ∧
@@ -785,7 +787,7 @@ theorem hardwareIntrinsicRuntimeArity_complete :
     hardwareIntrinsicRuntimeArity? ``LeanSVM.sysCreateProgramAddress = some 4 ∧
     hardwareIntrinsicRuntimeArity? ``LeanSVM.sysTryFindProgramAddress = some 5 ∧
     hardwareIntrinsicRuntimeArity? ``LeanSVM.sysInvokeSignedC = some 5 := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- **THEOREM (`stripRedArg_sound`)**:
     Exact characterization of `Lower.stripRedArg` on both `._redArg` and non-`_redArg` names. -/
