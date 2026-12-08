@@ -314,6 +314,220 @@ fn test_hashcheck() {
     );
 }
 
+fn decode_hex32(s: &str) -> [u8; 32] {
+    let bytes = s.as_bytes();
+    assert_eq!(bytes.len(), 64, "expected 64 hex chars, got {}", bytes.len());
+    let hex_val = |c: u8| -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => panic!("invalid hex char: {}", c as char),
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = (hex_val(bytes[2 * i]) << 4) | hex_val(bytes[2 * i + 1]);
+    }
+    out
+}
+
+fn load_lean_keccak_vectors() -> Vec<[u8; 32]> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("build")
+        .join("keccak_vectors.txt");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    let mut vectors = Vec::with_capacity(1030);
+    for (idx, line) in text.lines().enumerate() {
+        let mut parts = line.split_whitespace();
+        let len: usize = parts
+            .next()
+            .expect("missing length in keccak_vectors.txt")
+            .parse()
+            .expect("bad length in keccak_vectors.txt");
+        let hex = parts.next().expect("missing hex digest in keccak_vectors.txt");
+        assert_eq!(len, idx, "keccak_vectors.txt out of order at {idx}");
+        vectors.push(decode_hex32(hex));
+    }
+    assert_eq!(vectors.len(), 1030, "expected 1030 Lean keccak vectors (0..=1029)");
+    vectors
+}
+
+fn test_keccak256() {
+    let so = load_so("keccak256.so");
+    let lean_vectors = load_lean_keccak_vectors();
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    let out_addr = Address::new_unique();
+    let program_id = Address::new_unique();
+    svm.add_program(program_id, &so).unwrap();
+    svm.airdrop(&payer.pubkey(), 1_000_000_000).unwrap();
+
+    // 1. Known-answer vectors matching `LeanSVM/Keccak256.lean` (plus trailing-byte preservation)
+    let a135 = vec![0x61u8; 135];
+    let seq135: Vec<u8> = (0u8..135u8).collect();
+    let a136 = vec![0x61u8; 136];
+    let a137 = vec![0x61u8; 137];
+    let a272 = vec![0x61u8; 272];
+    let kat_vectors: &[(&[u8], [u8; 32])] = &[
+        (b"", [
+            0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c,
+            0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+            0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b,
+            0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+        ]),
+        (b"abc", [
+            0x4e, 0x03, 0x65, 0x7a, 0xea, 0x45, 0xa9, 0x4f,
+            0xc7, 0xd4, 0x7b, 0xa8, 0x26, 0xc8, 0xd6, 0x67,
+            0xc0, 0xd1, 0xe6, 0xe3, 0x3a, 0x64, 0xa0, 0x36,
+            0xec, 0x44, 0xf5, 0x8f, 0xa1, 0x2d, 0x6c, 0x45,
+        ]),
+        (b"The quick brown fox jumps over the lazy dog", [
+            0x4d, 0x74, 0x1b, 0x6f, 0x1e, 0xb2, 0x9c, 0xb2,
+            0xa9, 0xb9, 0x91, 0x1c, 0x82, 0xf5, 0x6f, 0xa8,
+            0xd7, 0x3b, 0x04, 0x95, 0x9d, 0x3d, 0x9d, 0x22,
+            0x28, 0x95, 0xdf, 0x6c, 0x0b, 0x28, 0xaa, 0x15,
+        ]),
+        (&a135, [
+            0x34, 0x36, 0x7d, 0xc2, 0x48, 0xbb, 0xd8, 0x32,
+            0xf4, 0xe3, 0xe6, 0x9d, 0xfa, 0xac, 0x2f, 0x92,
+            0x63, 0x8b, 0xd0, 0xbb, 0xd1, 0x8f, 0x29, 0x12,
+            0xba, 0x4e, 0xf4, 0x54, 0x91, 0x9c, 0xf4, 0x46,
+        ]),
+        (&seq135, [
+            0xcb, 0xdf, 0xd9, 0xde, 0xe5, 0xfa, 0xad, 0x38,
+            0x18, 0xd6, 0xb0, 0x6f, 0x95, 0xa2, 0x19, 0xfd,
+            0x29, 0x0b, 0x0e, 0x17, 0x06, 0xf6, 0xa8, 0x2e,
+            0x5a, 0x59, 0x5b, 0x9c, 0xe9, 0xfa, 0xca, 0x62,
+        ]),
+        (&a136, [
+            0xa6, 0xc4, 0xd4, 0x03, 0x27, 0x9f, 0xe3, 0xe0,
+            0xaf, 0x03, 0x72, 0x9c, 0xaa, 0xda, 0x83, 0x74,
+            0xb5, 0xca, 0x54, 0xd8, 0x06, 0x53, 0x29, 0xa3,
+            0xeb, 0xca, 0xeb, 0x4b, 0x60, 0xaa, 0x38, 0x6e,
+        ]),
+        (&a137, [
+            0xd8, 0x69, 0xf6, 0x39, 0xc7, 0x04, 0x6b, 0x49,
+            0x29, 0xfc, 0x92, 0xa4, 0xd9, 0x88, 0xa8, 0xb2,
+            0x2c, 0x55, 0xfb, 0xad, 0xb8, 0x02, 0xc0, 0xc6,
+            0x6e, 0xbc, 0xd4, 0x84, 0xf1, 0x91, 0x5f, 0x39,
+        ]),
+        (&a272, [
+            0xcf, 0x7f, 0xcd, 0x4f, 0x70, 0x5e, 0xe7, 0x49,
+            0x93, 0x0d, 0x19, 0xca, 0x84, 0x56, 0x1a, 0x9b,
+            0xf6, 0x25, 0x16, 0xbd, 0x90, 0xa4, 0x71, 0x54,
+            0x5f, 0xa2, 0xf4, 0x9f, 0xdc, 0x7e, 0x63, 0xc8,
+        ]),
+        (b"ab", [
+            0x67, 0xfa, 0xd3, 0xbf, 0xa1, 0xe0, 0x32, 0x1b,
+            0xd0, 0x21, 0xca, 0x80, 0x5c, 0xe1, 0x48, 0x76,
+            0xe5, 0x0a, 0xca, 0xc8, 0xca, 0x85, 0x32, 0xed,
+            0xa8, 0xcb, 0xf9, 0x24, 0xda, 0x56, 0x51, 0x60,
+        ]),
+        (b"abcd", [
+            0x48, 0xbe, 0xd4, 0x4d, 0x1b, 0xcd, 0x12, 0x4a,
+            0x28, 0xc2, 0x7f, 0x34, 0x3a, 0x81, 0x7e, 0x5f,
+            0x52, 0x43, 0x19, 0x0d, 0x3c, 0x52, 0xbf, 0x34,
+            0x7d, 0xaf, 0x87, 0x6d, 0xe1, 0xdb, 0xbf, 0x77,
+        ]),
+        (b"abcde", [
+            0x63, 0x77, 0xc7, 0xe6, 0x60, 0x81, 0xcb, 0x65,
+            0xe4, 0x73, 0xc1, 0xb9, 0x5d, 0xb5, 0x19, 0x5a,
+            0x27, 0xd0, 0x4a, 0x71, 0x08, 0xb4, 0x68, 0x89,
+            0x02, 0x24, 0xbe, 0xdb, 0xe1, 0xa8, 0xa6, 0xeb,
+        ]),
+        (b"abcdef", [
+            0xac, 0xd0, 0xc3, 0x77, 0xfe, 0x36, 0xd5, 0xb2,
+            0x09, 0x12, 0x51, 0x85, 0xbc, 0x3a, 0xc4, 0x11,
+            0x55, 0xed, 0x1b, 0xf7, 0x10, 0x3e, 0xf9, 0xf0,
+            0xc2, 0xaf, 0xf4, 0x32, 0x04, 0x60, 0xb6, 0xdf,
+        ]),
+    ];
+
+    let mut kat_cu = 0u64;
+    for (msg, want) in kat_vectors {
+        svm.set_account(out_addr, Account {
+            lamports: 1_000_000, data: vec![0xA5u8; 64], owner: program_id, ..Default::default()
+        }).unwrap();
+        let meta = send_ix(&mut svm, &payer, &[], Instruction {
+            program_id, accounts: vec![AccountMeta::new(out_addr, false)], data: msg.to_vec(),
+        }).expect("keccak256 KAT vector failed");
+        if msg.is_empty() {
+            kat_cu = meta.compute_units_consumed;
+        }
+        let d = svm.get_account(&out_addr).unwrap().data;
+        let native = solana_keccak_hasher::hash(msg).to_bytes();
+        assert_eq!(&d[0..32], &want[..], "sol_keccak256 KAT mismatch for len={}", msg.len());
+        assert_eq!(&d[0..32], &native[..], "solana_keccak_hasher KAT mismatch for len={}", msg.len());
+        assert_eq!(&d[32..64], &[0xA5u8; 32], "trailing bytes [32..64] modified for len={}", msg.len());
+    }
+
+    // 2. Guard tests: readonly output rejected, <32-byte rejected, missing account rejected, exact 32-byte accepted
+    svm.set_account(out_addr, Account {
+        lamports: 1_000_000, data: vec![0xA5u8; 32], owner: program_id, ..Default::default()
+    }).unwrap();
+    send_ix(&mut svm, &payer, &[], Instruction {
+        program_id, accounts: vec![AccountMeta::new_readonly(out_addr, false)], data: b"ro".to_vec(),
+    }).expect_err("readonly output account MUST be rejected");
+
+    let short31 = Address::new_unique();
+    svm.set_account(short31, Account {
+        lamports: 1_000_000, data: vec![0u8; 31], owner: program_id, ..Default::default()
+    }).unwrap();
+    send_ix(&mut svm, &payer, &[], Instruction {
+        program_id, accounts: vec![AccountMeta::new(short31, false)], data: b"short31".to_vec(),
+    }).expect_err("31-byte output account (< 32) MUST be rejected");
+
+    let empty_acc = Address::new_unique();
+    svm.set_account(empty_acc, Account {
+        lamports: 1_000_000, data: vec![], owner: program_id, ..Default::default()
+    }).unwrap();
+    send_ix(&mut svm, &payer, &[], Instruction {
+        program_id, accounts: vec![AccountMeta::new(empty_acc, false)], data: b"empty0".to_vec(),
+    }).expect_err("0-byte output account (< 32) MUST be rejected");
+
+    send_ix(&mut svm, &payer, &[], Instruction {
+        program_id, accounts: vec![], data: b"missing".to_vec(),
+    }).expect_err("missing output account MUST be rejected");
+
+    let exact32 = Address::new_unique();
+    svm.set_account(exact32, Account {
+        lamports: 1_000_000, data: vec![0x5Au8; 32], owner: program_id, ..Default::default()
+    }).unwrap();
+    send_ix(&mut svm, &payer, &[], Instruction {
+        program_id, accounts: vec![AccountMeta::new(exact32, false)], data: b"exact-32".to_vec(),
+    }).expect("exact 32-byte writable output account MUST be accepted");
+    assert_eq!(
+        &svm.get_account(&exact32).unwrap().data[0..32],
+        &solana_keccak_hasher::hash(b"exact-32").to_bytes()[..],
+        "exact 32-byte account digest mismatch"
+    );
+
+    // 3. Full Lean-model vs Agave `sol_keccak256` sweep across all lengths 0..=1029
+    let sweep_out = Address::new_unique();
+    for (len, lean_want) in lean_vectors.iter().enumerate() {
+        let msg: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) % 256) as u8).collect();
+        svm.set_account(sweep_out, Account {
+            lamports: 1_000_000, data: vec![0xA5u8; 64], owner: program_id, ..Default::default()
+        }).unwrap();
+        send_ix(&mut svm, &payer, &[], Instruction {
+            program_id, accounts: vec![AccountMeta::new(sweep_out, false)], data: msg.clone(),
+        }).unwrap_or_else(|e| panic!("keccak256 sweep failed at len={len}: {e:?}"));
+        let d = svm.get_account(&sweep_out).unwrap().data;
+        let native = solana_keccak_hasher::hash(&msg).to_bytes();
+        assert_eq!(&d[0..32], &lean_want[..], "Agave sol_keccak256 vs LeanSVM.Keccak256 mismatch at len={len}");
+        assert_eq!(&d[0..32], &native[..], "Agave sol_keccak256 vs solana_keccak_hasher mismatch at len={len}");
+        assert_eq!(&d[32..64], &[0xA5u8; 32], "trailing bytes [32..64] modified at len={len}");
+    }
+
+    println!(
+        "[PASS] Keccak256    | .so = {:>6} B (certified) | 12x Lean KAT + 4x guards + 1030x (0..=1029) Lean/Agave parity | empty={} CU",
+        so.len(), kat_cu
+    );
+}
+
 /// Test Multi-SPL Token (Token A) + SPL Token-2022 (Token B) Constant-Product AMM!
 fn test_amm() {
     let so = load_so("amm.so");
@@ -1882,6 +2096,7 @@ fn main() {
     test_counter();
     test_vault();
     test_hashcheck();
+    test_keccak256();
     test_pda_return_data();
     test_amm();
     test_lending();

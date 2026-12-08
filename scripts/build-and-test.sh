@@ -15,16 +15,25 @@ lake exe lean-svm build Examples.Lending      Examples.Lending.entrypoint      -
 lake exe lean-svm build Examples.DutchAuction Examples.DutchAuction.entrypoint -o build/dutch_auction.so
 lake exe lean-svm build Examples.BondingCurve Examples.BondingCurve.entrypoint -o build/bonding_curve.so
 lake exe lean-svm build Examples.CompilerRegression Examples.CompilerRegression.entrypoint -o build/compiler_regression.so
+lake exe lean-svm build Examples.CompilerRegression Examples.CompilerRegression.keccak256Entry -o build/keccak256.so --certify
 lake exe lean-svm build Examples.PdaReturnData Examples.PdaReturnData.entrypoint -o build/pda_return_data.so --certify
+
+echo "=== 2a. Generate deterministic LeanSVM.Keccak256 parity vectors (0..=1029) ==="
+lake env lean --run scripts/gen_keccak_vectors.lean > build/keccak_vectors.txt
 
 echo "=== 2b. Verify bit-for-bit reproducible compiler builds (independent invocations) ==="
 REPRO_DIR=$(mktemp -d)
 trap 'rm -rf "$REPRO_DIR"' EXIT
-for pair in "Examples.Counter:Examples.Counter.entrypoint:counter.so" \
-            "Examples.Amm:Examples.Amm.entrypoint:amm.so" \
-            "Examples.CompilerRegression:Examples.CompilerRegression.entrypoint:compiler_regression.so"; do
-  IFS=':' read -r mod entry outf <<< "$pair"
-  lake exe lean-svm build "$mod" "$entry" -o "$REPRO_DIR/$outf" >/dev/null
+for pair in "Examples.Counter:Examples.Counter.entrypoint:counter.so:" \
+            "Examples.Amm:Examples.Amm.entrypoint:amm.so:" \
+            "Examples.CompilerRegression:Examples.CompilerRegression.entrypoint:compiler_regression.so:" \
+            "Examples.CompilerRegression:Examples.CompilerRegression.keccak256Entry:keccak256.so:--certify"; do
+  IFS=':' read -r mod entry outf extra_flag <<< "$pair"
+  if [ -n "$extra_flag" ]; then
+    lake exe lean-svm build "$mod" "$entry" -o "$REPRO_DIR/$outf" "$extra_flag" >/dev/null
+  else
+    lake exe lean-svm build "$mod" "$entry" -o "$REPRO_DIR/$outf" >/dev/null
+  fi
   cmp -s "build/$outf" "$REPRO_DIR/$outf" || {
     echo "FAIL: non-deterministic compiler output for $outf!" >&2
     exit 1
