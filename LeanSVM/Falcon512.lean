@@ -23,8 +23,8 @@
   arithmetic facts the NTT and an on-chain `u64` implementation rely on — `ψ` has order
   exactly 1024, the inverse tables are inverses, `n⁻¹` is correct, every intermediate fits
   in 64 bits, and the decoders only produce in-range coefficients.
-  Not proved here: `verify = verifySpec` for all inputs (NTT ≡ schoolbook). It is checked by
-  differential tests (`FalconVectors`) and is the next proof obligation.
+  `verify = verifySpec` for all inputs (NTT ≡ schoolbook) is proved in `LeanSVM.NttCorrect`
+  (`LeanSVM.NttCorrect.verify_eq_verifySpec`); `FalconVectors` still runs it differentially.
 -/
 import LeanSVM.Shake256
 
