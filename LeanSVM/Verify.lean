@@ -34,4 +34,5 @@ import LeanSVM.Verify.TypedStruct
 import LeanSVM.Verify.TypedAccounts
 import LeanSVM.Verify.TypedArray
 import LeanSVM.Verify.TypedCpi
+import LeanSVM.Verify.TypedProgram
 import LeanSVM.Verify.Harness

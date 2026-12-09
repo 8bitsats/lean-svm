@@ -24,6 +24,10 @@ open LeanSVM
 @[inline] def unpack2 (input : Ptr) (dupErr : UInt64 := Err.invalidAccountData) := Input.parseStrict2 input dupErr
 @[inline] def unpack3 (input : Ptr) (dupErr : UInt64 := Err.invalidAccountData) := Input.parseStrict3 input dupErr
 @[inline] def unpack4 (input : Ptr) (dupErr : UInt64 := Err.invalidAccountData) := Input.parseStrict4 input dupErr
+@[inline] def unpack5 (input : Ptr) (dupErr : UInt64 := Err.invalidAccountData) := Input.parseStrict5 input dupErr
+@[inline] def unpack6 (input : Ptr) (dupErr : UInt64 := Err.invalidAccountData) := Input.parseStrict6 input dupErr
+@[inline] def unpack7 (input : Ptr) (dupErr : UInt64 := Err.invalidAccountData) := Input.parseStrict7 input dupErr
+@[inline] def unpack8 (input : Ptr) (dupErr : UInt64 := Err.invalidAccountData) := Input.parseStrict8 input dupErr
 
 /-! ### 2. `TxSlotBundle` Construction & 1-Call Slot-Check Lifters -/
 
@@ -230,6 +234,38 @@ theorem unpack4_bundle {c : Chain} {metas : List TxAccMeta} {signers : List Pubk
   obtain ⟨rfl, hL, rfl, rfl, rfl, rfl, rfl, rfl, m0, m1, m2, m3⟩ := (serializeTx_valid_input_of_bounds c metas signers ix progId hB).parseStrict4_ok h
   have ⟨b, hnd⟩ := nonDup_of_specs (progId := progId) hB hL (fun | 0, _ => m0 | 1, _ => m1 | 2, _ => m2 | 3, _ => m3); exact ⟨rfl, b, hnd, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+theorem unpack5_bundle {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (hB : AgaveTxBounds c metas signers ix) {dupErr : UInt64} {a0 a1 a2 a3 a4 : AccountView} {ixS : ByteSlice} {pid : Ptr} {s' : SvmState}
+    (h : unpack5 ACC_MEM_LO dupErr (serializeTx c metas signers ix progId) = .ok (a0, a1, a2, a3, a4, ixS, pid) s') :
+    s' = serializeTx c metas signers ix progId ∧ ∃ b : TxSlotBundle c metas signers ix progId 5, (∀ i, b.nonDup i = true) ∧
+      a0 = b.slotPtr 0 ∧ a1 = b.slotPtr 1 ∧ a2 = b.slotPtr 2 ∧ a3 = b.slotPtr 3 ∧ a4 = b.slotPtr 4 ∧ ixS = { ptr := afterAccsPtr ACC_MEM_LO b.specs + 8, len := UInt64.ofNat ix.size } ∧ pid = b.progIdPtr := by
+  obtain ⟨rfl, hL, rfl, rfl, rfl, rfl, rfl, rfl, rfl, m0, m1, m2, m3, m4⟩ := (serializeTx_valid_input_of_bounds c metas signers ix progId hB).parseStrict5_ok h
+  have ⟨b, hnd⟩ := nonDup_of_specs (progId := progId) hB hL (fun | 0, _ => m0 | 1, _ => m1 | 2, _ => m2 | 3, _ => m3 | 4, _ => m4); exact ⟨rfl, b, hnd, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem unpack6_bundle {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (hB : AgaveTxBounds c metas signers ix) {dupErr : UInt64} {a0 a1 a2 a3 a4 a5 : AccountView} {ixS : ByteSlice} {pid : Ptr} {s' : SvmState}
+    (h : unpack6 ACC_MEM_LO dupErr (serializeTx c metas signers ix progId) = .ok (a0, a1, a2, a3, a4, a5, ixS, pid) s') :
+    s' = serializeTx c metas signers ix progId ∧ ∃ b : TxSlotBundle c metas signers ix progId 6, (∀ i, b.nonDup i = true) ∧
+      a0 = b.slotPtr 0 ∧ a1 = b.slotPtr 1 ∧ a2 = b.slotPtr 2 ∧ a3 = b.slotPtr 3 ∧ a4 = b.slotPtr 4 ∧ a5 = b.slotPtr 5 ∧ ixS = { ptr := afterAccsPtr ACC_MEM_LO b.specs + 8, len := UInt64.ofNat ix.size } ∧ pid = b.progIdPtr := by
+  obtain ⟨rfl, hL, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, m0, m1, m2, m3, m4, m5⟩ := (serializeTx_valid_input_of_bounds c metas signers ix progId hB).parseStrict6_ok h
+  have ⟨b, hnd⟩ := nonDup_of_specs (progId := progId) hB hL (fun | 0, _ => m0 | 1, _ => m1 | 2, _ => m2 | 3, _ => m3 | 4, _ => m4 | 5, _ => m5); exact ⟨rfl, b, hnd, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem unpack7_bundle {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (hB : AgaveTxBounds c metas signers ix) {dupErr : UInt64} {a0 a1 a2 a3 a4 a5 a6 : AccountView} {ixS : ByteSlice} {pid : Ptr} {s' : SvmState}
+    (h : unpack7 ACC_MEM_LO dupErr (serializeTx c metas signers ix progId) = .ok (a0, a1, a2, a3, a4, a5, a6, ixS, pid) s') :
+    s' = serializeTx c metas signers ix progId ∧ ∃ b : TxSlotBundle c metas signers ix progId 7, (∀ i, b.nonDup i = true) ∧
+      a0 = b.slotPtr 0 ∧ a1 = b.slotPtr 1 ∧ a2 = b.slotPtr 2 ∧ a3 = b.slotPtr 3 ∧ a4 = b.slotPtr 4 ∧ a5 = b.slotPtr 5 ∧ a6 = b.slotPtr 6 ∧ ixS = { ptr := afterAccsPtr ACC_MEM_LO b.specs + 8, len := UInt64.ofNat ix.size } ∧ pid = b.progIdPtr := by
+  obtain ⟨rfl, hL, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, m0, m1, m2, m3, m4, m5, m6⟩ := (serializeTx_valid_input_of_bounds c metas signers ix progId hB).parseStrict7_ok h
+  have ⟨b, hnd⟩ := nonDup_of_specs (progId := progId) hB hL (fun | 0, _ => m0 | 1, _ => m1 | 2, _ => m2 | 3, _ => m3 | 4, _ => m4 | 5, _ => m5 | 6, _ => m6); exact ⟨rfl, b, hnd, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem unpack8_bundle {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (hB : AgaveTxBounds c metas signers ix) {dupErr : UInt64} {a0 a1 a2 a3 a4 a5 a6 a7 : AccountView} {ixS : ByteSlice} {pid : Ptr} {s' : SvmState}
+    (h : unpack8 ACC_MEM_LO dupErr (serializeTx c metas signers ix progId) = .ok (a0, a1, a2, a3, a4, a5, a6, a7, ixS, pid) s') :
+    s' = serializeTx c metas signers ix progId ∧ ∃ b : TxSlotBundle c metas signers ix progId 8, (∀ i, b.nonDup i = true) ∧
+      a0 = b.slotPtr 0 ∧ a1 = b.slotPtr 1 ∧ a2 = b.slotPtr 2 ∧ a3 = b.slotPtr 3 ∧ a4 = b.slotPtr 4 ∧ a5 = b.slotPtr 5 ∧ a6 = b.slotPtr 6 ∧ a7 = b.slotPtr 7 ∧ ixS = { ptr := afterAccsPtr ACC_MEM_LO b.specs + 8, len := UInt64.ofNat ix.size } ∧ pid = b.progIdPtr := by
+  obtain ⟨rfl, hL, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, m0, m1, m2, m3, m4, m5, m6, m7⟩ := (serializeTx_valid_input_of_bounds c metas signers ix progId hB).parseStrict8_ok h
+  have ⟨b, hnd⟩ := nonDup_of_specs (progId := progId) hB hL (fun | 0, _ => m0 | 1, _ => m1 | 2, _ => m2 | 3, _ => m3 | 4, _ => m4 | 5, _ => m5 | 6, _ => m6 | 7, _ => m7); exact ⟨rfl, b, hnd, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 /-! ### 4. Declarative `svm_accounts` Macro & Elaborator -/
 
 syntax svmSlotAttr := ident (colGt term:arg)?
@@ -252,7 +288,7 @@ private def parseSlotAttrs (attrs : Array Syntax) : CommandElabM (Bool × Bool �
   let mut sg := false; let mut wr := false; let mut own : Option Term := none; let mut mag : Option Term := none
   for a in attrs do
     match a[0].getId.toString with
-    | "readonly" => pure () | "signer" => sg := true | "writable" => wr := true
+    | "readonly" | "readOnly" | "any" => pure () | "signer" => sg := true | "writable" => wr := true
     | "owned" => if a[1].isNone then throwErrorAt a "`owned` needs size" else own := some ⟨a[1][0]⟩
     | "magic" => if a[1].isNone then throwErrorAt a "`magic` needs magic" else mag := some ⟨a[1][0]⟩
     | "uninit" => mag := some (Syntax.mkNumLit "0") | s => throwErrorAt a s!"unknown attribute `{s}`"
@@ -266,7 +302,7 @@ private def mkRflPat : Nat → CommandElabM (TSyntax `rcasesPat)
 
 @[command_elab svmAccountsCmd] def elabSvmAccounts : CommandElab := fun stx => do
   let accsId : Ident := ⟨stx[2]⟩; let decls := stx[4].getArgs; let k := decls.size
-  if k == 0 || k > 4 then throwErrorAt stx s!"svm_accounts supports 1..4 slots (got {k})"
+  if k == 0 || k > 8 then throwErrorAt stx s!"svm_accounts supports 1..8 slots (got {k})"
   let slots ← decls.mapM fun d => do let (sg, wr, own, mag) ← parseSlotAttrs d[3].getSepArgs; pure ({ name := d[1].getId, isSigner := sg, isWrt := wr, ownedSz? := own, magic? := mag } : SlotSpec)
   let aIds := (Array.range k).map fun i => mkAP s!"a{i}"; let ixId := mkAP "ixS"; let pidId := mkAP "pid"; let inId := mkAP "input"
   let pat ← mkTupleL (aIds.toList ++ [ixId, pidId]); let mut retTy ← `(LeanSVM.ByteSlice × LeanSVM.Ptr)

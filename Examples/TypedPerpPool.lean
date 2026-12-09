@@ -1,0 +1,450 @@
+/-
+  Examples.TypedPerpPool
+  Certified Mini-Percolator Perpetual Pool using ALL 5 Typed DSL modules together:
+    - `TypedStruct`: `PoolHdr` (64B) + `PositionSlot` (32B)
+    - `TypedAccounts`: 6-account `PoolAccs` (`signer`, `writable`/`owned`, `readOnly`)
+    - `TypedArray`: `ArrayView` / `arraySnapshot` over 16 fixed-stride `PositionSlot`s
+    - `TypedCpi`: SPL Token `TransferChecked` CPI isolation & balance conservation
+    - `TypedProgram`: `TypedStructArray`, `readIx*`, `svm_dispatch`, `u64CountLoop_inv`
+-/
+import LeanSVM
+import LeanSVM.Verify
+
+open LeanSVM LeanSVM.Verify
+namespace Examples.TypedPerpPool
+
+abbrev POOL_MAGIC : UInt32 := 0x50455250 -- "PERP"
+abbrev NUM_SLOTS  : UInt64 := 16
+
+svm_struct PoolHdr where
+  | magic         : u32    @ 0
+  | admin         : pubkey @ 8
+  | totalDeposits : u64    @ 40
+  | totalLocked   : u64    @ 48
+  | feeBps        : u64    @ 56
+
+svm_struct PositionSlot where
+  | active       : u8  @ 0
+  | side         : u8  @ 1
+  | qty          : u64 @ 8
+  | lockedMargin : u64 @ 16
+  | entryPrice   : u64 @ 24
+
+abbrev POOL_SIZE : UInt64 := 576 -- PoolHdr.size (64) + 16 * PositionSlot.size (32)
+
+def poolLayout : TypedStructArray PoolHdr PositionSlot where
+  hdr := svm_codec PoolHdr
+  elem := svm_codec PositionSlot
+  stride := PositionSlot.size
+  count := NUM_SLOTS
+  hElemFit := by decide
+  hTotNW := by decide
+
+svm_accounts PoolAccs where
+  | user     : signer
+  | pool     : writable, owned POOL_SIZE
+  | userAta  : writable
+  | vaultAta : writable
+  | mint     : readOnly
+  | tokProg  : readOnly
+
+@[inline] def processInit (pp uk : Ptr) (feeBps : UInt64) : SolanaM Unit := do
+  PoolHdr.set_magic pp POOL_MAGIC
+  PoolHdr.copy_admin pp uk
+  PoolHdr.set_totalDeposits pp 0
+  PoolHdr.set_totalLocked pp 0
+  PoolHdr.set_feeBps pp feeBps
+
+@[inline] def processDeposit (tokProg userAta mint vaultAta user : AccountView)
+    (pp amt : UInt64) (dec : UInt8) : SolanaM Unit := do
+  let _ ← PoolHdr.add_totalDeposits pp amt
+  CPI.tokenTransferChecked tokProg userAta mint vaultAta user amt dec
+
+@[inline] def processOpenSlot (pp idx : Ptr) (side : UInt8) (qty margin price : UInt64) : SolanaM Unit := do
+  let sp := pp + PoolHdr.size + idx * PositionSlot.size
+  let curActive ← PositionSlot.get_active sp
+  SolanaM.require (curActive == 0) Err.accountAlreadyInitialized
+  let newLocked ← PoolHdr.add_totalLocked pp margin
+  let dep ← PoolHdr.get_totalDeposits pp
+  SolanaM.require (newLocked <= dep) Err.insufficientFunds
+  PositionSlot.set_active sp 1
+  PositionSlot.set_side sp side
+  PositionSlot.set_qty sp qty
+  PositionSlot.set_lockedMargin sp margin
+  PositionSlot.set_entryPrice sp price
+
+def sumLockedLoop (arrBase idx acc : UInt64) : SolanaM UInt64 := do
+  if h : idx < NUM_SLOTS then
+    let sp := arrBase + idx * PositionSlot.size
+    let act ← PositionSlot.get_active sp
+    let nextAcc ←
+      if act == 1 then
+        let m ← PositionSlot.get_lockedMargin sp
+        checkedAdd64 acc m
+      else
+        pure acc
+    sumLockedLoop arrBase (idx + 1) nextAcc
+  else
+    pure acc
+termination_by NUM_SLOTS.toNat - idx.toNat
+decreasing_by
+  have := u64_succ_toNat h; have := UInt64.lt_iff_toNat_lt.mp h; omega
+
+@[inline] def armInit (user pool : AccountView) (ix : LeanSVM.ByteSlice) : SolanaM Unit := do
+  checkUninit pool
+  let feeBps ← readIxU64 ix 1
+  processInit (AccountView.dataPtr pool) (AccountView.keyPtr user) feeBps
+
+@[inline] def armDeposit (user pool userAta vaultAta mint tokProg : AccountView) (ix : LeanSVM.ByteSlice) : SolanaM Unit := do
+  checkMagic pool POOL_MAGIC
+  CPI.checkTokenProg tokProg
+  let sameAta ← pubkeyEq (AccountView.keyPtr userAta) (AccountView.keyPtr vaultAta)
+  SolanaM.require (!sameAta) Err.invalidArgument
+  let amt ← readIxU64 ix 1
+  let dec ← readIxU8 ix 9
+  processDeposit tokProg userAta mint vaultAta user (AccountView.dataPtr pool) amt dec
+
+@[inline] def armOpenSlot (user pool : AccountView) (ix : LeanSVM.ByteSlice) : SolanaM Unit := do
+  checkMagic pool POOL_MAGIC
+  let pp := AccountView.dataPtr pool
+  PoolHdr.require_admin pp (AccountView.keyPtr user) Err.illegalOwner
+  let idx ← readIxU8 ix 1; let side ← readIxU8 ix 2
+  let qty ← readIxU64 ix 3; let margin ← readIxU64 ix 11; let price ← readIxU64 ix 19
+  SolanaM.require (idx.toUInt64 < NUM_SLOTS) Err.invalidArgument
+  SolanaM.require (side <= 1) Err.invalidArgument
+  processOpenSlot pp idx.toUInt64 side qty margin price
+
+@[inline] def armSumCheck (pool : AccountView) : SolanaM Unit := do
+  checkMagic pool POOL_MAGIC
+  let pp := AccountView.dataPtr pool
+  let total ← sumLockedLoop (pp + PoolHdr.size) 0 0
+  let locked ← PoolHdr.get_totalLocked pp
+  SolanaM.require (total == locked) Err.invalidAccountData
+
+def entrypoint (input : Ptr) : SolanaM Unit := do
+  let (user, pool, userAta, vaultAta, mint, tokProg, ix, _pid) ← PoolAccs.unpack input
+  let op ← readIxTag ix
+  svm_dispatch op with
+    | 0 => armInit user pool ix
+    | 1 => armDeposit user pool userAta vaultAta mint tokProg ix
+    | 2 => armOpenSlot user pool ix
+    | 3 => armSumCheck pool
+
+/-! ### 100% Byte-Free Pure-Record Verification (`0 sorry`, Zero Byte-Offset Arithmetic) -/
+
+theorem processInit_spec {pp uk feeBps : UInt64} {s s' : SvmState}
+    (hv : SpanValid pp PoolHdr.size) (hvUk : SpanValid uk 32)
+    (hDisj : spansDisjoint pp PoolHdr.size uk 32)
+    (h : processInit pp uk feeBps s = .ok () s') :
+    PoolHdr.read s' pp = ⟨POOL_MAGIC, readPubkey s uk, 0, 0, feeBps⟩ ∧
+    StructMemWrites pp PoolHdr.fieldSpans s s' := by
+  unfold processInit at h
+  rcases (bind_ok_iff ..).mp h with ⟨_, s1, h1, h⟩
+  rcases (bind_ok_iff ..).mp h with ⟨_, s2, h2, h⟩
+  rcases (bind_ok_iff ..).mp h with ⟨_, s3, h3, h⟩
+  rcases (bind_ok_iff ..).mp h with ⟨_, s4, h4, h5⟩
+  have ⟨hr1, hw1⟩ := PoolHdr.read_after_set_magic pp POOL_MAGIC s s1 hv h1
+  have ⟨hr2, hw2⟩ := PoolHdr.read_after_copy_admin pp uk s1 s2 hv
+    (spansDisjoint_sub_left hv (by decide) hDisj) (Nat.le_of_lt hvUk.2) h2
+  have ⟨hr3, hw3⟩ := PoolHdr.read_after_set_totalDeposits pp 0 s2 s3 hv h3
+  have ⟨hr4, hw4⟩ := PoolHdr.read_after_set_totalLocked pp 0 s3 s4 hv h4
+  have ⟨hr5, hw5⟩ := PoolHdr.read_after_set_feeBps pp feeBps s4 s' hv h5
+  have hUk := readPubkey_eq_of_structWrites_disj hvUk hv PoolHdr.fieldSpans_fit (spansDisjoint_symm hDisj)
+    (StructMemWrites.weaken (a2 := PoolHdr.fieldSpans) (by decide) hw1)
+  have hW : StructMemWrites pp PoolHdr.fieldSpans s s' := StructMemWrites.weaken (by decide)
+    (StructMemWrites.union (StructMemWrites.union (StructMemWrites.union (StructMemWrites.union hw1 hw2) hw3) hw4) hw5)
+  exact ⟨by rw [hr5, hr4, hr3, hr2, hr1, hUk], hW⟩
+
+theorem processOpenSlot_spec {pp idx : Ptr} {side : UInt8} {qty margin price : UInt64} {s s' : SvmState}
+    (hv : SpanValid pp poolLayout.totalSize) (hIdx : idx.toNat < NUM_SLOTS.toNat)
+    (h : processOpenSlot pp idx side qty margin price s = .ok () s') :
+    let hdr0 := poolLayout.readHdr s pp; let hdr1 := poolLayout.readHdr s' pp
+    (poolLayout.readSlot s pp idx).active = 0 ∧ hdr0.totalLocked.toNat + margin.toNat < 2 ^ 64 ∧
+    hdr1 = { hdr0 with totalLocked := hdr0.totalLocked + margin } ∧
+    hdr1.totalLocked.toNat ≤ hdr1.totalDeposits.toNat ∧
+    poolLayout.readSlot s' pp idx = ⟨1, side, qty, margin, price⟩ ∧
+    (∀ j : UInt64, j.toNat < NUM_SLOTS.toNat → j ≠ idx → poolLayout.readSlot s' pp j = poolLayout.readSlot s pp j) ∧
+    poolLayout.slotList s' pp = (poolLayout.slotList s pp).set idx.toNat ⟨1, side, qty, margin, price⟩ ∧
+    poolLayout.WritesWithinLayout pp s s' := by
+  have hf := poolLayout.frame_of_spanValid hv; have hSpV := poolLayout.slot_spanValid hf hIdx
+  unfold processOpenSlot at h
+  rcases (bind_ok_iff ..).mp h with ⟨act, s1, hAct, ha⟩; obtain ⟨hActEq, rfl⟩ := (PositionSlot.get_active_ok_iff ..).mp hAct
+  rcases (bind_ok_iff ..).mp ha with ⟨_, s2, hReq0, hb⟩; obtain ⟨hAct0, hs2⟩ := (require_ok_iff ..).mp hReq0; rw [hs2] at hb
+  rcases (bind_ok_iff ..).mp hb with ⟨newL, s3, hAdd, hc⟩
+  have ⟨hrH, hNewL, _, hNoOv, hwH⟩ := PoolHdr.read_after_add_totalLocked pp margin newL s1 s3 hf.hdr_spanValid hAdd
+  rcases (bind_ok_iff ..).mp hc with ⟨dep, s4, hDep, hd⟩; obtain ⟨hDepEq, hs4⟩ := (PoolHdr.get_totalDeposits_ok_iff ..).mp hDep; rw [hs4] at hd
+  rcases (bind_ok_iff ..).mp hd with ⟨_, s5, hLe, he⟩; obtain ⟨hLeOk, hs5⟩ := (require_ok_iff ..).mp hLe; rw [hs5] at he
+  rcases (bind_ok_iff ..).mp he with ⟨_, s6, hw1, hf1⟩; rcases (bind_ok_iff ..).mp hf1 with ⟨_, s7, hw2, hg1⟩
+  rcases (bind_ok_iff ..).mp hg1 with ⟨_, s8, hw3, hh1⟩; rcases (bind_ok_iff ..).mp hh1 with ⟨_, s9, hw4, hw5⟩
+  have ⟨hr1, hws1⟩ := PositionSlot.read_after_set_active _ 1 s3 s6 hSpV hw1
+  have ⟨hr2, hws2⟩ := PositionSlot.read_after_set_side _ side s6 s7 hSpV hw2
+  have ⟨hr3, hws3⟩ := PositionSlot.read_after_set_qty _ qty s7 s8 hSpV hw3
+  have ⟨hr4, hws4⟩ := PositionSlot.read_after_set_lockedMargin _ margin s8 s9 hSpV hw4
+  have ⟨hr5, hws5⟩ := PositionSlot.read_after_set_entryPrice _ price s9 s' hSpV hw5
+  have hWs : StructMemWrites (poolLayout.slotPtr pp idx) PositionSlot.fieldSpans s3 s' := StructMemWrites.weaken (by decide)
+    (StructMemWrites.union (StructMemWrites.union (StructMemWrites.union (StructMemWrites.union hws1 hws2) hws3) hws4) hws5)
+  have hwH' : StructMemWrites pp PoolHdr.fieldSpans s1 s3 := StructMemWrites.weaken (by decide) hwH
+  have hHdrKeep := poolLayout.header_read_after_slot_write hf hIdx (fun g hg => PositionSlot.fieldSpans_fit g hg) hWs
+  have hSlotKeep : ∀ j : UInt64, j.toNat < NUM_SLOTS.toNat → j ≠ idx →
+      poolLayout.readSlot s' pp j = poolLayout.readSlot s1 pp j := fun j hj hne =>
+    (poolLayout.slot_read_after_other_slot_write hf hIdx hj hne.symm (fun g hg => PositionSlot.fieldSpans_fit g hg) hWs).trans
+      (poolLayout.slot_read_after_header_write hf hj (fun g hg => PoolHdr.fieldSpans_fit g hg) hwH')
+  have hHdrPost : poolLayout.readHdr s' pp = { poolLayout.readHdr s1 pp with totalLocked := (poolLayout.readHdr s1 pp).totalLocked + margin } :=
+    hHdrKeep.trans hrH
+  have hSol : (poolLayout.readHdr s' pp).totalLocked.toNat ≤ (poolLayout.readHdr s' pp).totalDeposits.toNat := by
+    have hLeN := UInt64.le_iff_toNat_le.mp (of_decide_eq_true hLeOk)
+    have hDep1 : dep = (PoolHdr.read s1 pp).totalDeposits := by rw [hDepEq, hrH]
+    rw [hHdrPost]; change ((PoolHdr.read s1 pp).totalLocked + margin).toNat ≤ (PoolHdr.read s1 pp).totalDeposits.toNat
+    rw [← hNewL, ← hDep1]; exact hLeN
+  have hSlotSelf : poolLayout.readSlot s' pp idx = ⟨1, side, qty, margin, price⟩ := by
+    change PositionSlot.read s' (poolLayout.slotPtr pp idx) = _; rw [hr5, hr4, hr3, hr2, hr1]
+  have hWs' : StructMemWrites (poolLayout.slotPtr pp (UInt64.ofNat idx.toNat)) PositionSlot.fieldSpans s3 s' := by
+    simpa [UInt64.ofNat_toNat] using hWs
+  have hList : poolLayout.slotList s' pp = (poolLayout.slotList s1 pp).set idx.toNat ⟨1, side, qty, margin, price⟩ := by
+    rw [poolLayout.slotList_after_slot_write hIdx hf (fun g hg => PositionSlot.fieldSpans_fit g hg) hWs',
+        ← hSlotSelf, poolLayout.slotList_after_header_write hf (fun g hg => PoolHdr.fieldSpans_fit g hg) hwH', UInt64.ofNat_toNat]
+  have hMem : poolLayout.WritesWithinLayout pp s1 s' := (MemStackOr.trans
+    (poolLayout.memStackOr_of_hdrWrite hf (fun g hg => PoolHdr.fieldSpans_fit g hg) hwH')
+    (poolLayout.memStackOr_of_slotWrite hf hIdx (fun g hg => PositionSlot.fieldSpans_fit g hg) hWs)).weaken
+      (fun _ hx => hx.elim id id)
+  exact ⟨hActEq.symm.trans (beq_iff_eq.mp (of_decide_eq_true hAct0)), hNoOv, hHdrPost, hSol, hSlotSelf, hSlotKeep, hList, hMem⟩
+
+def slotLockedNat (sl : PositionSlot) : Nat :=
+  if sl.active == 1 then sl.lockedMargin.toNat else 0
+
+theorem sumLockedLoop_spec (pp : Ptr) {s s' : SvmState} {total : UInt64}
+    (h : sumLockedLoop (pp + PoolHdr.size) 0 0 s = .ok total s') :
+    s' = s ∧
+    total.toNat = ((List.finRange NUM_SLOTS.toNat).map fun j =>
+      slotLockedNat (poolLayout.readSlot s pp (UInt64.ofNat j.val))).sum := by
+  let stepInv : Nat → UInt64 → SvmState → Prop := fun k acc st =>
+    st = s ∧ acc.toNat = (((List.finRange NUM_SLOTS.toNat).take k).map fun j =>
+      slotLockedNat (poolLayout.readSlot s pp (UInt64.ofNat j.val))).sum
+  have hInv := u64CountLoop_inv NUM_SLOTS (sumLockedLoop (pp + PoolHdr.size)) stepInv
+    (fun i acc st r st' hGe hLe _ hL => by
+      have hEq : i = NUM_SLOTS.toNat := Nat.le_antisymm hLe hGe
+      subst hEq; unfold sumLockedLoop at hL
+      have hNot : ¬ (UInt64.ofNat NUM_SLOTS.toNat < NUM_SLOTS) := by
+        rw [UInt64.ofNat_toNat]; exact UInt64.lt_irrefl NUM_SLOTS
+      simp only [hNot, ↓reduceDIte, pure_ok_iff] at hL; exact ⟨hL.1, hL.2⟩)
+    (fun i acc st r st' hLt ⟨hSt, hAcc⟩ hL => by
+      rw [hSt] at hL; have hiU := u64_ofNat_lt_of_lt (bound := NUM_SLOTS) hLt
+      unfold sumLockedLoop at hL; simp only [hiU, ↓reduceDIte] at hL
+      rcases (bind_ok_iff ..).mp hL with ⟨act, s1, hAct, hL⟩
+      obtain ⟨hActEq, hs1⟩ := (PositionSlot.get_active_ok_iff ..).mp hAct; rw [hs1] at hL
+      have hSucc := u64_ofNat_succ_eq (bound := NUM_SLOTS) hLt
+      have hSlotEq : slotLockedNat (poolLayout.readSlot s pp (UInt64.ofNat i)) =
+          (if act == 1 then (PositionSlot.read s (pp + PoolHdr.size + UInt64.ofNat i * PositionSlot.size)).lockedMargin.toNat else 0) := by
+        unfold slotLockedNat TypedStructArray.readSlot TypedStructArray.slotPtr arraySlotPtr; simp [poolLayout, hActEq]
+      have hStep : ∃ nextAcc, nextAcc.toNat = acc.toNat +
+          slotLockedNat (poolLayout.readSlot s pp (UInt64.ofNat i)) ∧
+          sumLockedLoop (pp + PoolHdr.size) (UInt64.ofNat i + 1) nextAcc s = .ok r st' := by
+        rw [hSlotEq]
+        by_cases hc : (act == 1) = true
+        · simp only [hc, ↓reduceIte] at hL ⊢
+          rcases (bind_ok_iff ..).mp hL with ⟨m, s3, hM, hL⟩
+          obtain ⟨hMEq, hs3⟩ := (PositionSlot.get_lockedMargin_ok_iff ..).mp hM; rw [hs3] at hL
+          rcases (bind_ok_iff ..).mp hL with ⟨nextAcc, s2, hAdd, hRec⟩
+          obtain ⟨hs2, _, _, hAddNat⟩ := checkedAdd64_toNat hAdd; rw [hs2] at hRec
+          exact ⟨nextAcc, by rw [hAddNat, hMEq], hRec⟩
+        · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hL ⊢
+          rcases (bind_ok_iff ..).mp hL with ⟨nextAcc, s2, hPure, hRec⟩
+          obtain ⟨hEq, hs2⟩ := (pure_ok_iff ..).mp hPure; rw [hs2] at hRec
+          exact ⟨nextAcc, by simp [hEq], hRec⟩
+      rcases hStep with ⟨nextAcc, hAccNext, hRec⟩
+      refine ⟨nextAcc, s, ⟨rfl, ?_⟩, by rwa [hSucc]⟩
+      rw [List.take_succ_eq_append_getElem (by simpa using hLt), List.map_append, List.sum_append,
+          List.map_singleton, List.sum_singleton, hAccNext, hAcc]; simp)
+    ⟨rfl, by simp⟩ h
+  dsimp only [stepInv] at hInv
+  rw [List.take_of_length_le (by simp : (List.finRange NUM_SLOTS.toNat).length ≤ NUM_SLOTS.toNat)] at hInv; exact hInv
+
+private theorem peel_entrypoint {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
+    {ix : ByteArray} {progId : Pubkey} (hB : AgaveTxBounds c metas signers ix) {sPost : SvmState}
+    (h : entrypoint ACC_MEM_LO (serializeTx c metas signers ix progId) = .ok () sPost) :
+    ∃ u : PoolAccs.Bundle c metas signers ix progId,
+      let ixS : LeanSVM.ByteSlice := { ptr := afterAccsPtr ACC_MEM_LO u.tx.specs + 8, len := UInt64.ofNat ix.size }
+      dispatch4 (byteArrayRead ix 0) 0 1 2 3 (armInit u.userPtr u.poolPtr ixS)
+        (armDeposit u.userPtr u.poolPtr u.userAtaPtr u.vaultAtaPtr u.mintPtr u.tokProgPtr ixS)
+        (armOpenSlot u.userPtr u.poolPtr ixS) (armSumCheck u.poolPtr)
+        Err.invalidInstructionData u.tx.sPre = .ok () sPost := by
+  unfold entrypoint at h
+  rcases (bind_ok_iff ..).mp h with ⟨⟨u0, p0, ua0, va0, m0, t0, ixS, pid⟩, s1, hUnp, h⟩
+  obtain ⟨rfl, u, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ := PoolAccs.unpack_sound hB hUnp
+  rcases (bind_ok_iff ..).mp h with ⟨op, s2, hTag, h⟩
+  obtain ⟨hs2, _, hOpEq⟩ := readIxTag_bundle u.tx hTag; rw [hs2, hOpEq] at h; exact ⟨u, h⟩
+
+theorem entrypoint_deposit_chain_conserves
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    {hCpi : VerifyCpiHandler} (hPol : CpiPolicyAgave progId hCpi)
+    (hB : AgaveTxBounds c metas signers ix) (hOp : byteArrayRead ix 0 = 1)
+    {mUser mVault mMint : TxAccMeta} {userAtaAcct vaultAtaAcct : ChainAcct}
+    (hM2 : metas[2]? = some mUser) (hUserAta : c.accts mUser.key = some userAtaAcct)
+    (hUserInit : userAtaAcct.isInitSplTokenV1) (hUserDel0 : userAtaAcct.splDelegateOpt = 0)
+    (hUserNonNat : userAtaAcct.splIsNative = 0)
+    (hM3 : metas[3]? = some mVault) (hVaultAta : c.accts mVault.key = some vaultAtaAcct)
+    (hVaultInit : vaultAtaAcct.isInitSplTokenV1)
+    (hM4 : metas[4]? = some mMint) (hMintSz : 82 ≤ (c.acctOrEmpty mMint.key).data.size)
+    (hHand : (serializeTx c metas signers ix progId).cpiHandler = hCpi) {sPost : SvmState}
+    (h : entrypoint ACC_MEM_LO (serializeTx c metas signers ix progId) = .ok () sPost) :
+    ∃ u : PoolAccs.Bundle c metas signers ix progId, let amt := byteArrayReadU64 ix 1
+      10 ≤ ix.size ∧ u.userKey ∈ signers ∧ u.userAtaKey ≠ u.vaultAtaKey ∧ u.tokProgKey = splTokenProgId ∧
+      (∃ pool', (commitTx c metas signers sPost).accts u.poolKey = some pool' ∧
+        poolLayout.readHdrBytes pool'.data =
+          { poolLayout.readHdrBytes u.poolAcct.data with totalDeposits := (poolLayout.readHdrBytes u.poolAcct.data).totalDeposits + amt } ∧
+        poolLayout.slotListBytes pool'.data = poolLayout.slotListBytes u.poolAcct.data) ∧
+      (∃ ua', (commitTx c metas signers sPost).accts u.userAtaKey = some ua' ∧
+        amt.toNat ≤ userAtaAcct.splAmount.toNat ∧ ua'.splAmount = userAtaAcct.splAmount - amt) ∧
+      (∃ va', (commitTx c metas signers sPost).accts u.vaultAtaKey = some va' ∧
+        vaultAtaAcct.splAmount.toNat + amt.toNat < 2 ^ 64 ∧ va'.splAmount = vaultAtaAcct.splAmount + amt) ∧
+      (∀ k a, k ≠ u.poolKey → k ≠ u.userAtaKey → k ≠ u.vaultAtaKey → c.accts k = some a →
+        (commitTx c metas signers sPost).accts k = some a) := by
+  obtain ⟨u, hDisp⟩ := peel_entrypoint hB h; rw [hOp] at hDisp
+  have hArm := dispatch4_arm1 (by decide) hDisp; unfold armDeposit at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨_, s1, hMag, hArm⟩
+  have hOrP : u.tx.acct ⟨1, by decide⟩ = u.poolAcct := by unfold TxSlotBundle.acct Chain.acctOrEmpty; rw [u.pool_some]
+  obtain ⟨hs1, _⟩ := u.tx.lift_checkMagic (u.allNonDup ⟨1, by decide⟩) (by rw [hOrP, u.pool_size]; decide) hMag; rw [hs1] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨_, s2, hTok, hArm⟩
+  obtain ⟨hTokId, hs2⟩ := u.tx.lift_checkTokenProg (u.allNonDup ⟨5, by decide⟩) hTok; rw [hs2] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨sameAta, s3, hEqAta, hArm⟩
+  obtain ⟨hs3, hEqIff⟩ := u.tx.lift_pubkeyEq_keys (u.allNonDup ⟨2, by decide⟩) (u.allNonDup ⟨3, by decide⟩) hEqAta; rw [hs3] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨_, s4, hReqNe, hArm⟩
+  obtain ⟨hNotSame, hs4⟩ := (require_ok_iff ..).mp hReqNe; rw [hs4] at hArm
+  have hNeKeys : u.userAtaKey ≠ u.vaultAtaKey := fun heq => by have ht := hEqIff.mpr heq; rw [ht] at hNotSame; cases hNotSame
+  rcases (bind_ok_iff ..).mp hArm with ⟨amt, s5, hAmt, hArm⟩
+  obtain ⟨hs5, _, hAmtEq⟩ := readIxU64_pre u.tx (by decide) hAmt; rw [hs5] at hArm
+  rw [show (1 : UInt64).toNat = 1 from rfl] at hAmtEq
+  rcases (bind_ok_iff ..).mp hArm with ⟨dec, s6, hDec, hDep⟩
+  obtain ⟨hs6, hFit10, _⟩ := readIxU8_pre u.tx (by decide) hDec; rw [hs6] at hDep
+  unfold processDeposit at hDep; rcases (bind_ok_iff ..).mp hDep with ⟨newDep, sMid, hAdd, hCpiOk⟩
+  have hf := poolLayout.frame_of_spanValid u.pool_spanValid
+  have ⟨hrHdr, _, _, _, hwHdr⟩ := PoolHdr.read_after_add_totalDeposits u.poolData amt newDep u.tx.sPre sMid hf.hdr_spanValid hAdd
+  have hSlotListMid := poolLayout.slotList_after_header_write hf (fun g hg => PoolHdr.fieldSpans_fit g hg)
+    (StructMemWrites.weaken (by decide) hwHdr)
+  rw [hAmtEq] at hrHdr
+  have hPreMid : MemStackOr u.tx.sPre sMid (u.tx.inDirtyDataSlots [1]) :=
+    hwHdr.to_memStackOr.weaken fun _ => u.tx.inFieldSpan_sub_dirty (u.allNonDup ⟨1, by decide⟩) (by decide)
+      u.pool_spanValid (by rw [hOrP, u.pool_size]; decide) (by decide)
+  have hsMidDef : sMid = u.tx.sPre.writeU64 (u.poolData + PoolHdr.totalDepositsOff) newDep := ((addU64At_ok_iff ..).mp hAdd).2.2.2
+  have hK2 : u.userAtaKey = mUser.key := by
+    have hEq := Option.some.inj ((List.getElem?_eq_getElem (Nat.lt_of_lt_of_le (by decide) u.tx.hLen)).symm.trans hM2)
+    simpa [PoolAccs.Bundle.userAtaKey, TxSlotBundle.key, TxSlotBundle.accMeta] using congrArg TxAccMeta.key hEq
+  have hK3 : u.vaultAtaKey = mVault.key := by
+    have hEq := Option.some.inj ((List.getElem?_eq_getElem (Nat.lt_of_lt_of_le (by decide) u.tx.hLen)).symm.trans hM3)
+    simpa [PoolAccs.Bundle.vaultAtaKey, TxSlotBundle.key, TxSlotBundle.accMeta] using congrArg TxAccMeta.key hEq
+  have hK4 : u.tx.key ⟨4, by decide⟩ = mMint.key := by
+    have hEq := Option.some.inj ((List.getElem?_eq_getElem (Nat.lt_of_lt_of_le (by decide) u.tx.hLen)).symm.trans hM4)
+    simpa [TxSlotBundle.key, TxSlotBundle.accMeta] using congrArg TxAccMeta.key hEq
+  have hOrMint : u.tx.acct ⟨4, by decide⟩ = c.acctOrEmpty mMint.key := by unfold TxSlotBundle.acct; rw [hK4]
+  have hBridge := splTransfer_bundle_structArray_commitTx poolLayout u.tx hPol
+    (iTok := ⟨5, by decide⟩) (iSrc := ⟨2, by decide⟩) (iMint := ⟨4, by decide⟩)
+    (iDst := ⟨3, by decide⟩) (iAuth := ⟨0, by decide⟩) (iTarget := ⟨1, by decide⟩)
+    (u.allNonDup _) (u.allNonDup _) (u.allNonDup _) (u.allNonDup _) (u.allNonDup _) (u.allNonDup _)
+    (by decide) (by decide) (by decide) hTokId u.pool_some u.pool_writable (by rw [u.pool_size]; decide)
+    (hK2 ▸ hUserAta) (hK3 ▸ hVaultAta) hUserInit hVaultInit hUserDel0 hUserNonNat (hOrMint ▸ hMintSz)
+    hPreMid (by decide) (by decide) (by decide) (by rw [hsMidDef]; exact hHand)
+    (by rw [hsMidDef]; change 376 ≤ STACK_MEM_HI.toNat; decide)
+    (by rw [hsMidDef]; change STACK_MEM_HI.toNat ≤ STACK_MEM_HI.toNat; decide) hCpiOk
+  have ⟨hPreHdr, _, hPreSlots⟩ := poolLayout.readBytes_pre u.tx (u.allNonDup ⟨1, by decide⟩) (by rw [hOrP, u.pool_size]; decide)
+  rw [hOrP] at hPreHdr hPreSlots
+  rcases hBridge with ⟨_, ⟨pool', hPC, _, _, _, hPH, hPL⟩, ⟨ua', hUC, _, _, _, _, _, _, _, _, hUL, hUA⟩, ⟨va', hVC, _, _, _, _, _, _, _, _, hVO, hVA⟩, hUnt⟩
+  have hPH' : poolLayout.readHdrBytes pool'.data = PoolHdr.read sMid u.poolData := hPH
+  have hPreHdr' : poolLayout.readHdrBytes u.poolAcct.data = PoolHdr.read u.tx.sPre u.poolData := hPreHdr
+  rw [hAmtEq] at hUL hUA hVO hVA
+  exact ⟨u, hFit10, u.user_signer, hNeKeys, hTokId,
+    ⟨pool', hPC, by rw [hPH', hrHdr, ← hPreHdr'], by rw [hPL, hSlotListMid, ← hPreSlots]⟩,
+    ⟨ua', hUC, hUL, hUA⟩, ⟨va', hVC, hVO, hVA⟩, hUnt⟩
+
+theorem entrypoint_openSlot_chain_isolates
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (hB : AgaveTxBounds c metas signers ix) (hOp : byteArrayRead ix 0 = 2) {sPost : SvmState}
+    (h : entrypoint ACC_MEM_LO (serializeTx c metas signers ix progId) = .ok () sPost) :
+    ∃ u : PoolAccs.Bundle c metas signers ix progId,
+      let idx := byteArrayRead ix 1; let side := byteArrayRead ix 2
+      let qty := byteArrayReadU64 ix 3; let margin := byteArrayReadU64 ix 11; let price := byteArrayReadU64 ix 19
+      27 ≤ ix.size ∧ idx.toNat < NUM_SLOTS.toNat ∧ side ≤ 1 ∧
+      (poolLayout.readHdrBytes u.poolAcct.data).admin ∈ signers ∧
+      (poolLayout.readSlotBytes u.poolAcct.data idx.toNat).active = 0 ∧
+      (∃ pool', (commitTx c metas signers sPost).accts u.poolKey = some pool' ∧
+        poolLayout.readHdrBytes pool'.data =
+          { poolLayout.readHdrBytes u.poolAcct.data with totalLocked := (poolLayout.readHdrBytes u.poolAcct.data).totalLocked + margin } ∧
+        (poolLayout.readHdrBytes pool'.data).totalLocked.toNat ≤ (poolLayout.readHdrBytes pool'.data).totalDeposits.toNat ∧
+        poolLayout.slotListBytes pool'.data =
+          (poolLayout.slotListBytes u.poolAcct.data).set idx.toNat ⟨1, side, qty, margin, price⟩ ∧
+        (∀ j : Nat, j < NUM_SLOTS.toNat → j ≠ idx.toNat →
+          poolLayout.readSlotBytes pool'.data j = poolLayout.readSlotBytes u.poolAcct.data j)) ∧
+      (∀ k, k ≠ u.poolKey → (c.accts k = none → metaIsWritable metas k = false) →
+        (commitTx c metas signers sPost).accts k = c.accts k) := by
+  obtain ⟨u, hDisp⟩ := peel_entrypoint hB h; rw [hOp] at hDisp
+  have hArm := dispatch4_arm2 (by decide) (by decide) hDisp; unfold armOpenSlot at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨_, s1, hMag, hArm⟩
+  have hOrP : u.tx.acct ⟨1, by decide⟩ = u.poolAcct := by unfold TxSlotBundle.acct Chain.acctOrEmpty; rw [u.pool_some]
+  obtain ⟨hs1, _⟩ := u.tx.lift_checkMagic (u.allNonDup ⟨1, by decide⟩) (by rw [hOrP, u.pool_size]; decide) hMag; rw [hs1] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨_, s2, hAdm, hArm⟩
+  obtain ⟨hAdmEq, hs2⟩ := (PoolHdr.require_admin_ok_iff ..).mp hAdm; rw [hs2] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨idx, s3, hIdx, hArm⟩; obtain ⟨hs3, _, rfl⟩ := readIxU8_pre u.tx (by decide) hIdx; rw [hs3] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨side, s4, hSide, hArm⟩; obtain ⟨hs4, _, rfl⟩ := readIxU8_pre u.tx (by decide) hSide; rw [hs4] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨qty, s5, hQty, hArm⟩; obtain ⟨hs5, _, rfl⟩ := readIxU64_pre u.tx (by decide) hQty; rw [hs5] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨margin, s6, hMargin, hArm⟩; obtain ⟨hs6, _, rfl⟩ := readIxU64_pre u.tx (by decide) hMargin; rw [hs6] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨price, s7, hPrice, hArm⟩; obtain ⟨hs7, hFit27, rfl⟩ := readIxU64_pre u.tx (by decide) hPrice; rw [hs7] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨_, s8, hIdxLt, hArm⟩; obtain ⟨hIdxOk, hs8⟩ := (require_ok_iff ..).mp hIdxLt; rw [hs8] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨_, s9, hSideLe, hOpen⟩; obtain ⟨hSideOk, hs9⟩ := (require_ok_iff ..).mp hSideLe; rw [hs9] at hOpen
+  have hIdxNat : (byteArrayRead ix 1).toUInt64.toNat < NUM_SLOTS.toNat := UInt64.lt_iff_toNat_lt.mp (of_decide_eq_true hIdxOk)
+  have hIdxU8 : (byteArrayRead ix 1).toNat < NUM_SLOTS.toNat := by simpa [UInt8.toNat_toUInt64] using hIdxNat
+  have ⟨hAct0, _, hHdr1, hSol, _, hKeep, hList, hWr⟩ := processOpenSlot_spec u.pool_spanValid hIdxNat hOpen
+  have hDirty := poolLayout.writesWithinLayout_dirty u.tx (u.allNonDup ⟨1, by decide⟩) (by rw [hOrP, u.pool_size]; decide) hWr
+  obtain ⟨pool', hPC, _, _, _, hPostH, hPostSlots, hPostL⟩ :=
+    poolLayout.readBytes_commitTx u.tx rfl hDirty (u.allNonDup ⟨1, by decide⟩) u.pool_some (by rw [u.pool_size]; decide) u.pool_writable
+  have ⟨hPreH, hPreSlots, hPreL⟩ := poolLayout.readBytes_pre u.tx (u.allNonDup ⟨1, by decide⟩) (by rw [hOrP, u.pool_size]; decide)
+  rw [hOrP] at hPreH hPreSlots hPreL
+  have hAdmSign : (poolLayout.readHdrBytes u.poolAcct.data).admin ∈ signers := by
+    have hK := u.tx.lift_read_keyPtr (u.allNonDup ⟨0, by decide⟩)
+    have hPreH' : poolLayout.readHdrBytes u.poolAcct.data = PoolHdr.read u.tx.sPre u.poolData := hPreH
+    have hAdm : (PoolHdr.read u.tx.sPre u.poolData).admin = u.userKey := by
+      change (PoolHdr.read u.tx.sPre (AccountView.dataPtr u.poolPtr)).admin = readPubkey u.tx.sPre (AccountView.keyPtr (u.tx.slotPtr 0)) at hAdmEq
+      exact hAdmEq.trans hK
+    rw [hPreH', hAdm]; exact u.user_signer
+  refine ⟨u, hFit27, hIdxU8, of_decide_eq_true hSideOk, hAdmSign,
+    by rw [hPreSlots _ hIdxU8]; simpa [UInt8.toNat_toUInt64] using hAct0,
+    ⟨pool', hPC, by rw [hPostH, hHdr1, ← hPreH]; rfl, by rw [hPostH]; exact hSol, by rw [hPostL, hList, ← hPreL]; rfl, ?_⟩, ?_⟩
+  · intro j hj hne
+    have hjU : (UInt64.ofNat j).toNat < NUM_SLOTS.toNat := by
+      rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (Nat.lt_trans hj NUM_SLOTS.toNat_lt)]; exact hj
+    rw [hPostSlots j hj, hPreSlots j hj, hKeep (UInt64.ofNat j) hjU (fun heq => hne (by
+      have := congrArg UInt64.toNat heq
+      rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (Nat.lt_trans hj NUM_SLOTS.toNat_lt), UInt8.toNat_toUInt64] at this; exact this))]
+  · exact fun k hk hNN => u.commit_untouched rfl hDirty (fun i hi hm => by
+      have : i = ⟨1, by decide⟩ := Fin.ext (List.mem_singleton.mp hm); subst this; exact hk hi.symm) hNN
+
+theorem entrypoint_sumCheck_chain_sound
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (hB : AgaveTxBounds c metas signers ix) (hOp : byteArrayRead ix 0 = 3) {sPost : SvmState}
+    (h : entrypoint ACC_MEM_LO (serializeTx c metas signers ix progId) = .ok () sPost) :
+    ∃ u : PoolAccs.Bundle c metas signers ix progId, sPost = u.tx.sPre ∧
+      ((List.finRange NUM_SLOTS.toNat).map fun j => slotLockedNat (poolLayout.readSlotBytes u.poolAcct.data j.val)).sum =
+      (poolLayout.readHdrBytes u.poolAcct.data).totalLocked.toNat := by
+  obtain ⟨u, hDisp⟩ := peel_entrypoint hB h; rw [hOp] at hDisp
+  have hArm := dispatch4_arm3 (by decide) (by decide) (by decide) hDisp; unfold armSumCheck at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨_, s1, hMag, hArm⟩
+  have hOrP : u.tx.acct ⟨1, by decide⟩ = u.poolAcct := by unfold TxSlotBundle.acct Chain.acctOrEmpty; rw [u.pool_some]
+  obtain ⟨hs1, _⟩ := u.tx.lift_checkMagic (u.allNonDup ⟨1, by decide⟩) (by rw [hOrP, u.pool_size]; decide) hMag; rw [hs1] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨total, s2, hLoop, hArm⟩
+  obtain ⟨hs2, hSum⟩ := sumLockedLoop_spec u.poolData hLoop; rw [hs2] at hArm
+  rcases (bind_ok_iff ..).mp hArm with ⟨locked, s3, hLocked, hReq⟩
+  obtain ⟨hLockedEq, hs3⟩ := (PoolHdr.get_totalLocked_ok_iff ..).mp hLocked; rw [hs3] at hReq
+  obtain ⟨hEq, hsPost⟩ := (require_ok_iff ..).mp hReq
+  have ⟨hPreH, hPreSlots, _⟩ := poolLayout.readBytes_pre u.tx (u.allNonDup ⟨1, by decide⟩) (by rw [hOrP, u.pool_size]; decide)
+  rw [hOrP] at hPreH hPreSlots
+  refine ⟨u, hsPost, ?_⟩
+  have hPreH' : poolLayout.readHdrBytes u.poolAcct.data = PoolHdr.read u.tx.sPre u.poolData := hPreH
+  have hLockedEq' : locked = (PoolHdr.read u.tx.sPre u.poolData).totalLocked := hLockedEq
+  have hHdrEq : (poolLayout.readHdrBytes u.poolAcct.data).totalLocked.toNat = total.toNat := by
+    rw [hPreH', ← hLockedEq', ← beq_iff_eq.mp hEq]
+  have hListEq :
+      ((List.finRange NUM_SLOTS.toNat).map fun j => slotLockedNat (poolLayout.readSlotBytes u.poolAcct.data j.val)) =
+      ((List.finRange NUM_SLOTS.toNat).map fun j => slotLockedNat (poolLayout.readSlot u.tx.sPre u.poolData (UInt64.ofNat j.val))) :=
+    List.map_congr_left fun j _ =>
+      congrArg slotLockedNat (hPreSlots j.val j.isLt : poolLayout.readSlotBytes u.poolAcct.data j.val = poolLayout.readSlot u.tx.sPre u.poolData (UInt64.ofNat j.val))
+  rw [hHdrEq, hSum, hListEq]
+
+end Examples.TypedPerpPool
