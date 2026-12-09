@@ -27,4 +27,11 @@ import LeanSVM.Verify.ChainLegSum
 import LeanSVM.Verify.WaterfallAlgebra
 import LeanSVM.Verify.HandlerScaffolding
 import LeanSVM.Verify.MonadPres
+import LeanSVM.Verify.StructFrame
+import LeanSVM.Verify.TxUnpack
+import LeanSVM.Verify.LoopFrame
+import LeanSVM.Verify.TypedStruct
+import LeanSVM.Verify.TypedAccounts
+import LeanSVM.Verify.TypedArray
+import LeanSVM.Verify.TypedCpi
 import LeanSVM.Verify.Harness
